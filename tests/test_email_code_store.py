@@ -151,3 +151,43 @@ def test_code_stored_as_hash_not_plaintext(maker):
         assert stored and code not in str(stored) and len(str(stored)) == 64
     finally:
         s.close()
+
+
+def test_message_has_date_and_message_id():
+    """2026-12-08 实测：缺 Date 头时 QQ 网关显示 1970-01-01，且更容易被判垃圾邮件。"""
+    msg = ev._build_message("u@example.com", "主题", "正文", "sender@qq.com")
+    assert msg["Date"] and "1970" not in str(msg["Date"])
+    assert msg["Message-ID"] and "@" in str(msg["Message-ID"])
+    import email.header
+    import email.utils
+
+    # 中文显示名会被 RFC2047 编码（=?utf-8?b?...?=），解码后再断言
+    raw_name, addr = email.utils.parseaddr(str(msg["From"]))
+    name = str(email.header.make_header(email.header.decode_header(raw_name)))
+    assert "数智分析" in name and "SIDA" in name
+    assert addr == "sender@qq.com"
+
+
+def test_domain_reject_for_nonexistent_domain(monkeypatch):
+    import socket
+
+    def fake_gai(domain, *a, **k):
+        raise socket.gaierror(socket.EAI_NONAME, "Name or service not known")
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_gai)
+    assert ev.domain_reject_reason("capfix3@sida-probe.example.com") is not None
+
+
+def test_domain_check_fails_open_on_resolver_error(monkeypatch):
+    """解析器故障必须放过（否则网络抖动会挡掉真实注册）。"""
+    import socket
+
+    def broken(domain, *a, **k):
+        raise socket.gaierror(socket.EAI_AGAIN, "Temporary failure in name resolution")
+
+    monkeypatch.setattr(socket, "getaddrinfo", broken)
+    assert ev.domain_reject_reason("someone@qq.com") is None
+
+
+def test_domain_check_ignores_email_without_at():
+    assert ev.domain_reject_reason("not-an-email") is None

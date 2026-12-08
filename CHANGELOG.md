@@ -1,5 +1,11 @@
 ## [未发布]
 
+### fix-验证码邮件头与域名预检（2026-12-08）
+
+- **缺 Date 头**：`MIMEText` 只设了 Subject/From/To，QQ 网关把缺失的 Date 显示成 `1970-01-01 07:59:59`（用户退信截图实测），既难看也更易判垃圾邮件。改为 `_build_message()` 统一补 `Date` / `Message-ID`，发件人名走 `formataddr("数智分析 SIDA", SMTP_USER)`。
+- **不存在的域名照发**：发码前用 `socket.getaddrinfo` 做 NXDOMAIN 级预检，命中直接 400「邮箱域名不存在，请检查地址是否输错」，不再"发送成功→事后退信"。解析器不可用（EAI_AGAIN/超时）**fail-open 放过**，避免网络抖动挡掉真实注册；MX 为空的域拦不住，仍需供应商退信兜底。
+- 测试：Date/Message-ID/发件人名（含 RFC2047 解码）、NXDOMAIN 拒绝、解析器故障放过、非邮箱串放过。
+
 ### fix-验证码时间列口径（2026-12-06）
 
 - CI 门禁 `test_timestamp_naive_unification` 抓到 `email_verify.py` 用了 `datetime.utcnow()` / `now(timezone.utc).replace(tzinfo=None)`：本仓时间列统一 **北京 naive**（`src/core/timezone.db_now_naive()`），UTC naive 写库会与 `func.now()` 差 8 小时。
