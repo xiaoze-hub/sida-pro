@@ -246,9 +246,54 @@ def _dev_email_log_only() -> bool:
     return os.getenv("EMAIL_DEV_LOG_ONLY", "").strip().lower() in ("1", "true", "yes", "on")
 
 
+def _build_message(to: str, subject: str, body: str, sender: str):
+    """构造验证码邮件。
+
+    2026-12-08：原来只设 Subject/From/To，**没有 Date 头** —— QQ 邮箱网关把缺失的
+    Date 显示成 `1970-01-01 07:59:59`（退信截图实测），既难看也容易被判垃圾邮件。
+    同时补 Message-ID，正规邮件客户端才认这是"一封正常邮件"。
+    """
+    import email.utils as eu
+    from email.mime.text import MIMEText
+
+    msg = MIMEText(body, "plain", "utf-8")
+    msg["Subject"] = subject
+    msg["From"] = eu.formataddr(("数智分析 SIDA", sender))
+    msg["To"] = to
+    msg["Date"] = eu.formatdate(localtime=True)
+    msg["Message-ID"] = eu.make_msgid(domain=sender.split("@")[-1] if "@" in sender else None)
+    return msg
+
+
+def domain_reject_reason(email_addr: str) -> str | None:
+    """域名能不能收信（粗筛）。返回拒绝原因；None = 放过。
+
+    只做 NXDOMAIN 级判断（`socket.getaddrinfo` 查 A/AAAA）：能挡住 `xxx@不存在的域`
+    这类手滑（实测 `sida-probe.example.com` 就是被 QQ 退信的典型）。
+    **判不了就放过**（解析器不可用/超时 → 不拦），否则网络抖动会挡掉真实注册。
+    MX 为空但 A 存在的域（如 example.com 的 null MX）这里拦不住，只能靠供应商退信。
+    """
+    import socket
+
+    domain = (email_addr or "").rsplit("@", 1)[-1].strip().lower()
+    if not domain:
+        return None
+    try:
+        socket.getaddrinfo(domain, None, proto=socket.IPPROTO_TCP)
+    except socket.gaierror as e:
+        code = getattr(e, "errno", None)
+        if code in (socket.EAI_NONAME, -2, -5):  # NXDOMAIN / 无此域
+            return "邮箱域名不存在，请检查地址是否输错"
+        logger.warning("[email_verify] 域名预检失败(不拦) domain=%s: %s", domain, e)
+        return None
+    except Exception as e:  # noqa: BLE001 - 判不了就放过
+        logger.warning("[email_verify] 域名预检异常(不拦) domain=%s: %s", domain, e)
+        return None
+    return None
+
+
 def _send_email(to: str, subject: str, body: str) -> bool:
     import smtplib
-    from email.mime.text import MIMEText
 
     host = os.getenv("SMTP_HOST")
     port = int(os.getenv("SMTP_PORT", "587"))
@@ -269,10 +314,7 @@ def _send_email(to: str, subject: str, body: str) -> bool:
         return False
 
     try:
-        msg = MIMEText(body, "plain", "utf-8")
-        msg["Subject"] = subject
-        msg["From"] = user
-        msg["To"] = to
+        msg = _build_message(to, subject, body, user)
         use_ssl = os.getenv("SMTP_SSL", "").strip().lower() in ("1", "true", "yes", "on")
         if use_ssl:
             server = smtplib.SMTP_SSL(host, port, timeout=15)
@@ -322,6 +364,10 @@ async def send_code(data: SendCodeRequest, request: Request, db: Session = Depen
     purpose = (data.purpose or "").strip().lower()
     if purpose not in PURPOSES:
         raise HTTPException(400, "purpose 必须是 register / login / reset")
+
+    reject = domain_reject_reason(email)
+    if reject:
+        raise HTTPException(400, reject)
 
     locked_msg = check_send_cooldown(email, purpose, db=db)
     if locked_msg:
