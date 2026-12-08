@@ -168,25 +168,46 @@ def test_message_has_date_and_message_id():
     assert addr == "sender@qq.com"
 
 
-def test_domain_reject_for_nonexistent_domain(monkeypatch):
-    import socket
-
-    def fake_gai(domain, *a, **k):
-        raise socket.gaierror(socket.EAI_NONAME, "Name or service not known")
-
-    monkeypatch.setattr(socket, "getaddrinfo", fake_gai)
+def test_domain_reject_for_nxdomain(monkeypatch):
+    """生产容器 DNS 被劫持：任何域名都能解析出 A 记录（实测 no-such-domain-xyz123.com 也能），
+    所以判据必须是 **MX**（DoH）。这里桩掉 `_mx_records` 返回空（=NXDOMAIN/无 MX）。"""
+    monkeypatch.setattr(ev, "_mx_records", lambda d, **k: [])
+    ev._MX_CACHE.clear()
     assert ev.domain_reject_reason("capfix3@sida-probe.example.com") is not None
 
 
-def test_domain_check_fails_open_on_resolver_error(monkeypatch):
-    """解析器故障必须放过（否则网络抖动会挡掉真实注册）。"""
-    import socket
-
-    def broken(domain, *a, **k):
-        raise socket.gaierror(socket.EAI_AGAIN, "Temporary failure in name resolution")
-
-    monkeypatch.setattr(socket, "getaddrinfo", broken)
+def test_domain_accepts_real_mx(monkeypatch):
+    monkeypatch.setattr(ev, "_mx_records", lambda d, **k: ["mx1.qq.com", "mx2.qq.com"])
+    ev._MX_CACHE.clear()
     assert ev.domain_reject_reason("someone@qq.com") is None
+
+
+def test_domain_reject_null_mx(monkeypatch):
+    """RFC 7505 null MX（example.com 就是）：明确声明不收信。"""
+    monkeypatch.setattr(ev, "_mx_records", lambda d, **k: ["."])
+    ev._MX_CACHE.clear()
+    assert ev.domain_reject_reason("a@example.com") is not None
+
+
+def test_domain_check_fails_open_when_lookup_unavailable(monkeypatch):
+    """DoH 查询本身失败必须放过（否则网络抖动会挡掉真实注册）。"""
+    monkeypatch.setattr(ev, "_mx_records", lambda d, **k: None)
+    ev._MX_CACHE.clear()
+    assert ev.domain_reject_reason("someone@qq.com") is None
+
+
+def test_domain_check_result_is_cached(monkeypatch):
+    calls = {"n": 0}
+
+    def fake(domain, **k):
+        calls["n"] += 1
+        return ["mx.qq.com"]
+
+    monkeypatch.setattr(ev, "_mx_records", fake)
+    ev._MX_CACHE.clear()
+    ev.domain_reject_reason("a@qq.com")
+    ev.domain_reject_reason("b@qq.com")
+    assert calls["n"] == 1  # 同域第二次走缓存
 
 
 def test_domain_check_ignores_email_without_at():
