@@ -1,5 +1,12 @@
 ## [未发布]
 
+### fix-域名预检改用 MX（DoH）而非 A 记录（2026-12-08）
+
+- v0.11.46 用 `socket.getaddrinfo` 查 A 记录，**在生产容器里完全失效**：运营商 DNS 劫持下任何域名都能解析（实测 `no-such-domain-xyz123.com` 也返回地址）→ 不存在的域照样发信、照样退信回用户 QQ 邮箱。
+- 改为 **DoH 查 MX**（`https://dns.alidns.com/resolve?type=MX`，3s 超时、1 小时内存缓存）：`Status=3`（NXDOMAIN）或无 MX/空 MX、RFC7505 null MX(`.`) → 400「邮箱域名不存在或未配置邮件服务」；查询本身失败 → fail-open 放过（不让网络抖动挡注册）。
+- 实测本机：qq.com→mx1/mx2.qq.com 放行；example.com(null MX)、sida-probe.example.com、no-such-domain-xyz123.com 全部拦下。
+- 补 DoH 结果缓存用例；`test_password_reset` 夹具桩掉 MX 查询（测试邮箱用 example.com，真实域名会被预检拦）。
+
 ### fix-验证码邮件头与域名预检（2026-12-08）
 
 - **缺 Date 头**：`MIMEText` 只设了 Subject/From/To，QQ 网关把缺失的 Date 显示成 `1970-01-01 07:59:59`（用户退信截图实测），既难看也更易判垃圾邮件。改为 `_build_message()` 统一补 `Date` / `Message-ID`，发件人名走 `formataddr("数智分析 SIDA", SMTP_USER)`。

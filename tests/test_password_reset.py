@@ -23,6 +23,10 @@ EMAIL = "reset-1023@example.com"
 def client(monkeypatch):
     monkeypatch.setattr("src.web.middleware.RATE_LIMIT_ENABLED", False)
     monkeypatch.setattr(ev, "_send_email", lambda *a, **k: True)
+    # 测试邮箱用 example.com（RFC 7505 null MX，真实网络会被域名预检拦下）
+    # → 桩掉 MX 查询，让用例专注在验证码/重置流程本身
+    monkeypatch.setattr(ev, "_mx_records", lambda d, **k: ["mx.test.invalid"])
+    ev._MX_CACHE.clear()
     db = SessionLocal()
     try:
         from tests.conftest import purge_users

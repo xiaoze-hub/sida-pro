@@ -265,31 +265,70 @@ def _build_message(to: str, subject: str, body: str, sender: str):
     return msg
 
 
-def domain_reject_reason(email_addr: str) -> str | None:
-    """域名能不能收信（粗筛）。返回拒绝原因；None = 放过。
+_MX_CACHE: dict[str, tuple[float, str | None]] = {}
+_MX_CACHE_TTL = 3600.0
 
-    只做 NXDOMAIN 级判断（`socket.getaddrinfo` 查 A/AAAA）：能挡住 `xxx@不存在的域`
-    这类手滑（实测 `sida-probe.example.com` 就是被 QQ 退信的典型）。
-    **判不了就放过**（解析器不可用/超时 → 不拦），否则网络抖动会挡掉真实注册。
-    MX 为空但 A 存在的域（如 example.com 的 null MX）这里拦不住，只能靠供应商退信。
+
+def _mx_records(domain: str, *, timeout: float = 3.0) -> list[str] | None:
+    """用 DoH 查 MX。返回 MX 目标列表；`None` = 查不了（网络/解析器问题）。
+
+    为什么不用 `socket.getaddrinfo`：生产容器的 DNS 被运营商劫持，
+    **任何**域名都返回 A 记录（实测 `no-such-domain-xyz123.com` 也可解析），
+    A 记录判断完全失效。MX 走 DoH(JSON) 才拿得到 NXDOMAIN 与真实 MX。
     """
-    import socket
+    import json
+    import urllib.parse
+    import urllib.request
 
-    domain = (email_addr or "").rsplit("@", 1)[-1].strip().lower()
+    url = "https://dns.alidns.com/resolve?" + urllib.parse.urlencode(
+        {"name": domain, "type": "MX"}
+    )
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as r:
+            payload = json.loads(r.read().decode("utf-8", "ignore"))
+    except Exception as e:  # noqa: BLE001 - 判不了就放过
+        logger.warning("[email_verify] MX 查询失败(不拦) domain=%s: %s", domain, e)
+        return None
+    status = payload.get("Status")
+    if status == 3:  # NXDOMAIN
+        return []
+    answers = payload.get("Answer") or []
+    return [
+        str(a.get("data", "")).split()[-1].rstrip(".")
+        for a in answers
+        if a.get("type") == 15 and a.get("data")
+    ]
+
+
+def domain_reject_reason(email_addr: str) -> str | None:
+    """域名能不能收信。返回拒绝原因；None = 放过。
+
+    判据是 **MX 记录**（DoH 查询，带 1 小时缓存）：
+    - NXDOMAIN（Status=3）或无任何 MX → 拒绝，文案让用户检查地址；
+    - MX 指向 `.`（RFC 7505 null MX）→ 拒绝（该域明确声明不收信）；
+    - 查询本身失败（超时/网络）→ **放过**（宁可让供应商退信，也不能因网络抖动挡住真实注册）。
+    """
+    import time
+
+    raw = (email_addr or "").strip()
+    if "@" not in raw:  # 格式门在调用方（EMAIL_RE），这里不越权判格式
+        return None
+    domain = raw.rsplit("@", 1)[-1].strip().lower()
     if not domain:
         return None
-    try:
-        socket.getaddrinfo(domain, None, proto=socket.IPPROTO_TCP)
-    except socket.gaierror as e:
-        code = getattr(e, "errno", None)
-        if code in (socket.EAI_NONAME, -2, -5):  # NXDOMAIN / 无此域
-            return "邮箱域名不存在，请检查地址是否输错"
-        logger.warning("[email_verify] 域名预检失败(不拦) domain=%s: %s", domain, e)
-        return None
-    except Exception as e:  # noqa: BLE001 - 判不了就放过
-        logger.warning("[email_verify] 域名预检异常(不拦) domain=%s: %s", domain, e)
-        return None
-    return None
+
+    cached = _MX_CACHE.get(domain)
+    now = time.time()
+    if cached and now - cached[0] < _MX_CACHE_TTL:
+        return cached[1]
+
+    records = _mx_records(domain)
+    reason: str | None = None
+    if records is not None:
+        if not records or records == ["."] or all(r in (".", "") for r in records):
+            reason = "邮箱域名不存在或未配置邮件服务，请检查地址是否输错"
+    _MX_CACHE[domain] = (now, reason)
+    return reason
 
 
 def _send_email(to: str, subject: str, body: str) -> bool:
