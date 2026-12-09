@@ -110,9 +110,15 @@ def test_render_failure_is_explicit_not_silent(monkeypatch):
 
 
 def test_missing_fonts_raise_instead_of_bitmap_fallback(monkeypatch):
+    """字体全无 + Pillow 内置可缩放字体也不可用 → 必须报错，不许发 11px 位图废图。
+
+    2026-12-08 起：`_FONT_CANDIDATES` 只是 Linux 候选，实际候选由 `_candidate_paths()`
+    按平台给；系统无字体时会退到 Pillow 内置可缩放字体（issue #98 Windows 场景）。
+    """
     import src.core.captcha as mod
 
-    monkeypatch.setattr(mod, "_FONT_CANDIDATES", ("/nonexistent/font.ttf",))
+    monkeypatch.setattr(mod, "_candidate_paths", lambda: [])
+    monkeypatch.setattr(mod, "_scalable_default", lambda size: None)
     with pytest.raises(cap.CaptchaUnavailable):
         cap.render_png("ABCDE")
 
