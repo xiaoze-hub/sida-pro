@@ -1,5 +1,13 @@
 ## [未发布]
 
+### feat-两融余额换源东财（TQ SC1 停更，2026-12-09）
+
+- **背景**：TQ `SCJYVALUE` 的 `SC1`（两融余额）客户端侧停更（最后 2026-10-16），库里 `market_sentiment_daily.margin_*` 停在 2026-09-22（281 行），`SC25` 也查无数据 → 「杠杆资金激进度」只能显示两个月前读数并标 `stale`。
+- **新源**：东财 `RPTA_RZRQ_LSHJ`（沪深两市融资融券合计，T+1）。**口径已对拍**：2026-09-22 `RZRQYE=2,656,308,160,058` 元 = 265,630,816 万元，与 TQ `SC1` 落库 265,630,817 万元一致（取整差 1）。
+- 新增 `src/collectors/margin_balance.py`：分页拉取（500/页）→ `RZYE`/`RQYE` 元÷1e4 → 万元，**只 UPDATE 已有情绪行**（行集由 `SC3` 骨架决定，不新建只有两融、其它列全 NULL 的行，避免污染 20 日均值基线）；缺失不补 0；缺骨架行如实计数返回。
+- 调度 `margin-balance-daily`（交易日 18:30，T+1 幂等重跑）；`CALIBER` 常量写明口径与单位，供 UI/接口引用。
+- 测试 `tests/test_margin_balance.py` 7 条（元→万元、缺失丢弃、只更新不新建、无骨架行显式失败、分页排序、上游空、口径文案）。
+
 ### fix-启动 advisory 锁改有界等待（2026-12-09）
 
 - **隐患**：`src/web/database.py::_startup_ddl_lock` 与 `src/web/migrations.py::run_versioned_migrations` 都用阻塞式 `SELECT pg_advisory_lock(k)`，PG 该函数**没有超时**。只要有一个会话持锁不放（进程半死/连接卡住），所有 worker 会**无限期**停在 `Waiting for application startup`，日志一行错误都没有 —— 2026-12-08 生产 502 卡 9 分钟即此形态，最终靠人工 `pg_terminate_backend` 恢复。

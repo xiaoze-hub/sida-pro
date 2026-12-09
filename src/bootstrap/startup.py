@@ -982,6 +982,26 @@ async def lifespan(app):
         except Exception as e:
             logger.error(f"指数日K落库注册失败: {e}")
 
+        # 两融余额每日采集(2026-12-09): TQ SC1 客户端停更, 改东财 RPTA_RZRQ_LSHJ(T+1)。
+        try:
+            from src.collectors.margin_balance import run_job as run_margin_balance_job
+
+            rt.scheduler.scheduler.add_job(
+                run_margin_balance_job,
+                "cron",
+                day_of_week="mon-fri",
+                hour=18,
+                minute=30,
+                id="margin-balance-daily",
+                name="两融余额每日采集",
+                replace_existing=True,
+                max_instances=1,
+                coalesce=True,
+            )
+            logger.info("两融余额每日采集已注册(交易日 18:30)")
+        except Exception as e:
+            logger.error(f"两融余额采集注册失败: {e}")
+
         # ETF 每日成交额(2026-12-05): 20 只国家队宽基 ETF 的日成交额, 供 250 日分位/连续放量。
         try:
             from src.core.etf_amount_store import run_job as run_etf_amount_job
