@@ -21,6 +21,19 @@ class _FakeDialect:
         self.name = name
 
 
+class _Result:
+    """`locks.acquire` 会对 try-lock 结果调 `.scalar()`，替身必须能应答。"""
+
+    def __init__(self, value):
+        self.value = value
+
+    def scalar(self):
+        return self.value
+
+    def fetchall(self):
+        return []
+
+
 class _FakeLockConn:
     def __init__(self) -> None:
         self.sqls: list[str] = []
@@ -35,7 +48,9 @@ class _FakeLockConn:
         if self.fail_on and self.fail_on in sql:
             raise ConnectionError(f"模拟连接故障: {sql}")
         self.sqls.append(sql)
-        return None
+        if "pg_try_advisory_lock" in sql:
+            return _Result(True)
+        return _Result(None)
 
     def close(self) -> None:
         self.closed = True
@@ -76,7 +91,8 @@ def test_pg_advisory_lock_wraps_inner(monkeypatch):
     assert eng.connect_calls == 1
     assert calls == ["inner"]
     sqls = eng.lock_conn.sqls
-    assert sqls and "pg_advisory_lock" in sqls[0]
+    # 2026-12-09 起用**非阻塞** try-lock（有界轮询），不再是裸 pg_advisory_lock
+    assert sqls and "pg_try_advisory_lock" in sqls[0]
     assert any("pg_advisory_unlock" in s for s in sqls)
     assert eng.lock_conn.closed is True
     # 顺序: lock 最先, unlock 在 inner 之后
@@ -100,7 +116,7 @@ def test_pg_advisory_unlock_even_when_inner_fails(monkeypatch):
 
 def test_pg_lock_acquire_failure_closes_conn_and_skips_inner(monkeypatch):
     eng = _FakePgEngine()
-    eng.lock_conn.fail_on = "pg_advisory_lock"
+    eng.lock_conn.fail_on = "pg_try_advisory_lock"
     inner_called: list[str] = []
     monkeypatch.setattr(
         mig, "_run_migrations_inner", lambda e: inner_called.append("inner")

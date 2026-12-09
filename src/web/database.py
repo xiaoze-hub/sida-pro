@@ -91,18 +91,24 @@ def _startup_ddl_lock(mig_engine):
         return
     key = 0x534944413031  # ASCII "SIDA01"
     conn = mig_engine.connect().execution_options(isolation_level="AUTOCOMMIT")
+    from src.db import locks
+
     try:
-        conn.execute(text("SELECT pg_advisory_lock(:k)"), {"k": key})
+        # 2026-12-09: 阻塞式 pg_advisory_lock 无超时 → 残留会话持锁时所有 worker 无限挂起
+        # （实测 2026-12-08 生产 502 卡 9 分钟，日志无错误）。改成有界获取，超时带持锁者诊断。
+        locks.acquire(
+            conn,
+            key,
+            label="启动 DDL 锁",
+            timeout_s=locks.timeout_from_env("STARTUP_LOCK_TIMEOUT_S"),
+        )
     except Exception:
         conn.close()
         raise
     try:
         yield
     finally:
-        try:
-            conn.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": key})
-        except Exception:  # noqa: BLE001 - 解锁失败不掩盖迁移原始异常; 断连会自动释放
-            logging.getLogger(__name__).warning("启动 DDL advisory unlock 失败(连接断开会自动释放)")
+        locks.release(conn, key)
         conn.close()
 
 
