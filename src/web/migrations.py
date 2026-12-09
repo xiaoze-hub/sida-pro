@@ -8001,10 +8001,17 @@ def run_versioned_migrations(engine: Engine) -> None:
     # 锁必须挂在独立 AUTOCOMMIT 连接上(会话锁随事务回滚即释放, 不能放进
     # per-migration 事务), 持锁横跨全部迁移事务, finally 中解锁+关连接。
     if engine.dialect.name == "postgresql":
+        from src.db import locks
+
         lock_conn = engine.connect().execution_options(isolation_level="AUTOCOMMIT")
         try:
-            lock_conn.execute(
-                text("SELECT pg_advisory_lock(:k)"), {"k": _MIGRATION_LOCK_KEY}
+            # 2026-12-09: 同 database._startup_ddl_lock —— 阻塞式拿锁无超时，残留会话
+            # 会把启动永久挂死（日志无错误）。改为有界等待 + 持锁者诊断。
+            locks.acquire(
+                lock_conn,
+                _MIGRATION_LOCK_KEY,
+                label="版本化迁移锁",
+                timeout_s=locks.timeout_from_env("MIGRATION_LOCK_TIMEOUT_S"),
             )
         except Exception:
             lock_conn.close()
@@ -8012,12 +8019,7 @@ def run_versioned_migrations(engine: Engine) -> None:
         try:
             _run_migrations_inner(engine)
         finally:
-            try:
-                lock_conn.execute(
-                    text("SELECT pg_advisory_unlock(:k)"), {"k": _MIGRATION_LOCK_KEY}
-                )
-            except Exception:  # noqa: BLE001 — 解锁失败不掩盖迁移原始异常; 连接断开会话锁自动释放
-                logger.warning("pg_advisory_unlock 失败(连接断开时会话锁自动释放)")
+            locks.release(lock_conn, _MIGRATION_LOCK_KEY)
             lock_conn.close()
     else:
         _run_migrations_inner(engine)

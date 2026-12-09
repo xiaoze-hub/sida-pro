@@ -1,5 +1,13 @@
 ## [未发布]
 
+### fix-启动 advisory 锁改有界等待（2026-12-09）
+
+- **隐患**：`src/web/database.py::_startup_ddl_lock` 与 `src/web/migrations.py::run_versioned_migrations` 都用阻塞式 `SELECT pg_advisory_lock(k)`，PG 该函数**没有超时**。只要有一个会话持锁不放（进程半死/连接卡住），所有 worker 会**无限期**停在 `Waiting for application startup`，日志一行错误都没有 —— 2026-12-08 生产 502 卡 9 分钟即此形态，最终靠人工 `pg_terminate_backend` 恢复。
+- 新增 `src/db/locks.py`：`pg_try_advisory_lock` + 有界轮询（默认 60s，`STARTUP_LOCK_TIMEOUT_S` / `MIGRATION_LOCK_TIMEOUT_S` 可调），超时抛 `AdvisoryLockTimeout` 并**打印持锁者**（pid/user/state/idle 秒数/最后 SQL 前 80 字），日志直接给出处置命令。
+- 语义仍是 fail-closed：拿不到锁就启动失败，绝不在 schema 不确定时对外服务；正常启动第一轮即拿到，无额外开销。
+- 已在生产 PG 用一次性 key 实测：诊断 SQL 语法正确、`lock_holders()` 能定位持锁 pid、释放后可重新获取。
+- 测试：`tests/test_advisory_lock_timeout.py` 9 条（立即获取/重试后获取/超时诊断/查不到持锁者/释放吞异常/env 钳制/64 位 key 拆分/两条接线用例）+ 真 PG 用例（有 `SIDA_TEST_PG_URL` 时跑）；`tests/test_migration_lock_and_failures.py` 三条旧断言同步改为 `pg_try_advisory_lock`。
+
 ### fix-验证码字体跨平台发现（issue #98，2026-12-09）
 
 - **现象**：Windows 上运行登录页验证码区域空白，接口返回 503「验证码服务不可用」。
