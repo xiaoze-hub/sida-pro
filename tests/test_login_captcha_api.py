@@ -172,3 +172,26 @@ def test_expired_token_is_rejected_even_if_row_survives(client, monkeypatch):
         "captcha_id": item.captcha_id, "captcha_code": item.answer,
     })
     assert r.status_code == 428
+
+
+def test_captcha_endpoint_works_without_system_fonts(client, monkeypatch):
+    """issue #98：Windows 上没有任何 Linux 字体路径时，验证码接口也必须返回图片，
+    而不是 503「验证码服务不可用」（前端表现为验证码区域空白）。"""
+    monkeypatch.setenv("AUTH_CAPTCHA_MODE", "always")  # conftest 默认 off
+    monkeypatch.setattr(cap, "_candidate_paths", lambda: [])
+    r = client.get("/api/auth/captcha")
+    assert r.status_code == 200, r.text
+    data = r.json()["data"]
+    assert data["enabled"] is True
+    assert data["image"].startswith("data:image/png;base64,")
+    assert data["captcha_id"]
+
+
+def test_captcha_endpoint_503_only_when_truly_unrenderable(client, monkeypatch):
+    """只有「字体 + 内置字体 + Pillow」全都没有时才允许 503（绝不静默放行）。"""
+    monkeypatch.setenv("AUTH_CAPTCHA_MODE", "always")
+    monkeypatch.setattr(cap, "_candidate_paths", lambda: [])
+    monkeypatch.setattr(cap, "_scalable_default", lambda size: None)
+    r = client.get("/api/auth/captcha")
+    assert r.status_code == 503
+    assert r.headers.get("cache-control") == "no-store"

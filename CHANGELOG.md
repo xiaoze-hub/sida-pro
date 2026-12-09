@@ -1,5 +1,12 @@
 ## [未发布]
 
+### fix-验证码字体跨平台发现（issue #98，2026-12-09）
+
+- **现象**：Windows 上运行登录页验证码区域空白，接口返回 503「验证码服务不可用」。
+- **根因**：`src/core/captcha.py` 的 `_FONT_CANDIDATES` 只有 Linux 路径（dejavu/liberation/noto），Windows 上一个都不存在 → `_font()` 抛 `CaptchaUnavailable` → 前端拿不到图。
+- **修法**：字体候选按平台发现 —— `CAPTCHA_FONT` 环境变量最优先（容器/精简系统可指到任意字体），其次 Windows `%WINDIR%\Fonts\`（arialbd/seguisb/segoeui/arial/tahoma/calibri/msyhbd）、macOS（Arial/Helvetica）、最后才是 Linux 那几条；全都缺时退到 **Pillow ≥10.1 的内置可缩放字体**（`load_default(size)`，实测 30px 清晰可读），只有连它都不可用才报 503 —— 绝不发 11px 位图废图、也不静默放行。
+- 测试：`tests/test_captcha_fonts.py`（Windows 候选路径、env 覆盖、内置字体兜底、无字体仍出 PNG、PNG 不含明文答案、真不可用才报错）+ 接口级两条（无系统字体时 `/api/auth/captcha` 仍 200 且有图；全不可用才 503 且带 `no-store`）。
+
 ### fix-域名预检改用 MX（DoH）而非 A 记录（2026-12-08）
 
 - v0.11.46 用 `socket.getaddrinfo` 查 A 记录，**在生产容器里完全失效**：运营商 DNS 劫持下任何域名都能解析（实测 `no-such-domain-xyz123.com` 也返回地址）→ 不存在的域照样发信、照样退信回用户 QQ 邮箱。

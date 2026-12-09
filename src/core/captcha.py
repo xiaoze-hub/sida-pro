@@ -28,6 +28,7 @@ import io
 import os
 import random
 import secrets
+import sys
 import time
 from dataclasses import dataclass
 
@@ -150,27 +151,102 @@ def parse_token(captcha_id: str | None, *, now: float | None = None) -> tuple[st
 # 图片渲染（Pillow）
 # ---------------------------------------------------------------------------
 
-_FONT_CANDIDATES = (
+# 字体候选：按平台给，**不要只写 Linux 路径** —— Windows 上跑（本地部署/开发）时
+# 原来一个都不存在 → `_font()` 抛 CaptchaUnavailable → /api/auth/captcha 返回 503
+# → 登录页验证码区域空着（issue #98 实测）。
+_LINUX_FONTS = (
     "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
     "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
     "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
     "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
     "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
 )
+# Windows：arialbd/seguisb 是系统必带的粗体，兼容精简版系统再往下退。
+_WINDOWS_FONT_FILES = (
+    "arialbd.ttf",
+    "seguisb.ttf",
+    "segoeui.ttf",
+    "arial.ttf",
+    "tahoma.ttf",
+    "calibri.ttf",
+    "msyhbd.ttc",  # 微软雅黑（部分精简系统才有）
+)
+_MACOS_FONTS = (
+    "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+    "/System/Library/Fonts/Supplemental/Arial.ttf",
+    "/System/Library/Fonts/Helvetica.ttc",
+    "/Library/Fonts/Arial.ttf",
+)
+
+# 兼容老引用（测试/外部代码可能读过这个元组）
+_FONT_CANDIDATES = _LINUX_FONTS
+
+
+def _candidate_paths() -> list[str]:
+    """按「显式配置 → 当前平台 → 各平台兜底」给出字体路径候选。
+
+    `CAPTCHA_FONT` 最优先：容器/精简系统可以把字体放在任意位置，不必改代码。
+    """
+    paths: list[str] = []
+    override = (os.getenv("CAPTCHA_FONT") or "").strip()
+    if override:
+        paths.append(override)
+
+    win_dir = os.environ.get("WINDIR") or os.environ.get("SystemRoot") or ""
+    if os.name == "nt" or (win_dir and os.path.isdir(win_dir)):
+        base = (win_dir or r"C:\Windows").rstrip("\\/")
+        # 用反斜杠显式拼：这是 Windows 路径，不能用 os.path.join（在 Linux 上跑测试时会拼成 /）
+        paths.extend(f"{base}\\Fonts\\{name}" for name in _WINDOWS_FONT_FILES)
+    if sys.platform == "darwin":
+        paths.extend(_MACOS_FONTS)
+    paths.extend(_LINUX_FONTS)
+    return paths
+
+
+def _scalable_default(size: int):
+    """Pillow ≥10.1 的 `load_default(size)` 返回**可缩放**字体（内置 Aileron）。
+
+    这是「系统一个字体都没有」时的最后兜底（Windows 精简版 / scratch 镜像）。
+    老版本 Pillow 只有 11px 位图字体，渲染出来基本不可读 → 判为不可用。
+    """
+    from PIL import ImageFont
+
+    try:
+        font = ImageFont.load_default(size=size)
+    except TypeError:  # Pillow < 10.1
+        return None
+    except Exception:  # noqa: BLE001
+        return None
+    try:
+        bbox = font.getbbox("A")
+        height = (bbox[3] - bbox[1]) if bbox else 0
+    except Exception:  # noqa: BLE001
+        return None
+    return font if height >= size * 0.6 else None
 
 
 def _font(size: int):
+    """取一个 size 号的字体：显式配置 → 平台字体 → Pillow 内置可缩放字体 → 报错。"""
     from PIL import ImageFont
 
-    for path in _FONT_CANDIDATES:
-        if os.path.exists(path):
-            try:
-                return ImageFont.truetype(path, size)
-            except OSError:
-                continue
+    tried: list[str] = []
+    for path in _candidate_paths():
+        if not path or not os.path.exists(path):
+            continue
+        tried.append(path)
+        try:
+            return ImageFont.truetype(path, size)
+        except OSError:
+            continue
+    fallback = _scalable_default(size)
+    if fallback is not None:
+        return fallback
     # 位图默认字体无视 size（≈11px），在 132x44 上再旋转/加噪基本看不清 ——
-    # 生产镜像已有 DejaVu（实测），走到这里说明镜像缺字体：宁可报错也不要发废图。
-    raise CaptchaUnavailable("缺少可用字体（dejavu/liberation/noto 都不存在）")
+    # 宁可报错也不要发废图。
+    raise CaptchaUnavailable(
+        "缺少可用字体（CAPTCHA_FONT 未设置；dejavu/liberation/noto/Windows 系统字体都不存在；"
+        f"Pillow 内置可缩放字体不可用）。已尝试: {tried[:3] or '无'}"
+    )
 
 
 def render_png(answer: str, *, seed: int | None = None) -> bytes:
