@@ -350,3 +350,98 @@ def fg_leverage(days: int = Query(300, ge=60, le=800)) -> dict:
         "stale": bool(lag is not None and lag > 3),
         **scored,
     }
+
+# ---------------------------------------------------------------- 股指期货贴水/净持仓
+FUTURES_PRODUCTS = ("IH", "IC", "IM")
+FUTURES_PRODUCT_NAMES = {"IH": "上证50", "IC": "中证500", "IM": "中证1000"}
+FUTURES_CHANGE_WINDOW = 20
+
+
+@router.get("/futures")
+async def market_futures(
+    days: int = Query(60, ge=5, le=250, description="返回最近 N 个交易日"),
+) -> dict:
+    """IH/IC/IM 前20会员净持仓 + 年化贴水率（2026-12-10）。
+
+    路径：`/api/market/fear-greed/futures`。数据来自中金所盘后排名（净持仓）+ 新浪期货价 +
+    库内指数日K（现货）。**贴水为正**；期货或现货任一缺失时 `basis_pct/annualized_pct` 为 null。
+    """
+    from sqlalchemy import text as sql_text
+
+    from src.db.session import SessionLocal
+
+    sess = SessionLocal()
+    try:
+        rows = sess.execute(
+            sql_text(
+                "SELECT trade_date, product, contract, net_position, long_position, short_position, "
+                "       futures_close, spot_close, days_to_expiry, basis_pct, annualized_pct "
+                "FROM index_futures_daily ORDER BY trade_date DESC LIMIT :lim"
+            ),
+            {"lim": int(days) * len(FUTURES_PRODUCTS)},
+        ).fetchall()
+    finally:
+        sess.close()
+
+    by_product: dict[str, list[dict]] = {p: [] for p in FUTURES_PRODUCTS}
+    for r in rows:
+        d = str(r[0])[:10]
+        product = str(r[1])
+        if product not in by_product:
+            continue
+        by_product[product].append(
+            {
+                "date": d,
+                "contract": r[2],
+                "net_position": None if r[3] is None else int(r[3]),
+                "long_position": None if r[4] is None else int(r[4]),
+                "short_position": None if r[5] is None else int(r[5]),
+                "futures_close": r[6],
+                "spot_close": r[7],
+                "days_to_expiry": r[8],
+                "basis_pct": r[9],
+                "annualized_pct": r[10],
+            }
+        )
+
+    latest: dict[str, dict] = {}
+    for product, items in by_product.items():
+        items.sort(key=lambda x: x["date"])
+        by_product[product] = items
+        if not items:
+            continue
+        cur = dict(items[-1])
+        nets = [i["net_position"] for i in items if i["net_position"] is not None]
+        if len(nets) > FUTURES_CHANGE_WINDOW:
+            cur["net_change"] = nets[-1] - nets[-1 - FUTURES_CHANGE_WINDOW]
+            cur["net_change_window"] = FUTURES_CHANGE_WINDOW
+        latest[product] = cur
+
+    # 滞后判定：最新日期距今天数（自然日）> 5 视为停更
+    stale = False
+    lag_days = None
+    if latest:
+        newest = max(v["date"] for v in latest.values())
+        try:
+            from src.core.trade_phase import cn_now
+
+            lag_days = (cn_now().date() - _date.fromisoformat(newest)).days
+            stale = lag_days > 5
+        except Exception:  # noqa: BLE001
+            logger.warning("期指滞后计算失败 newest=%s", newest, exc_info=True)
+
+    return {
+        "ok": bool(latest),
+        "products": [
+            {"product": p, "name": FUTURES_PRODUCT_NAMES[p], "latest": latest.get(p), "items": by_product[p]}
+            for p in FUTURES_PRODUCTS
+        ],
+        "latest": latest,
+        "stale": stale,
+        "lag_days": lag_days,
+        "caliber": (
+            "净持仓=中金所前20会员 Σ持买单量−Σ持卖单量（当月合约，手，正=多头净持仓）；"
+            "贴水=(现货−期货)/现货×100，正=贴水；年化=贴水×365/到期天数（交割月第三个周五）。"
+            "期货价取新浪 nf_合约，现货取库内指数日K；任一缺失则该列 null，不做外推。"
+        ),
+    }

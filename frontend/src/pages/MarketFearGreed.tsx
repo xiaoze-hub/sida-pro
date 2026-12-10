@@ -313,12 +313,28 @@ function DimAxis() {
   )
 }
 
+type FutItem = {
+  date: string
+  contract: string
+  net_position: number | null
+  net_change?: number | null
+  net_change_window?: number
+  basis_pct: number | null
+  annualized_pct: number | null
+  days_to_expiry: number | null
+  spot_close: number | null
+  futures_close: number | null
+}
+type FutProduct = { product: string; name: string; latest: FutItem | null; items: FutItem[] }
+type FuturesResp = { ok: boolean; products: FutProduct[]; stale?: boolean; lag_days?: number | null; caliber?: string }
+
 export default function MarketFearGreedPage() {
   const [latest, setLatest] = useState<LatestResp | null>(null)
   const [seriesMap, setSeriesMap] = useState<Record<string, SeriesResp>>({})
   const [selected, setSelected] = useState<string>('000001')
   const [comp, setComp] = useState<CompResp | null>(null)
   const [lev, setLev] = useState<LeverageResp | null>(null)
+  const [fut, setFut] = useState<FuturesResp | null>(null)
   const [loading, setLoading] = useState(true)
   const [err, setErr] = useState<string | null>(null)
 
@@ -344,6 +360,8 @@ export default function MarketFearGreedPage() {
       if (symbols.length && !symbols.includes(selected)) setSelected(symbols[0])
       // 杠杆资金激进度（两融）：与恐贪彼此独立，取不到不影响主读数
       setLev(await fetchAPI<LeverageResp>('/market/fear-greed/leverage', { cacheMode: false }).catch(() => null))
+      // 股指期货净持仓+贴水：中金所盘后排名 + 新浪期货价，缺数据不影响恐贪主读数
+      setFut(await fetchAPI<FuturesResp>('/market/fear-greed/futures?days=60', { cacheMode: false }).catch(() => null))
     } catch (e) {
       setErr(e instanceof Error ? e.message : '请求失败')
     } finally {
@@ -472,6 +490,62 @@ export default function MarketFearGreedPage() {
         {lev?.stale ? <span className="text-xs text-stock-down">序列已停更，读数非当前</span> : null}
         <span className="w-full text-xs text-muted-foreground">
           {lev?.reason ?? `口径：两融余额 ${lev?.window ?? 20} 交易日变化率，取过去 ${lev?.pct_window ?? 250} 个交易日变化率的分位（0-100）。`}
+        </span>
+      </section>
+
+      {/* 股指期货 IH/IC/IM：前20会员净持仓 + 年化贴水（2026-12-10） */}
+      <section className="flex flex-wrap items-baseline gap-x-5 gap-y-1 border-b border-border pb-3">
+        <h2 className="text-[16px]">股指期货</h2>
+        {fut?.products?.length ? (
+          fut.products.map((p) => {
+            const it = p.latest
+            return (
+              <span key={p.product} className="flex items-baseline gap-x-2 text-[14px]">
+                <b className="text-foreground">{p.product}</b>
+                <span className="text-muted-foreground">{p.name}</span>
+                {it ? (
+                  <>
+                    <span>
+                      净持仓{' '}
+                      <b className="font-mono tabular-nums text-foreground">
+                        {it.net_position == null ? '—' : it.net_position}
+                      </b>
+                      <span className="text-muted-foreground">手</span>
+                    </span>
+                    {typeof it.net_change === 'number' ? (
+                      <span className={`font-mono tabular-nums ${it.net_change > 0 ? 'text-stock-up' : it.net_change < 0 ? 'text-stock-down' : 'text-muted-foreground'}`}>
+                        {it.net_change > 0 ? '+' : ''}
+                        {it.net_change}
+                        <span className="text-muted-foreground">/{it.net_change_window ?? 20}日</span>
+                      </span>
+                    ) : null}
+                    <span>
+                      贴水{' '}
+                      <b className="font-mono tabular-nums text-foreground">
+                        {it.basis_pct == null ? '—' : `${safeFixed(it.basis_pct, 2)}%`}
+                      </b>
+                      {it.annualized_pct != null ? (
+                        <span className="text-muted-foreground">（年化 {safeFixed(it.annualized_pct, 1)}%）</span>
+                      ) : null}
+                    </span>
+                    <span className="text-muted-foreground">
+                      {it.contract}
+                      {it.days_to_expiry != null ? ` · 距到期 ${it.days_to_expiry} 天` : ''}
+                    </span>
+                  </>
+                ) : (
+                  <span className="text-muted-foreground">无数据</span>
+                )}
+              </span>
+            )
+          })
+        ) : (
+          <span className="text-[14px] text-muted-foreground">无数据（中金所排名盘后发布，尚未采集）</span>
+        )}
+        {fut?.stale ? <span className="text-xs text-stock-down">数据已停更（滞后 {fut.lag_days ?? '—'} 天）</span> : null}
+        <span className="w-full text-xs text-muted-foreground">
+          {fut?.caliber ??
+            '净持仓=中金所前20会员 Σ持买单量−Σ持卖单量（当月合约，手；正=多头净持仓）；贴水=(现货−期货)/现货×100，正=贴水；年化=贴水×365/到期天数。'}
         </span>
       </section>
 

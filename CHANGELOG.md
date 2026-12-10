@@ -1,5 +1,19 @@
 ## [未发布]
 
+### feat-股指期货净持仓+年化贴水（IH/IC/IM，2026-12-10）
+
+- **缺口**：`sentiment_daily.ih/ic/im_net_position` 取自 TQ `SC5/SC6/SC7`，实测停在 **2026-10-19**；且只有净持仓、没有贴水。
+- 迁移 **258** 新增 `index_futures_daily`（`trade_date+product` 主键）：前20会员多/空/净持仓、成交量、期货收盘、现货收盘、距到期天数、`basis_pct`、`annualized_pct`。
+- 新增 `src/collectors/cffex_futures.py`：
+  - 净持仓走**中金所** `http://www.cffex.com.cn/sj/ccpm/<YYYYMM>/<DD>/<P>_1.csv`（GBK；同一文件内含成交量/持买单量/持卖单量三张前20排名 → `Σ买 − Σ卖`）；
+  - 当日期货价走新浪 `nf_<合约>`（失败退 `nf_XX0`）；历史回补走东财 `220.<合约>` 日K（**实测 `8.IM2612` 为 null、`220.IM2612` 有数**）；
+  - 现货走库内指数日K：新增 `000016`（上证50）/`000852`（中证1000）到指数宇宙，IH/IC/IM 各有现货锚；
+  - 贴水 `=(现货−期货)/现货×100`（**正=贴水**），年化 `=贴水×365/到期天数`，到期日=交割月**第三个周五**；任一价缺失 → 贴水/年化一并 NULL，不拿单边价硬算。
+- 调度 `index-futures-daily`（交易日 17:10）；`run_job` 幂等；`backfill()` 支持区间回补（逐日中金所 CSV + 每个合约只拉一次历史价 + 一次区间现货查询）。
+- API `GET /api/market/fear-greed/futures?days=60`：三品种 `latest`（含 `net_change` 20 日变化）+ `items` 序列 + `stale/lag_days` + 口径文案。
+- `/fear-greed` 页新增「股指期货」行：IH/IC/IM 各自净持仓（手）、20 日变化、贴水%（年化%）、合约与距到期天数，停更显式标红。
+- 测试 7 条：中金所三榜同文件解析、当月合约选择、第三个周五、贴水符号/年化、只更新已有情绪行、缺数据拒绝、回补三源按日对齐。
+
 ### fix-改密用例还要求「全清 owner」（2026-12-10）
 
 - v0.11.52 只清了 `admin` 用户与 AppSettings 凭据键，CI 仍红：同分片前面的用例会留下**别的 username 的 owner**，而 `ensure_admin` 只在「库里一个 owner 都没有」时才用 env 引导 → `login('admin')` 仍 401。

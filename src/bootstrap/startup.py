@@ -1022,6 +1022,26 @@ async def lifespan(app):
         except Exception as e:
             logger.error(f"ETF 成交额落库注册失败: {e}")
 
+        # 股指期货净持仓 + 贴水(2026-12-10): 中金所盘后排名 ~15:30 发布 → 交易日 17:10
+        try:
+            from src.collectors.cffex_futures import run_job as index_futures_job
+
+            rt.scheduler.scheduler.add_job(
+                index_futures_job,
+                "cron",
+                day_of_week="mon-fri",
+                hour=17,
+                minute=10,
+                id="index-futures-daily",
+                name="股指期货净持仓+贴水",
+                replace_existing=True,
+                max_instances=1,
+                coalesce=True,
+            )
+            logger.info("股指期货净持仓+贴水已注册(交易日 17:10)")
+        except Exception as e:
+            logger.error(f"股指期货任务注册失败: {e}")
+
         # 龙虎榜每日增量(2026-09-10, 妖股因子 lhb 维数据底座): 交易日 17:45
         # 榜单 ~17:30 发布 → 拉近 3 个交易日落 dragon_tiger_events → 有新行的股票因子重算
         try:
