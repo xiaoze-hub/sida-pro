@@ -246,23 +246,14 @@ def sina_futures_history(contract: str, *, timeout: int = 20) -> dict[str, float
 
 
 def spot_closes(symbols: Sequence[str], day: date, session_factory=None) -> dict[str, float]:
-    """库内指数日K → {symbol: close}（只认**当日**那根，不做前值沿用）。"""
-    from sqlalchemy import text
+    """当日指数现货收盘 → {symbol: close}。
 
-    if session_factory is None:
-        from src.db.session import SessionLocal as session_factory  # type: ignore[assignment]
-    sess = session_factory()
-    try:
-        rows = sess.execute(
-            text(
-                "SELECT symbol, close FROM klines "
-                "WHERE period='1d' AND market='CN' AND ts::date = :d AND symbol = ANY(:syms)"
-            ),
-            {"d": day, "syms": list(symbols)},
-        ).fetchall()
-    finally:
-        sess.close()
-    return {str(r[0]).split(".")[0]: float(r[1]) for r in rows if r[1] is not None}
+    2026-12-11 修正：原先走库内 `klines` 裸代码（`000905` 会命中深市个股，spot 变成 8.9），
+    现在统一委托 `_spot_close_map`（TQ 指数、带 .SH 后缀），只认**当日**那根，不沿用前值。
+    """
+    iso = day.isoformat()
+    pairs = _spot_close_map(symbols, day, day, session_factory=session_factory)
+    return {sym: close for (sym, d), close in pairs.items() if d == iso}
 
 
 def sync_index_futures(

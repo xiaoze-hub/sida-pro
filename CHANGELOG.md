@@ -1,5 +1,12 @@
 ## [未发布]
 
+### fix-当日同步仍走旧现货路径（贴水变成 −73394%，2026-12-11 00:2x 生产实测）
+
+- 现象：`index_futures_daily` 里 12-10 IC `spot_close=8.9`、IM=4.68 → `basis_pct` 分别 **−73394%/−131758%**。
+- 根因：上一版只把 **回补**（`_spot_close_map`）改成了 TQ 指数，**当日同步**走的是另一个函数 `spot_closes()`，
+  它仍在查库内 `klines` 裸代码 —— `000905` 命中深市个股（8.9），`000852` 命中另一只（4.68）；IH 则查不到 → NULL。
+- 修法：`spot_closes()` 直接委托 `_spot_close_map`（TQ、`.SH` 后缀、只认当日），只保留一个取价实现。
+
 ### fix-期指用例夹具改用紧凑日期键（2026-12-11）
 
 - v0.11.59 CI 红：`test_sync_writes_basis_and_updates_legacy_column` 断言旧列 `-11808` 实际 `0.0` ——
