@@ -349,6 +349,30 @@ def _spot_close_map(symbols: Sequence[str], start: date, end: date, session_fact
     return out
 
 
+
+LEGACY_SENTIMENT_TABLE = "market_sentiment_daily"
+
+
+def _legacy_sentiment_available(engine) -> bool:
+    """兼容旧列写回前先探表：真名是 `market_sentiment_daily`，某些环境没有该表。
+
+    在**独立连接**上探测并在失败后回滚，避免把写事务打进 aborted 状态
+    （2026-12-10 生产实测：直接 UPDATE 不存在的表会让整笔 upsert 一起回滚）。
+    """
+    from sqlalchemy import text
+
+    try:
+        with engine.connect() as conn:
+            try:
+                return conn.execute(text("SELECT to_regclass(:t)"), {"t": LEGACY_SENTIMENT_TABLE}).scalar() is not None
+            except Exception:  # noqa: BLE001 - sqlite 没有 to_regclass
+                conn.rollback()
+                conn.execute(text(f"SELECT 1 FROM {LEGACY_SENTIMENT_TABLE} LIMIT 1"))
+                return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _upsert_rows(rows: list[dict[str, Any]], session_factory=None) -> int:
     """落库（幂等 upsert + 兼容旧列 UPDATE）。返回写入行数。"""
     from sqlalchemy import text
@@ -357,6 +381,7 @@ def _upsert_rows(rows: list[dict[str, Any]], session_factory=None) -> int:
         from src.db.session import SessionLocal as session_factory  # type: ignore[assignment]
     sess = session_factory()
     written = 0
+    legacy_ok = _legacy_sentiment_available(sess.get_bind())
     try:
         for r in rows:
             sess.execute(
@@ -390,11 +415,12 @@ def _upsert_rows(rows: list[dict[str, Any]], session_factory=None) -> int:
                     "now": datetime.now(timezone.utc),
                 },
             )
-            col = f"{r['product'].lower()}_net_position"
-            sess.execute(
-                text(f"UPDATE sentiment_daily SET {col} = :n WHERE trade_date = :td"),
-                {"n": r["net"], "td": r["trade_date"]},
-            )
+            if legacy_ok:
+                col = f"{r['product'].lower()}_net_position"
+                sess.execute(
+                    text(f"UPDATE {LEGACY_SENTIMENT_TABLE} SET {col} = :n WHERE trade_date = :td"),
+                    {"n": r["net"], "td": r["trade_date"]},
+                )
             written += 1
         sess.commit()
     finally:
