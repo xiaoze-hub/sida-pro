@@ -50,9 +50,6 @@ INDEX_UNIVERSE: tuple[dict, ...] = (
     # 2026-12-04: 恐贪看板(4指数)需要科创50/中证500 的连续日K → 250 日分位
     {"symbol": "000688", "name": "科创50", "market": "CN"},
     {"symbol": "000905", "name": "中证500", "market": "CN"},
-    # 2026-12-10: 股指期货贴水(IH/IM)需要现货锚 → 上证50 / 中证1000
-    {"symbol": "000016", "name": "上证50", "market": "CN"},
-    {"symbol": "000852", "name": "中证1000", "market": "CN"},
     {"symbol": "HSI", "name": "恒生指数", "market": "HK"},
     {"symbol": "IXIC", "name": "纳斯达克", "market": "US"},
     {"symbol": "DJI", "name": "道琼斯", "market": "US"},
