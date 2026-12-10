@@ -42,6 +42,10 @@ class BreadthBar:
     flat: int = 0
     up_volume: float = 0.0
     down_volume: float = 0.0
+    # 2026-12-10: 额口径（金额=元）。成交额按涨/跌方向汇总 —— 用来回答「钱够不够」，
+    # 与家数口径（够不够多）区分开。None 表示当日无额数据（绝不补 0 冒充）。
+    up_amount: float | None = None
+    down_amount: float | None = None
 
 
 def _sma(values: Sequence[float], window: int) -> list[float | None]:
@@ -148,8 +152,51 @@ def compute_series(bars: Sequence[BreadthBar]) -> list[dict[str, Any]]:
                 "mcl_summation": round(summ, 2) if mcl_v is not None else None,
                 "stix": None if stix[i] is None else round(stix[i], 2),
                 "up_ratio": None if pct[i] is None else round(pct[i], 2),
+                **_amount_metrics(b),
             }
         )
+    return out
+
+
+def _amount_metrics(bar: BreadthBar) -> dict[str, Any]:
+    """额/量口径的派生指标（2026-12-10）。
+
+    口径对照（全市场当日）：
+      涨家占比 up_ratio      = 涨家 /（涨家+跌家）            —— 「票」够不够多
+      涨额占比 up_amount_ratio = 涨额 /（涨额+跌额）            —— 「钱」够不够多
+      额价差 amount_spread   = 涨额占比 − 涨家占比            —— 正=钱强于票
+      TRIN_额 trin_amount    =（涨家/跌家）/（涨额/跌额）      —— <1 表示资金强于宽度
+      量价差 volume_spread   = 涨量占比 − 涨家占比            —— 负=放量（跌方放量）
+
+    任一分子分母缺失 → None（不补 0、不外推）。
+    """
+    up_a, down_a = bar.up_amount, bar.down_amount
+    out: dict[str, Any] = {
+        "up_amount": up_a,
+        "down_amount": down_a,
+        "up_amount_ratio": None,
+        "amount_spread": None,
+        "trin_amount": None,
+        "up_volume_ratio": None,
+        "volume_spread": None,
+    }
+    up_ratio = _pct_up(bar)
+    total_amt = (up_a or 0.0) + (down_a or 0.0)
+    if up_a is not None and down_a is not None and total_amt > 0:
+        ratio_a = up_a / total_amt * 100.0
+        out["up_amount_ratio"] = round(ratio_a, 2)
+        if up_ratio is not None:
+            out["amount_spread"] = round(ratio_a - up_ratio, 2)
+        r_upd = _ratio(bar.up, bar.down)
+        r_amt = _ratio(up_a, down_a)
+        if r_upd is not None and r_amt not in (None, 0):
+            out["trin_amount"] = round(r_upd / r_amt, 4)
+    total_vol = (bar.up_volume or 0.0) + (bar.down_volume or 0.0)
+    if total_vol > 0:
+        ratio_v = (bar.up_volume or 0.0) / total_vol * 100.0
+        out["up_volume_ratio"] = round(ratio_v, 2)
+        if up_ratio is not None:
+            out["volume_spread"] = round(ratio_v - up_ratio, 2)
     return out
 
 

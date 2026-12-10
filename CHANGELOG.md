@@ -1,5 +1,14 @@
 ## [未发布]
 
+### feat-市场宽度额口径（涨额占比/额价差/TRIN_额/量价差，2026-12-10）
+
+- **缺口**：`market_breadth_daily` 只有家数与成交量（`up_volume/down_volume`），只能算「票够不够多」，算不出「钱够不够多」。
+- 迁移 **257** 给该表加 `up_amount`/`down_amount`（单位**元**）与派生列 `up_amount_ratio`/`amount_spread`/`trin_amount`/`up_volume_ratio`/`volume_spread`。
+- 新增 `src/collectors/market_breadth_amount.py`：TQ `get_market_data(period="1d")` 批量取全市场日线 `Amount`（万元×1e4），按**今收 vs 昨收**分方向汇总；只 UPDATE 已有宽度行、缺方向一侧写 NULL（不写 0）。实测 10 只×250 根 = 0.14s，全市场约 1 分钟可回补 250 天。
+- `MarketBreadthScheduler._job` 改为**先补额口径、再算家数序列**（否则派生列每次重算都被冲成 NULL）；`/api/market-data/breadth-history` 增返 7 个额口径字段。
+- `/theme-mood` 情绪温度块下新增一行「额口径」读数（涨家占比 / 涨额占比 / 额价差 / TRIN_额 / 量价差），并在同屏写明判读规则。
+- 测试：`tests/test_breadth_amount.py` 6 条 —— 用**博主截图那组数**（涨 4381/跌 1035、涨家 80.89%、涨额 83.31%、额价差 +2.42、TRIN_额 0.848、量价差 −0.74）做回归基准，验证三个派生值能精确重算；另覆盖缺失不写 0、方向判定、批次换算、只更新已有行。
+
 ### docs-移除 docs 内截图与位图（2026-12-10）
 
 - `docs/` 原先 42MB / 313 个文件，其中 **38MB 是 PNG/GIF/MP4**（`docs/research/shots_ui_audit` 38 张、`shots_live_audit` 31 张、`docs/screenshots/w37` 25 张、logo 候选 9 张等），代码零引用，只是历史审计的留证截图。

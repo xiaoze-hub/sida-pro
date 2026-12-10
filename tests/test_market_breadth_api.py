@@ -24,9 +24,16 @@ class _FakeSession:
         pass
 
 
-def _row(d, up, down, flat, syms, temp):
-    # 顺序: trade_date, up, down, flat, symbols, adl, adr, arms, bti, bti_thrust, mcl, mcl_summation, stix, up_ratio, sentiment_score
-    return (d, up, down, flat, syms, 0.0, 0.0, 0.0, 0.0, 0, 0.0, 0.0, 0.0, 0.0, temp)
+def _row(d, up, down, flat, syms, temp, up_amount=None, down_amount=None,
+         up_amount_ratio=None, amount_spread=None, trin_amount=None,
+         up_volume_ratio=None, volume_spread=None):
+    # 顺序: trade_date, up, down, flat, symbols, adl, adr, arms, bti, bti_thrust,
+    #       mcl, mcl_summation, stix, up_ratio, sentiment_score,
+    #       up_amount, down_amount, up_amount_ratio, amount_spread,
+    #       trin_amount, up_volume_ratio, volume_spread（后 7 列 = 迁移 257 额口径）
+    return (d, up, down, flat, syms, 0.0, 0.0, 0.0, 0.0, 0, 0.0, 0.0, 0.0, 0.0, temp,
+            up_amount, down_amount, up_amount_ratio, amount_spread,
+            trin_amount, up_volume_ratio, volume_spread)
 
 
 def _call(monkeypatch, rows=None, boom=False):

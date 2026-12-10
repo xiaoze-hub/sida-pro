@@ -7470,6 +7470,43 @@ def _m250_prediction_outcome_versions_and_system_scope(conn: Connection) -> None
         )
 
 
+def _m257_breadth_amount(conn: Connection) -> None:
+    """市场宽度的**额口径**列（2026-12-10）。
+
+    背景：`market_breadth_daily` 只有家数与**成交量**（`up_volume/down_volume`），
+    算得出「票够不够多」，算不出「钱够不够多」。要复刻「涨额占比 / 额价差 / TRIN_额 /
+    量价差」就必须有按涨跌方向汇总的**成交额**。
+
+    口径：
+    - `up_amount`/`down_amount` 单位**元**（TQ 日线 `Amount` 是万元，入表前 ×1e4）；
+    - 缺失写 NULL，不写 0（0 会被当成真实成交额参与占比计算）；
+    - 派生列 `up_amount_ratio`(涨额占比,%)、`amount_spread`(额价差, pp)、
+      `trin_amount`(TRIN_额)、`up_volume_ratio`(涨量占比,%)、`volume_spread`(量价差, pp)
+      与家数口径的 `up_ratio` 并列，判定时两者必须同时看。
+    """
+    if not _has_table(conn, "market_breadth_daily"):
+        return
+    existing = {r[0] for r in conn.execute(text("SELECT column_name FROM information_schema.columns WHERE table_name = 'market_breadth_daily'"))} if conn.dialect.name == "postgresql" else set()
+    if conn.dialect.name == "postgresql":
+        for col, ddl in (
+            ("up_amount", "DOUBLE PRECISION"),
+            ("down_amount", "DOUBLE PRECISION"),
+            ("up_amount_ratio", "DOUBLE PRECISION"),
+            ("amount_spread", "DOUBLE PRECISION"),
+            ("trin_amount", "DOUBLE PRECISION"),
+            ("up_volume_ratio", "DOUBLE PRECISION"),
+            ("volume_spread", "DOUBLE PRECISION"),
+        ):
+            if col not in existing:
+                conn.execute(text(f"ALTER TABLE market_breadth_daily ADD COLUMN {col} {ddl}"))
+    else:  # SQLite：PRAGMA 查列名，逐列补
+        cols = {r[1] for r in conn.execute(text("PRAGMA table_info(market_breadth_daily)"))}
+        for col in ("up_amount", "down_amount", "up_amount_ratio", "amount_spread",
+                    "trin_amount", "up_volume_ratio", "volume_spread"):
+            if col not in cols:
+                conn.execute(text(f"ALTER TABLE market_breadth_daily ADD COLUMN {col} FLOAT"))
+
+
 def _m256_email_verify_code(conn: Connection) -> None:
     """邮箱验证码落库（2026-12-06）。
 
@@ -7964,6 +8001,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(254, "session_validation", _m254_session_validation),
     Migration(255, "etf_daily_amount", _m255_etf_daily_amount),
     Migration(256, "email_verify_code", _m256_email_verify_code),
+    Migration(257, "breadth_amount", _m257_breadth_amount),
 )
 
 
