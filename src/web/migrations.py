@@ -7470,6 +7470,49 @@ def _m250_prediction_outcome_versions_and_system_scope(conn: Connection) -> None
         )
 
 
+def _m258_index_futures_daily(conn: Connection) -> None:
+    """股指期货（IH/IC/IM）日度：前20会员净持仓 + 年化贴水率（2026-12-10）。
+
+    动机：现有 `sentiment_daily.ih/ic/im_net_position` 取自 TQ `SC5/SC6/SC7`，
+    该序列停在 2026-10-19；且只有净持仓、没有贴水。
+
+    数据源（均为免费直连，生产机已实测通）：
+    - 持仓：中金所 `http://www.cffex.com.cn/sj/ccpm/<YYYYMM>/<DD>/<P>_1.csv`（GBK，
+      同一文件内含成交量/持买单量/持卖单量三张前20排名）→ 净持仓 = Σ买 − Σ卖；
+    - 期货价：新浪 `nf_<合约>`（收盘后取当日结算前后最后价）；
+    - 现货价：库内 `klines` 指数日K（000016 上证50 / 000905 中证500 / 000852 中证1000）。
+
+    口径：`basis_pct = (spot − fut) / spot × 100`（**贴水为正**），
+    `annualized_pct = basis_pct × 365 / days_to_expiry`（到期日=交割月第三个周五）。
+    任一价缺失 → 该列 NULL 且 `basis_pct/annualized_pct` 一并 NULL（不拿单边价算）。
+    """
+    if not _has_table(conn, "index_futures_daily"):
+        conn.execute(text("""
+            CREATE TABLE index_futures_daily (
+                trade_date DATE NOT NULL,
+                product VARCHAR(8) NOT NULL,
+                contract VARCHAR(16) NOT NULL,
+                long_position BIGINT,
+                short_position BIGINT,
+                net_position BIGINT,
+                total_volume BIGINT,
+                futures_close DOUBLE PRECISION,
+                spot_close DOUBLE PRECISION,
+                spot_symbol VARCHAR(16),
+                days_to_expiry INTEGER,
+                basis_pct DOUBLE PRECISION,
+                annualized_pct DOUBLE PRECISION,
+                source VARCHAR(48),
+                updated_at TIMESTAMP,
+                PRIMARY KEY (trade_date, product)
+            )
+        """))
+        conn.execute(text(
+            "CREATE INDEX IF NOT EXISTS idx_index_futures_product_date "
+            "ON index_futures_daily (product, trade_date DESC)"
+        ))
+
+
 def _m257_breadth_amount(conn: Connection) -> None:
     """市场宽度的**额口径**列（2026-12-10）。
 
@@ -8002,6 +8045,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(255, "etf_daily_amount", _m255_etf_daily_amount),
     Migration(256, "email_verify_code", _m256_email_verify_code),
     Migration(257, "breadth_amount", _m257_breadth_amount),
+    Migration(258, "index_futures_daily", _m258_index_futures_daily),
 )
 
 

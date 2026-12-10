@@ -26,6 +26,8 @@ MARKET_INDICES = [
     {"symbol": "399006", "name": "创业板指", "market": "CN", "tencent_symbol": "sz399006", "response_symbol": "399006"},
     {"symbol": "000688", "name": "科创50", "market": "CN", "tencent_symbol": "sh000688", "response_symbol": "000688"},
     {"symbol": "000905", "name": "中证500", "market": "CN", "tencent_symbol": "sh000905", "response_symbol": "000905"},
+    {"symbol": "000016", "name": "上证50", "market": "CN", "tencent_symbol": "sh000016", "response_symbol": "000016"},
+    {"symbol": "000852", "name": "中证1000", "market": "CN", "tencent_symbol": "sh000852", "response_symbol": "000852"},
     # 港股指数
     {"symbol": "HSI", "name": "恒生指数", "market": "HK", "tencent_symbol": "hkHSI", "response_symbol": "HSI"},
     # 美股指数 (腾讯返回的 symbol 带点号前缀: .IXIC, .DJI)
