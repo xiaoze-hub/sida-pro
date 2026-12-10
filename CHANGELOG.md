@@ -1,5 +1,10 @@
 ## [未发布]
 
+### fix-改密用例还要求「全清 owner」（2026-12-10）
+
+- v0.11.52 只清了 `admin` 用户与 AppSettings 凭据键，CI 仍红：同分片前面的用例会留下**别的 username 的 owner**，而 `ensure_admin` 只在「库里一个 owner 都没有」时才用 env 引导 → `login('admin')` 仍 401。
+- 夹具改为「删 admin + 删所有 owner + 删 AppSettings 凭据键」，与 `test_login_captcha_api` 的既有做法对齐，彻底与分片执行顺序解耦。
+
 ### fix-改密用例分片顺序相关 flake（2026-12-10）
 
 - CI shard 4 连续两轮红在 `test_auth_change_password`（`401 用户名/密码错误`），本机单跑 3 passed → 分片顺序问题。

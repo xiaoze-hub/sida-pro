@@ -31,6 +31,12 @@ def client(monkeypatch):
         from src.web.models import AppSettings
 
         purge_users(db, only_username=ADMIN_USER)
+        # 同分片前面的用例可能留下**别的** owner（admin factory/用户控制台等），
+        # 而 ensure_admin 只在「库里没有 owner」时才用 env 引导 —— 有别的 owner 时
+        # login('admin') 直接 401（实测 CI 分片顺序相关）。全清。
+        owners = [u.id for u in db.query(User).filter(User.role == "owner").all()]
+        if owners:
+            purge_users(db, ids=owners)
         db.query(AppSettings).filter(
             AppSettings.key.in_(("auth_username", "auth_password_hash"))
         ).delete(synchronize_session=False)
