@@ -1,5 +1,15 @@
 ## [未发布]
 
+### fix-期指贴水两个数据源硬伤（2026-12-10 23:0x 生产实测）
+
+- **现货取错标的**：`_spot_close_map` 原按 `klines` 裸代码前缀匹配，`000905` 既是**中证500**也是**深市个股**，
+  实测 IC 的 `spot_close` 拿到 8.9（个股价）→ 贴水全错。改为**TQ 指数日K**（`000905.SH` 带后缀，无歧义），
+  批量一次取回再按区间过滤；拿不到就不出贴水（不猜）。
+- **历史期货价源**：东财 `220.<合约>` 在采集环境 `RemoteDisconnected`（限流），逐日回补 393 行 `futures_close` 全空。
+  改主源为新浪合约日K `InnerFuturesNewService.getDailyKLine?symbol=<合约>`（实测返回上市以来全量 d/c），
+  东财仅留兜底；当日价仍走新浪实时 `nf_<合约>`（IM2612=6171.0 / IH2612=2814.6 / IC2612=6541.0 实测一致）。
+- 测试同步改为桩 `sina_futures_history`，7 条全绿。
+
 ### fix-期指兼容写回打到不存在的表（2026-12-10 22:4x 生产实测）
 
 - 现象：`sync_index_futures` 一行都写不进去，报 `ProgrammingError: relation "sentiment_daily" does not exist`；
