@@ -1,5 +1,13 @@
 ## [未发布]
 
+### fix-期指兼容写回打到不存在的表（2026-12-10 22:4x 生产实测）
+
+- 现象：`sync_index_futures` 一行都写不进去，报 `ProgrammingError: relation "sentiment_daily" does not exist`；
+  整笔 upsert 事务一起回滚 → `index_futures_daily` 为空。
+- 根因：兼容旧列的写回语句把表名写成了 `sentiment_daily`，**真名是 `market_sentiment_daily`**（迁移 158/180 区域）。
+- 修法：常量 `LEGACY_SENTIMENT_TABLE` 改正；写回前用**独立连接** `to_regclass` 探表（sqlite 回退 `SELECT 1 ... LIMIT 1`），
+  探不到就整段跳过 —— 不再让一条可选写回拖垮主写入。夹具同步改名并保持断言。
+
 ### fix-预测成绩用例去掉「网络决定结果」的断言（2026-12-10）
 
 - CI shard 3 红在 `test_system_bucket_is_labelled_and_never_scored_or_auto_traded`：`evaluated` 期望 0 实际 1。

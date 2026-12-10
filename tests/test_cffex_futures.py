@@ -99,10 +99,10 @@ def maker():
             "PRIMARY KEY (trade_date, product))"
         ))
         conn.execute(sa.text(
-            "CREATE TABLE sentiment_daily (trade_date DATE PRIMARY KEY, ih_net_position REAL, "
+            "CREATE TABLE market_sentiment_daily (trade_date DATE PRIMARY KEY, ih_net_position REAL, "
             "ic_net_position REAL, im_net_position REAL)"
         ))
-        conn.execute(sa.text("INSERT INTO sentiment_daily (trade_date, im_net_position) VALUES ('2026-12-10', 0)"))
+        conn.execute(sa.text("INSERT INTO market_sentiment_daily (trade_date, im_net_position) VALUES ('2026-12-10', 0)"))
     return sessionmaker(bind=eng)
 
 
@@ -130,7 +130,7 @@ def test_sync_writes_basis_and_updates_legacy_column(maker, monkeypatch):
     assert by["IM"]["basis_pct"] == pytest.approx(0.47, abs=0.01)
     assert by["IM"]["annualized_pct"] == pytest.approx(21.34, abs=0.05)
     with maker() as s:
-        legacy = s.execute(sa.text("SELECT im_net_position FROM sentiment_daily WHERE trade_date='2026-12-10'")).scalar()
+        legacy = s.execute(sa.text("SELECT im_net_position FROM market_sentiment_daily WHERE trade_date='2026-12-10'")).scalar()
         stored = s.execute(sa.text("SELECT net_position, basis_pct FROM index_futures_daily WHERE product='IM'")).fetchone()
     assert legacy == -11808          # 兼容旧列
     assert stored[0] == -11808 and stored[1] == pytest.approx(0.4677, abs=0.001)
