@@ -2413,7 +2413,9 @@ async def market_breadth_history(
         rows = list(db.execute(text("""
             SELECT trade_date, up_count, down_count, flat_count, symbols,
                    adl, adr, arms, bti, bti_thrust, mcl, mcl_summation, stix,
-                   up_ratio, sentiment_score
+                   up_ratio, sentiment_score,
+                   up_amount, down_amount, up_amount_ratio, amount_spread,
+                   trin_amount, up_volume_ratio, volume_spread
               FROM market_breadth_daily
              ORDER BY trade_date DESC
              LIMIT :lim
@@ -2431,6 +2433,10 @@ async def market_breadth_history(
         "adl": r[5], "adr": r[6], "arms": r[7], "bti": r[8], "bti_thrust": r[9],
         "mcl": r[10], "mcl_summation": r[11], "stix": r[12],
         "up_ratio": r[13], "temperature": r[14],
+        # 额口径（迁移 257）：钱够不够，与家数口径并排看
+        "up_amount": r[15], "down_amount": r[16],
+        "up_amount_ratio": r[17], "amount_spread": r[18],
+        "trin_amount": r[19], "up_volume_ratio": r[20], "volume_spread": r[21],
     } for r in rows]
     items.reverse()  # 时间升序, 便于直接画曲线
     if not items:

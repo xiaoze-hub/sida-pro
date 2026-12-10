@@ -40,6 +40,10 @@ _INSERT_COLS: tuple[str, ...] = (
     "trade_date", "up_count", "down_count", "flat_count", "up_volume", "down_volume",
     "adl", "adr", "arms", "bti", "bti_thrust", "mcl", "mcl_summation", "stix",
     "up_ratio", "sentiment_score", "symbols", "source",
+    # 2026-12-10 额口径（迁移 257）：由 market_breadth_amount 采集器先写入，
+    # 这里读取后并入 BreadthBar 再一起计算/落库，缺失保持 NULL。
+    "up_amount", "down_amount", "up_amount_ratio", "amount_spread",
+    "trin_amount", "up_volume_ratio", "volume_spread",
 )
 _UPDATE_COLS: tuple[str, ...] = tuple(c for c in _INSERT_COLS if c != "trade_date")
 
@@ -144,7 +148,8 @@ def _load_stored_bars(db, *, days: int = DEFAULT_DAYS) -> list[BreadthBar]:
     ⚠️ chat 工具**绝不能**走 load_bars_from_pg 那条重查询(会卡住对话), 一律走这里。
     """
     sql = text(
-        "SELECT trade_date, up_count, down_count, flat_count, up_volume, down_volume "
+        "SELECT trade_date, up_count, down_count, flat_count, up_volume, down_volume, "
+        "       up_amount, down_amount "
         f"FROM {TABLE} ORDER BY trade_date DESC LIMIT :lim"
     )
     rows = db.execute(sql, {"lim": int(days)}).fetchall()
@@ -156,6 +161,8 @@ def _load_stored_bars(db, *, days: int = DEFAULT_DAYS) -> list[BreadthBar]:
             flat=int(r[3] or 0),
             up_volume=float(r[4] or 0.0),
             down_volume=float(r[5] or 0.0),
+            up_amount=None if r[6] is None else float(r[6]),
+            down_amount=None if r[7] is None else float(r[7]),
         )
         for r in rows
     ]
@@ -188,6 +195,30 @@ def sync_breadth_series(db, *, days: int = DEFAULT_DAYS) -> dict[str, Any]:
     bars = load_bars_from_pg(db, days=days)
     if not bars:
         return {"ok": False, "reason": "no_data", "bars": 0, "written": 0}
+    # klines 只有 volume：把额口径采集器先写进表的 up/down_amount 并进来再算指标。
+    # 不并的话每次重算都会把额口径派生列冲成 NULL。
+    amounts = {
+        str(r[0])[:10]: (r[1], r[2])
+        for r in db.execute(
+            text(
+                "SELECT trade_date, up_amount, down_amount FROM market_breadth_daily "
+                "WHERE up_amount IS NOT NULL OR down_amount IS NOT NULL"
+            )
+        ).fetchall()
+    }
+    if amounts:
+        merged: list[BreadthBar] = []
+        for b in bars:
+            up_a, down_a = amounts.get(b.trade_date, (None, None))
+            merged.append(
+                BreadthBar(
+                    trade_date=b.trade_date, up=b.up, down=b.down, flat=b.flat,
+                    up_volume=b.up_volume, down_volume=b.down_volume,
+                    up_amount=None if up_a is None else float(up_a),
+                    down_amount=None if down_a is None else float(down_a),
+                )
+            )
+        bars = merged
     rows = compute_series_with_percentile(bars)
 
     sql = text(upsert_sql(TABLE, _INSERT_COLS, ["trade_date"], list(_UPDATE_COLS)))
@@ -219,6 +250,13 @@ def sync_breadth_series(db, *, days: int = DEFAULT_DAYS) -> dict[str, Any]:
                 "sentiment_score": row.get("sentiment_score"),
                 "symbols": total,
                 "source": "pg_klines",
+                "up_amount": row.get("up_amount"),
+                "down_amount": row.get("down_amount"),
+                "up_amount_ratio": row.get("up_amount_ratio"),
+                "amount_spread": row.get("amount_spread"),
+                "trin_amount": row.get("trin_amount"),
+                "up_volume_ratio": row.get("up_volume_ratio"),
+                "volume_spread": row.get("volume_spread"),
             }
             db.execute(sql, params)
             written += 1

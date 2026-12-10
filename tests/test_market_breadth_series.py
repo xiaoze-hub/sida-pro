@@ -79,7 +79,8 @@ def test_thin_day_is_skipped_not_written(monkeypatch):
     _patch_loader(monkeypatch, thin)
     out = M.sync_breadth_series(db)
     assert out["ok"] is True and out["written"] == 0 and out["skipped_thin"] == 1
-    assert db.executed == []
+    # 2026-12-10 起计算前会 SELECT 一次额口径（并进 BreadthBar），只断言没写 INSERT
+    assert not any("INSERT INTO market_breadth_daily" in sql for sql, _ in db.executed)
 
 
 def test_full_day_written_with_upsert_and_indicators(monkeypatch):

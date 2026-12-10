@@ -26,9 +26,21 @@ def _sync_in_job(*, days: int = 260) -> dict:
     from src.collectors.market_breadth_series import sync_breadth_series
     from src.db.session import SessionLocal
 
+    # 2026-12-10: 额口径先行 —— klines 只有 volume，额必须由 TQ 日线补齐；
+    # 不先写额列，随后的序列重算就拿不到 amount（派生列全 NULL）。
+    amount_out: dict = {}
+    try:
+        from src.collectors.market_breadth_amount import sync_breadth_amount
+
+        amount_out = sync_breadth_amount(days=8)
+        logger.info("[breadth] 额口径同步: %s", amount_out)
+    except Exception as exc:  # noqa: BLE001 — 额失败不阻断家数序列（派生列保持 NULL）
+        logger.warning("[breadth] 额口径同步失败(不阻断家数序列): %s", exc)
+
     db = SessionLocal()
     try:
         out = sync_breadth_series(db, days=days)
+        out["amount"] = {k: amount_out.get(k) for k in ("ok", "matched", "symbols")}
         logger.info("[breadth] 同步完成: %s", out)
         return out
     finally:

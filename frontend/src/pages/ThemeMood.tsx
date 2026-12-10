@@ -29,10 +29,29 @@ import {
 } from '@/lib/theme-mood'
 
 /** 全市场情绪温度序列(自算口径, 见后端 market_breadth_daily) */
+/** 额口径（迁移 257）：涨额占比 / 额价差 / TRIN_额 / 量价差 —— 「钱够不够」 */
+type BreadthAmount = {
+  up_ratio?: number | null
+  up_amount?: number | null
+  down_amount?: number | null
+  up_amount_ratio?: number | null
+  amount_spread?: number | null
+  trin_amount?: number | null
+  up_volume_ratio?: number | null
+  volume_spread?: number | null
+}
+
+const pct1 = (v: number | null | undefined) => (typeof v === 'number' ? `${safeFixed(v, 1)}%` : '—')
+const fixed3 = (v: number | null | undefined) => (typeof v === 'number' ? safeFixed(v, 3) : '—')
+const signed = (v: number | null | undefined) =>
+  typeof v === 'number' ? `${v >= 0 ? '+' : ''}${safeFixed(v, 2)}` : '—'
+const signedClass = (v: number | null | undefined) =>
+  typeof v !== 'number' ? 'text-muted-foreground' : v > 0 ? 'text-stock-up' : v < 0 ? 'text-stock-down' : 'text-muted-foreground'
+
 interface MarketMoodResp {
   ok: boolean
-  items: Array<{ date: string; up: number | null; down: number | null; flat: number | null; symbols: number | null; temperature: number | null }>
-  latest?: { date: string; up: number | null; down: number | null; flat: number | null; symbols: number | null; temperature: number | null }
+  items: Array<{ date: string; up: number | null; down: number | null; flat: number | null; symbols: number | null; temperature: number | null } & BreadthAmount>
+  latest?: { date: string; up: number | null; down: number | null; flat: number | null; symbols: number | null; temperature: number | null } & BreadthAmount
   temperature_percentile?: number | null
   note?: string
   caliber?: string
@@ -388,6 +407,23 @@ export default function ThemeMoodPage() {
               涨 {mood.latest?.up ?? '—'} / 跌 {mood.latest?.down ?? '—'} / 平 {mood.latest?.flat ?? '—'}（{mood.latest?.symbols ?? '—'} 只有效）
             </span>
           </div>
+          {mood.latest && (mood.latest.up_amount_ratio != null || mood.latest.trin_amount != null) ? (
+            <div className="mb-1.5 flex flex-wrap items-baseline gap-x-4 gap-y-1 text-[12px] text-muted-foreground">
+              <span className="text-foreground">额口径</span>
+              <span>涨家占比 <b className="font-mono text-foreground">{pct1(mood.latest.up_ratio)}</b></span>
+              <span>涨额占比 <b className="font-mono text-foreground">{pct1(mood.latest.up_amount_ratio)}</b></span>
+              <span>
+                额价差{' '}
+                <b className={`font-mono ${signedClass(mood.latest.amount_spread)}`}>{signed(mood.latest.amount_spread)}pp</b>
+              </span>
+              <span>TRIN_额 <b className="font-mono text-foreground">{fixed3(mood.latest.trin_amount)}</b></span>
+              <span>
+                量价差{' '}
+                <b className={`font-mono ${signedClass(mood.latest.volume_spread)}`}>{signed(mood.latest.volume_spread)}pp</b>
+              </span>
+              <span>（额价差&gt;0 = 钱强于票；TRIN_额&lt;1 = 资金强于宽度）</span>
+            </div>
+          ) : null}
           <MarketMoodChart
             data={(mood.items ?? []).map((i) => i.temperature).filter((v): v is number => typeof v === 'number')}
             width={1000}
