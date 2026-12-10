@@ -1,5 +1,12 @@
 ## [未发布]
 
+### docs-移除 docs 内截图与位图（2026-12-10）
+
+- `docs/` 原先 42MB / 313 个文件，其中 **38MB 是 PNG/GIF/MP4**（`docs/research/shots_ui_audit` 38 张、`shots_live_audit` 31 张、`docs/screenshots/w37` 25 张、logo 候选 9 张等），代码零引用，只是历史审计的留证截图。
+- 本次删除 120 个位图（38MB），**保留全部 `.md/.txt/.json/.svg`**（README、AGENTS、`scripts/*` 的默认输出路径仍在引用，不能删），保留 `docs/donate/wechat.png`（README 赞助入口在用，且是有意公开的收款码）。
+- 结果：`docs/` **42MB → 4.2MB**，跟踪文件 313 → 193。
+- 已知影响：少数审计 `.md` 里引用的截图会变成死链（历史审计记录，不再复原）；**`.git` 体积不变**（历史仍含这些 blob，约 290MB），要真正瘦身需要历史重写（filter-repo + 强推 + 重打 tag），另行评估。
+
 ### feat-两融余额换源东财（TQ SC1 停更，2026-12-09）
 
 - **背景**：TQ `SCJYVALUE` 的 `SC1`（两融余额）客户端侧停更（最后 2026-10-16），库里 `market_sentiment_daily.margin_*` 停在 2026-09-22（281 行），`SC25` 也查无数据 → 「杠杆资金激进度」只能显示两个月前读数并标 `stale`。
