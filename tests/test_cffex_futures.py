@@ -168,8 +168,8 @@ def test_backfill_joins_three_sources_per_day(maker, monkeypatch):
 
     monkeypatch.setattr(cf, "fetch_cffex_csv", fake_csv)
     monkeypatch.setattr(
-        cf, "eastmoney_futures_history",
-        lambda c, lmt=400: {"2026-12-10": 6171.0, "2026-12-11": 6150.0},
+        cf, "sina_futures_history",
+        lambda c: {"2026-12-10": 6171.0, "2026-12-11": 6150.0},
     )
     monkeypatch.setattr(
         cf, "_spot_close_map",

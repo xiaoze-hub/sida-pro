@@ -206,6 +206,45 @@ def eastmoney_futures_history(contract: str, *, lmt: int = 400, timeout: int = 2
     return out
 
 
+
+SINA_HIST_API = (
+    "https://stock2.finance.sina.com.cn/futures/api/jsonp.php/var%20_t=/"
+    "InnerFuturesNewService.getDailyKLine?symbol={contract}"
+)
+
+
+def sina_futures_history(contract: str, *, timeout: int = 20) -> dict[str, float]:
+    """新浪合约日K → {date: close}。
+
+    实测（2026-12-10 生产）：`
+    InnerFuturesNewService.getDailyKLine?symbol=IM2612` 返回上市以来全部日K（d/o/h/l/c/v/p），
+    而 `IndexService.getInnerFuturesDailyKLine?symbol=IM2612` 返回 null；东财 `220.<合约>`
+    同日 `RemoteDisconnected`（限流）。所以历史价主源=新浪合约日K，东财仅保留作兜底。
+    """
+    import json
+    import urllib.request as _url
+
+    url = SINA_HIST_API.format(contract=str(contract).upper())
+    req = _url.Request(url, headers={"User-Agent": UA, "Referer": "https://finance.sina.com.cn/"})
+    raw = _url.urlopen(req, timeout=timeout).read().decode("gbk", "replace")
+    left = raw.find("([")
+    right = raw.rfind("])")
+    if left < 0 or right < 0:
+        return {}
+    try:
+        rows = json.loads(raw[left + 1 : right + 1])
+    except Exception:  # noqa: BLE001
+        return {}
+    out: dict[str, float] = {}
+    for row in rows or []:
+        d = str(row.get("d") or "")[:10]
+        try:
+            out[d] = float(row.get("c"))
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
 def spot_closes(symbols: Sequence[str], day: date, session_factory=None) -> dict[str, float]:
     """库内指数日K → {symbol: close}（只认**当日**那根，不做前值沿用）。"""
     from sqlalchemy import text
@@ -324,48 +363,66 @@ def sync_index_futures(
 
 
 def _spot_close_map(symbols: Sequence[str], start: date, end: date, session_factory=None) -> dict[tuple[str, str], float]:
-    """一次取一段区间的现货收盘 → {(symbol, iso_date): close}。"""
-    from sqlalchemy import text
+    """指数现货收盘 → {(symbol, iso_date): close}。
 
-    if session_factory is None:
-        from src.db.session import SessionLocal as session_factory  # type: ignore[assignment]
-    sess = session_factory()
-    try:
-        rows = sess.execute(
-            text(
-                "SELECT symbol, ts::date, close FROM klines "
-                "WHERE period='1d' AND market='CN' AND ts::date BETWEEN :a AND :b "
-                "AND (symbol LIKE '000016%' OR symbol LIKE '000905%' OR symbol LIKE '000852%')"
-            ),
-            {"a": start, "b": end},
-        ).fetchall()
-    finally:
-        sess.close()
+    ⚠️ 不能用库内 `klines`：那里存的是**裸代码**，`000905` 既是中证500 也是深市个股，
+    前缀匹配会拿到个股价（2026-12-10 实测 IC 贴水全错、spot 出现 8.9 这种数）。
+    改走 TQ 指数日K（`000905.SH` 带后缀，无歧义），一次批量取回再按区间过滤。
+    """
+    from marketdata.vendors.tq import tq_rpc
+
     out: dict[tuple[str, str], float] = {}
-    for sym, d, close in rows:
-        if close is None:
+    codes = [f"{str(sym).split('.')[0]}.SH" for sym in symbols]
+    if not codes:
+        return out
+    span = max(60, (end - start).days + 30)
+    try:
+        payload = tq_rpc(
+            "get_market_data",
+            {"stock_list": codes, "period": "1d", "count": int(span)},
+            timeout=40,
+        )
+    except Exception as e:  # noqa: BLE001 - 现货拿不到就不算贴水（不猜）
+        logger.warning("[cffex] 指数现货获取失败: %s", e)
+        return out
+    for code in codes:
+        node = payload.get(code) if isinstance(payload, dict) else None
+        if not isinstance(node, dict):
             continue
-        out[(str(sym).split(".")[0], str(d)[:10])] = float(close)
+        dates = node.get("Date") or []
+        closes = node.get("Close") or []
+        base = code.split(".")[0]
+        for i, raw_date in enumerate(dates):
+            s_ = str(raw_date).replace("-", "")[:8]
+            if len(s_) < 8 or not s_.isdigit():
+                continue
+            iso = f"{s_[:4]}-{s_[4:6]}-{s_[6:8]}"
+            try:
+                close = float(closes[i])
+            except (TypeError, ValueError, IndexError):
+                continue
+            out[(base, iso)] = close
     return out
-
 
 
 LEGACY_SENTIMENT_TABLE = "market_sentiment_daily"
 
 
 def _legacy_sentiment_available(engine) -> bool:
-    """兼容旧列写回前先探表：真名是 `market_sentiment_daily`，某些环境没有该表。
+    """兼容旧列写回前先探表（真名 `market_sentiment_daily`）。
 
     在**独立连接**上探测并在失败后回滚，避免把写事务打进 aborted 状态
-    （2026-12-10 生产实测：直接 UPDATE 不存在的表会让整笔 upsert 一起回滚）。
+    （2026-12-10 生产实测：UPDATE 不存在的表会让整笔 upsert 一起回滚）。
     """
     from sqlalchemy import text
 
     try:
         with engine.connect() as conn:
             try:
-                return conn.execute(text("SELECT to_regclass(:t)"), {"t": LEGACY_SENTIMENT_TABLE}).scalar() is not None
-            except Exception:  # noqa: BLE001 - sqlite 没有 to_regclass
+                return conn.execute(
+                    text("SELECT to_regclass(:t)"), {"t": LEGACY_SENTIMENT_TABLE}
+                ).scalar() is not None
+            except Exception:  # noqa: BLE001 - sqlite 无 to_regclass
                 conn.rollback()
                 conn.execute(text(f"SELECT 1 FROM {LEGACY_SENTIMENT_TABLE} LIMIT 1"))
                 return True
@@ -483,7 +540,7 @@ def backfill(start: date, end: date, *, session_factory=None, progress=None) -> 
     hist_fail: list[str] = []
     for contract in sorted(contracts_needed):
         try:
-            fut_hist[contract] = eastmoney_futures_history(contract)
+            fut_hist[contract] = sina_futures_history(contract)
         except Exception:  # noqa: BLE001
             hist_fail.append(contract)
             fut_hist[contract] = {}
