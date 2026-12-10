@@ -21,12 +21,19 @@ def client(monkeypatch):
     monkeypatch.setattr("src.web.middleware.RATE_LIMIT_ENABLED", False)
     monkeypatch.setenv("AUTH_USERNAME", ADMIN_USER)
     monkeypatch.setenv("AUTH_PASSWORD", ADMIN_PW)
-    # 清掉库中已有 admin, 强制本次走 env 引导路径(密码确定)
+    # 清掉库中已有 admin, 强制本次走 env 引导路径(密码确定)。
+    # ⚠️ 2026-12-10: 只删 User 还不够 —— 同分片里的设置写入类用例会在 AppSettings
+    # 留下 auth_username/auth_password_hash，启动时**优先用库里的 hash** 而不是 env，
+    # 于是这里用 env 口令登录必然 401（分片顺序相关的 flake）。必须一并清掉。
     db = SessionLocal()
     try:
         from tests.conftest import purge_users
+        from src.web.models import AppSettings
 
         purge_users(db, only_username=ADMIN_USER)
+        db.query(AppSettings).filter(
+            AppSettings.key.in_(("auth_username", "auth_password_hash"))
+        ).delete(synchronize_session=False)
         db.commit()
     finally:
         db.close()
