@@ -304,8 +304,19 @@ def sync_index_futures(
 
     spots = spot_closes([r["spot_symbol"] for r in rows], day, session_factory=session_factory)
 
+    today = date.today()
+    hist_cache: dict[str, dict[str, float]] = {}
     for r in rows:
-        r["futures_close"] = quote_fetcher(r["contract"])
+        if day != today:
+            # 历史日不能用实时价（那里是**今天**的最新价）→ 取该合约当日收盘
+            if r["contract"] not in hist_cache:
+                try:
+                    hist_cache[r["contract"]] = sina_futures_history(r["contract"])
+                except Exception:  # noqa: BLE001
+                    hist_cache[r["contract"]] = {}
+            r["futures_close"] = hist_cache[r["contract"]].get(day.isoformat())
+        else:
+            r["futures_close"] = quote_fetcher(r["contract"])
         r["spot_close"] = spots.get(r["spot_symbol"])
         days = days_to_expiry(r["contract"], day)
         r["days_to_expiry"] = days
