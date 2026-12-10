@@ -1,5 +1,12 @@
 ## [未发布]
 
+### fix-旧情绪表键是紧凑日期 + 撤掉无用的指数宇宙条目（2026-12-10 23:5x）
+
+- `market_sentiment_daily.trade_date` 实测是 **'YYYYMMDD' 紧凑字符串**（末行 `20261209`），ISO 日期写回匹配 0 行；
+  写回统一 `str(...).replace("-","")[:8]`。生产已按 `index_futures_daily` 回填 **122 个交易日 × 3 品种**（`122/122/122`）。
+- 撤掉本轮给 index_daily / MARKET_INDICES 加的 `000016`/`000852`：期指现货已**直接走 TQ 指数**，
+  经 `marketdata` 的 `index_klines` 取不到这两只（实测 n=0），留着只会每晚刷 "上游无返回" 噪音。
+
 ### fix-旧情绪表 trade_date 是 TEXT（2026-12-10 23:2x）
 
 - `market_sentiment_daily.trade_date` 实为 **TEXT**，直接传 `date` 报 `operator does not exist: text = date`，

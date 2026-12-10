@@ -478,7 +478,8 @@ def _upsert_rows(rows: list[dict[str, Any]], session_factory=None) -> int:
                 # `operator does not exist: text = date`（2026-12-10 生产实测），统一转字符串。
                 sess.execute(
                     text(f"UPDATE {LEGACY_SENTIMENT_TABLE} SET {col} = :n WHERE trade_date = :td"),
-                    {"n": r["net"], "td": str(r["trade_date"])[:10]},
+                    # 该表键是 **'YYYYMMDD' 紧凑字符串**（实测末行 `20261209`），不是 ISO。
+                    {"n": r["net"], "td": str(r["trade_date"]).replace("-", "")[:8]},
                 )
             written += 1
         sess.commit()
