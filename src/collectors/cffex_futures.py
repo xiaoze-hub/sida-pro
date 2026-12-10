@@ -474,9 +474,11 @@ def _upsert_rows(rows: list[dict[str, Any]], session_factory=None) -> int:
             )
             if legacy_ok:
                 col = f"{r['product'].lower()}_net_position"
+                # `market_sentiment_daily.trade_date` 是 **TEXT**，传 date 会报
+                # `operator does not exist: text = date`（2026-12-10 生产实测），统一转字符串。
                 sess.execute(
                     text(f"UPDATE {LEGACY_SENTIMENT_TABLE} SET {col} = :n WHERE trade_date = :td"),
-                    {"n": r["net"], "td": r["trade_date"]},
+                    {"n": r["net"], "td": str(r["trade_date"])[:10]},
                 )
             written += 1
         sess.commit()

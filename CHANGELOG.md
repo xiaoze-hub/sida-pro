@@ -1,5 +1,10 @@
 ## [未发布]
 
+### fix-旧情绪表 trade_date 是 TEXT（2026-12-10 23:2x）
+
+- `market_sentiment_daily.trade_date` 实为 **TEXT**，直接传 `date` 报 `operator does not exist: text = date`，
+  整笔 upsert 又回滚。写回参数统一 `str(...)[:10]`。
+
 ### fix-期指贴水两个数据源硬伤（2026-12-10 23:0x 生产实测）
 
 - **现货取错标的**：`_spot_close_map` 原按 `klines` 裸代码前缀匹配，`000905` 既是**中证500**也是**深市个股**，
