@@ -636,7 +636,10 @@ def test_system_bucket_is_labelled_and_never_scored_or_auto_traded(live):
         ret=3.0,
         trace="s2",
     )
-    _add_outcome(live, user_id="u-a", owner_scope="user", day=OLD_DAY, symbol="600185")
+    # 个人行故意放**未到期**(TODAY)：本用例只验证 system 桶不进个人评估/成绩。
+    # 用 OLD_DAY 会让它到期 → 评估成功与否取决于能否抓到 K 线(CI 有网/本地无网结果不同)，
+    # 断言 evaluated==0 就变成看环境，2026-12-10 CI shard 3 实测红。
+    _add_outcome(live, user_id="u-a", owner_scope="user", day=TODAY, symbol="600185")
 
     stats = evaluate_pending_prediction_outcomes(max_horizon_days=10, limit=10)
     assert stats["skipped_system_bucket"] == 1, stats
