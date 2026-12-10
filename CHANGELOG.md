@@ -1,5 +1,11 @@
 ## [未发布]
 
+### fix-预测成绩用例去掉「网络决定结果」的断言（2026-12-10）
+
+- CI shard 3 红在 `test_system_bucket_is_labelled_and_never_scored_or_auto_traded`：`evaluated` 期望 0 实际 1。
+- 根因：用例里那条**个人**预测试样本用了 `OLD_DAY`（已到期），评估器会去抓 K 线 —— CI 有网就评估成功、本地无网就失败，`evaluated==0` 实际由**环境**决定。
+- 修法：个人行改放 `TODAY`（未到期）。用例只验「system 桶不进个人评估与成绩」，与能否抓 K 线无关。
+
 ### feat-股指期货净持仓+年化贴水（IH/IC/IM，2026-12-10）
 
 - **缺口**：`sentiment_daily.ih/ic/im_net_position` 取自 TQ `SC5/SC6/SC7`，实测停在 **2026-10-19**；且只有净持仓、没有贴水。
