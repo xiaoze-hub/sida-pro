@@ -1,5 +1,11 @@
 ## [未发布]
 
+### fix-改密用例分片顺序相关 flake（2026-12-10）
+
+- CI shard 4 连续两轮红在 `test_auth_change_password`（`401 用户名/密码错误`），本机单跑 3 passed → 分片顺序问题。
+- 根因：同一个分片里的设置写入用例会在 `AppSettings` 留下 `auth_username`/`auth_password_hash`，启动时**优先用库里的 hash** 而非 env 口令；本文件夹具只 `purge_users` 删了 User 行，没清这两个键。
+- 修法：夹具里一并删除这两个 AppSettings 键（与 `test_login_captcha_api` 既有做法一致），使用例与执行顺序无关。
+
 ### feat-市场宽度额口径（涨额占比/额价差/TRIN_额/量价差，2026-12-10）
 
 - **缺口**：`market_breadth_daily` 只有家数与成交量（`up_volume/down_volume`），只能算「票够不够多」，算不出「钱够不够多」。
