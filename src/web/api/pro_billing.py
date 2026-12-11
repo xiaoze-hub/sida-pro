@@ -61,6 +61,26 @@ class ReviewRequest(BaseModel):
     note: str = Field(default="", max_length=255, description="审核备注")
 
 
+
+# ── 兑换码（2026-12-11 支付宝/WorkBuddy「只卖代码」闭环）────────────────
+
+class RedeemRequest(BaseModel):
+    code: str = Field(..., max_length=64, description="渠道购买后拿到的兑换码")
+
+
+class CreateCodesRequest(BaseModel):
+    count: int = Field(default=1, ge=1, le=200)
+    days: int = Field(default=30, ge=1, le=3660)
+    channel: str = Field(default="", max_length=32, description="alipay / workbuddy / manual")
+    note: str = Field(default="", max_length=255)
+
+
+class GrantRequest(BaseModel):
+    username: str = Field(..., max_length=64)
+    days: int = Field(default=30, ge=1, le=3660)
+    note: str = Field(default="", max_length=255)
+
+
 # ── 工具 ────────────────────────────────────────────────────────────
 
 def _app_to_dict(a: ProApplication) -> dict[str, Any]:
@@ -275,11 +295,24 @@ def list_tiers(db: Session = Depends(get_db)) -> dict:
     except Exception:  # noqa: BLE001  —— 读不到就如实说"暂不可读", 不编数字
         limits = None
 
+    from src.web.api.skills_gateway import PRO_CONTACT_WECHAT
+
     return {
         "tiers": rows,
         "member_limits": limits,
         "billing_enabled": False,
-        "note": "内测期不收费。Pro 需提交申请, 由管理员开通。",
+        "ai_api_plans": {
+            "alipay": "SkillPay · ¥9.9/周",
+            "workbuddy": "WorkBuddy · ¥39.9/月",
+        },
+        "pro_contact": {
+            "wechat": PRO_CONTACT_WECHAT,
+            "purchase_note": (
+                "AI 数据接口（Skill API）在支付宝 SkillPay / WorkBuddy 按周或按月购买，"
+                "付款后拿到兑换码，登录本站在本页兑换即可开通 Pro；其他合作直接加微信。"
+            ),
+        },
+        "note": "内测期不收费。Pro 可提交申请由管理员开通，或购买兑换码后自助兑换。",
         "apply_endpoint": "/api/pro/apply",
         "limits_note": "免费档上限由管理员在设置页调整, 此处为实时值。" if limits else "免费档上限暂时读不到(数据库不可用)。",
         "demo_note": "另有时限体验账号(受限较多), 由管理员按需开通。",
@@ -516,3 +549,103 @@ def admin_expired_keys(
             db.query(TierDowngradeLog).filter(TierDowngradeLog.created_at >= since).count()
         ),
     }
+
+# ── 兑换码路由（追加在文件末尾, 不动既有申请/审核契约）──────────────────
+
+@router.post("/pro/redeem")
+def redeem_pro_code(
+    body: RedeemRequest,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    """当前登录用户兑换渠道兑换码 → 开通/续期 Pro。"""
+    from src.core import pro_redeem
+
+    out = pro_redeem.redeem(db, body.code, user)
+    try:
+        from src.web.api.audit import log_audit
+
+        log_audit(db, user, "pro_redeem", detail=f"兑换 Pro 码 {out['code']} days={out['days']}")
+    except Exception:  # noqa: BLE001
+        pass
+    return out
+
+
+@router.post("/pro/admin/redeem-codes")
+def admin_create_redeem_codes(
+    body: CreateCodesRequest,
+    owner: User = Depends(require_owner),
+    db: Session = Depends(get_db),
+) -> dict:
+    """owner 批量生成兑换码（**明文只在这里返回一次**）。"""
+    from src.core import pro_redeem
+
+    rows = pro_redeem.create_codes(
+        db,
+        count=body.count,
+        days=body.days,
+        channel=body.channel,
+        note=body.note,
+        actor=owner.username or "",
+    )
+    codes = [r.code for r in rows]
+    try:
+        from src.web.api.audit import log_audit
+
+        log_audit(
+            db,
+            owner,
+            "pro_redeem_create",
+            detail=f"生成兑换码 {len(codes)} 个 days={body.days} channel={body.channel or '-'}",
+        )
+    except Exception:  # noqa: BLE001
+        pass
+    return {"ok": True, "count": len(codes), "days": body.days, "channel": body.channel, "codes": codes}
+
+
+@router.get("/pro/admin/redeem-codes")
+def admin_list_redeem_codes(
+    status: str = Query(default="", description="unused / used / void，空=全部"),
+    limit: int = Query(default=100, ge=1, le=500),
+    owner: User = Depends(require_owner),
+    db: Session = Depends(get_db),
+) -> dict:
+    """owner 查看兑换码列表（含明文，便于客服核对）。"""
+    from src.core import pro_redeem
+
+    rows = pro_redeem.list_codes(db, status=status, limit=limit)
+    return {
+        "ok": True,
+        "items": rows,
+        "summary": {
+            "unused": sum(1 for r in rows if r["status"] == "unused"),
+            "used": sum(1 for r in rows if r["status"] == "used"),
+            "void": sum(1 for r in rows if r["status"] == "void"),
+        },
+    }
+
+
+@router.post("/pro/admin/grant")
+def admin_grant_pro(
+    body: GrantRequest,
+    owner: User = Depends(require_owner),
+    db: Session = Depends(get_db),
+) -> dict:
+    """owner 人工开通 Pro（渠道对不上码/售后补偿）。"""
+    from src.core import pro_redeem
+
+    out = pro_redeem.grant(
+        db, username=body.username, days=body.days, note=body.note, actor=owner.username or ""
+    )
+    try:
+        from src.web.api.audit import log_audit
+
+        log_audit(
+            db,
+            owner,
+            "pro_grant",
+            detail=f"人工开通 user={body.username} days={body.days} note={(body.note or '')[:80]}",
+        )
+    except Exception:  # noqa: BLE001
+        pass
+    return out

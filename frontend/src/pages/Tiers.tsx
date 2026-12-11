@@ -3,7 +3,7 @@ import { GithubMark } from '@/components/icons/GithubMark'
 import { usePublicSeo } from '@/hooks/use-public-seo'
 import { Link } from 'react-router-dom'
 import { ArrowRight, ArrowUpRight, Check, Loader2, Server } from 'lucide-react'
-import { applyPro, fetchProApplyStatus, fetchTiers, isAuthenticated } from '@sida/api'
+import { applyPro, fetchProApplyStatus, fetchTiers, isAuthenticated, redeemProCode } from '@sida/api'
 import type { ProApplyStatus, TierRow, TiersResp } from '@sida/api'
 import { Button } from '@sida/base-ui/components/ui/button'
 import { StatusChip } from '@sida/base-ui/components/ui/status-chip'
@@ -31,6 +31,10 @@ export default function Tiers() {
   const [applying, setApplying] = useState(false)
   const [submitted, setSubmitted] = useState(false)
   const [msg, setMsg] = useState('')
+  const [redeemCode, setRedeemCode] = useState('')
+  const [redeemBusy, setRedeemBusy] = useState(false)
+  const [redeemMsg, setRedeemMsg] = useState('')
+  const [copied, setCopied] = useState(false)
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -60,6 +64,27 @@ export default function Tiers() {
       try { setStatus(await fetchProApplyStatus()) } catch { /* 下次打开页面再读取最新状态 */ }
     } catch (error) { setMsg(error instanceof Error ? `提交失败：${error.message}` : '提交失败，请稍后再试。') }
     finally { setApplying(false) }
+  }
+
+  async function onRedeem() {
+    const code = redeemCode.trim()
+    if (!code || redeemBusy) return
+    setRedeemBusy(true)
+    setRedeemMsg('')
+    try {
+      const out = await redeemProCode(code)
+      setRedeemMsg(`兑换成功：Pro 已开通 ${out.days} 天，到期 ${out.expires_at?.slice(0, 10) ?? '按后台记录'}。`)
+      setRedeemCode('')
+      try { setStatus(await fetchProApplyStatus()) } catch { /* 下次打开页面再读 */ }
+    } catch (error) {
+      setRedeemMsg(error instanceof Error ? `兑换失败：${error.message}` : '兑换失败，请稍后再试。')
+    } finally { setRedeemBusy(false) }
+  }
+
+  async function copyWechat() {
+    const wx = data?.pro_contact?.wechat
+    if (!wx) return
+    try { await navigator.clipboard.writeText(wx); setCopied(true); window.setTimeout(() => setCopied(false), 1600) } catch { /* 复制失败时用户可手选文本 */ }
   }
 
   const free = data?.tiers.find(tier => tier.key === 'member')
@@ -106,6 +131,30 @@ export default function Tiers() {
           <div className="rounded-xl bg-card p-6"><h3 className="text-[16px] font-semibold">免费账户当前额度</h3>{data.member_limits ? <dl className="mt-5 grid grid-cols-1 gap-5 sm:grid-cols-3">{[
             ['自选股', data.member_limits.watchlist_max, '只'], ['价格预警', data.member_limits.alert_max, '条'], ['每日试用', data.member_limits.trial_daily_limit, '次'],
           ].map(([label, value, unit]) => <div key={label}><dt className="text-[12px] text-muted-foreground">{label}</dt><dd className="mt-2 text-[28px] font-semibold tabular-nums">{value}<span className="ml-2 text-[14px] font-normal text-muted-foreground">{unit}</span></dd></div>)}</dl> : <p className="mt-3 text-[14px] text-muted-foreground">额度暂未提供，以管理员配置为准。</p>}<p className="mt-4 text-[12px] leading-6 text-muted-foreground">{data.limits_note}</p></div>
+          <div className="rounded-xl bg-card p-6">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <h3 className="text-[16px] font-semibold">购买与兑换</h3>
+                <p className="mt-2 max-w-2xl text-[14px] leading-7 text-muted-foreground">{data.pro_contact?.purchase_note ?? '购买兑换码后在本页兑换即可开通 Pro。'}</p>
+              </div>
+              {data.ai_api_plans && <StatusChip tone="info">AI 数据接口</StatusChip>}
+            </div>
+            {data.ai_api_plans && <dl className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2">{[['支付宝 SkillPay', data.ai_api_plans.alipay], ['WorkBuddy', data.ai_api_plans.workbuddy]].map(([label, value]) => value ? <div key={label as string}><dt className="text-[12px] text-muted-foreground">{label}</dt><dd className="mt-1 font-mono text-[14px] tabular-nums">{value}</dd></div> : null)}</dl>}
+            {data.pro_contact?.wechat && <div className="mt-5 flex flex-wrap items-center gap-3 border-t border-border pt-5">
+              <span className="text-[14px] text-muted-foreground">咨询 / 人工开通（微信）</span>
+              <span className="font-mono text-[16px] font-semibold tracking-wide">{data.pro_contact.wechat}</span>
+              <Button type="button" variant="outline" className="h-11" onClick={() => void copyWechat()}>{copied ? '已复制' : '复制微信号'}</Button>
+            </div>}
+            <div className="mt-5 border-t border-border pt-5">
+              <label htmlFor="pro-redeem" className="text-[14px] text-muted-foreground">已有兑换码</label>
+              <div className="mt-2 flex flex-wrap gap-3">
+                <input id="pro-redeem" value={redeemCode} onChange={event => setRedeemCode(event.target.value)} disabled={!loggedIn || redeemBusy} placeholder="SIDA-XXXXX-XXXXX" className="h-11 min-w-0 flex-1 rounded-lg border border-border bg-background px-3 font-mono text-[14px] tracking-wide outline-none focus-visible:ring-2 focus-visible:ring-primary disabled:opacity-60" />
+                <Button type="button" className="h-11" disabled={!loggedIn || redeemBusy || !redeemCode.trim()} onClick={() => void onRedeem()}>{redeemBusy ? '兑换中…' : '兑换开通 Pro'}</Button>
+              </div>
+              {!loggedIn && <p className="mt-2 text-[12px] text-muted-foreground">兑换需要先登录（<Link to="/login" className="underline">去登录</Link>）。</p>}
+              {redeemMsg && <p role="status" className="mt-2 text-[14px] text-muted-foreground">{redeemMsg}</p>}
+            </div>
+          </div>
           {data.demo_note && <p className="text-[12px] leading-6 text-muted-foreground">{data.demo_note}</p>}
         </>}
       </section>
