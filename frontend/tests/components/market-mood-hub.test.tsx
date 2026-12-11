@@ -27,7 +27,7 @@ vi.mock('@sida/api', () => ({
   },
 }))
 
-import MarketMoodHub from '@/components/market-mood/MarketMoodHub'
+import MarketMoodHub, { MARKET_MOOD_VIEWS } from '@/components/market-mood/MarketMoodHub'
 
 const BOARD = {
   trade_date: '20261106',
@@ -272,10 +272,11 @@ describe('MarketMoodHub 分视图工作区', () => {
     expect(mocks.tree).not.toHaveBeenCalled()
   })
 
-  it('myPerms=null(权限未加载)时不闪隐: 两视图可见', async () => {
+  it('myPerms=null(权限未加载)时不闪隐: 全部视图可见', async () => {
     renderHub({ myPerms: null })
 
     expect((await screen.findAllByText('元件')).length).toBeGreaterThan(0)
-    expect(screen.getAllByRole('tab')).toHaveLength(2)
+    // 视图数量跟注册表走（新增视图时不该再改断言；这里只钉「未加载权限时不过滤」）
+    expect(screen.getAllByRole('tab')).toHaveLength(MARKET_MOOD_VIEWS.length)
   })
 })

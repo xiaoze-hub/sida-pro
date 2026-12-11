@@ -688,7 +688,7 @@ export default function EtfWatchPage() {
               ) : null
             }
           >
-            {!perEtf || perEtf.count === 0 ? (
+            {!perEtf || !Array.isArray(perEtf.items) || perEtf.items.length === 0 ? (
               <div className="rounded-lg bg-s2 px-3 py-3 text-[14px] text-muted-foreground">
                 暂无逐只日成交额数据（表 etf_daily_amount 未回填，待收盘后 15:40 任务写入）。
               </div>

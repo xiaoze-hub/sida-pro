@@ -1,5 +1,20 @@
 ## [未发布]
 
+### fix-前端 23 条既有 vitest 失败（三个根因，2026-12-12）
+
+一次全量 `vitest run` 从 23 failed → **397 files / 3427 tests 全绿**。三个根因：
+
+1. **EtfWatch 崩溃**（多数失败来源）：接口降级返回 `{state:'no_data'}` 时 `perEtf.items` 为 undefined，
+   页面守卫只判 `!perEtf || perEtf.count === 0` → 直接 `.map` 抛 `Cannot read properties of undefined`，
+   整页渲染为空，依赖它的测试全部找不到 DOM。修法：守卫改成
+   `!perEtf || !Array.isArray(perEtf.items) || perEtf.items.length === 0`（真实降级响应也会走到这条路径，
+   属于产品健壮性修复，不只是测试）。
+2. **档位页出现价格文案**：上轮把渠道价（9.9 元/周、39.9 元/月）写进 `/tiers` 页面，违反既有公开面钉子
+   （`tiers-public.test` 禁 `¥/￥/price/月`——内测期不收费，页面不得出现金额）。改为不写价格、只写
+   「支付宝 SkillPay / WorkBuddy 购买，价格以渠道页面为准」；`/api/tiers` 同样保持无价格字段。
+3. **MarketMoodHub 视图数写死 2**：视图注册表已增至 3 个，断言仍写 `toHaveLength(2)`。
+   改成 `toHaveLength(MARKET_MOOD_VIEWS.length)`——继续钉「权限未加载时不过滤」，但不再随视图增减而误报。
+
 ### feat-owner 后台「Pro 兑换码」管理页（2026-12-11）
 
 - 新增 `frontend/src/components/admin/RedeemCodesSection.tsx` 并挂到 Admin（侧栏入口「Pro 兑换码」）：
