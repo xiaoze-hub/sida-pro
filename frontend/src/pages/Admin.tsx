@@ -30,6 +30,7 @@ import {
 } from '@/components/dev/DevPageLayout'
 import { useI18n } from '@/hooks/useI18n'
 import { InviteCodesSection } from '@/components/admin/InviteCodesSection'
+import { RedeemCodesSection } from '@/components/admin/RedeemCodesSection'
 import { UsageTrendsOverview, UsageTrendsPanel } from '@/components/admin/UsageTrendsPanel'
 
 /**
@@ -158,6 +159,7 @@ const MENU: SideMenuItem[] = [
   { id: 'keys', label: 'API Key 管理', icon: <KeyRound className="h-3.5 w-3.5" />, anchor: 'sec-keys' },
   { id: 'usage', label: '用量监控', icon: <BarChart3 className="h-3.5 w-3.5" />, anchor: 'sec-usage' },
   { id: 'pro', label: 'Pro 申请审核', icon: <BadgeCheck className="h-3.5 w-3.5" />, anchor: 'sec-pro' },
+  { id: 'redeem', label: 'Pro 兑换码', icon: <Ticket className="h-3.5 w-3.5" />, anchor: 'sec-redeem' },
 ]
 
 const ROLE_LABEL: Record<string, string> = { owner: '管理员', pro: 'Pro', member: '成员', guest: '访客' }
@@ -1190,6 +1192,8 @@ export default function AdminPage() {
           </div>
         )}
       </Section>
+
+      <SectionPanel id="sec-redeem"><RedeemCodesSection /></SectionPanel>
     </DevPageLayout>
   )
 }

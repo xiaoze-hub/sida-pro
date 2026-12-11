@@ -93,3 +93,56 @@ export function redeemProCode(code: string) {
     { method: 'POST', body: JSON.stringify({ code }) },
   )
 }
+
+/** 兑换码条目（owner 后台）。 */
+export interface RedeemCodeItem {
+  id: number
+  code: string
+  channel: string
+  days: number
+  /** unused / used / void */
+  status: string
+  note: string
+  created_by: string
+  created_at: string | null
+  redeemed_username: string
+  redeemed_at: string | null
+}
+
+export interface RedeemCodeListResp {
+  ok: boolean
+  items: RedeemCodeItem[]
+  summary: { unused: number; used: number; void: number }
+}
+
+/** owner：按状态拉兑换码（status 为空=全部）。 */
+export function fetchRedeemCodes(status = '', limit = 200) {
+  const qs = new URLSearchParams()
+  if (status) qs.set('status', status)
+  qs.set('limit', String(limit))
+  return fetchAPI<RedeemCodeListResp>(`/pro/admin/redeem-codes?${qs.toString()}`)
+}
+
+/** owner：批量生成兑换码（明文只在这里返回一次）。 */
+export function createRedeemCodes(payload: { count: number; days: number; channel?: string; note?: string }) {
+  return fetchAPI<{ ok: boolean; count: number; days: number; channel: string; codes: string[] }>(
+    '/pro/admin/redeem-codes',
+    { method: 'POST', body: JSON.stringify(payload) },
+  )
+}
+
+/** owner：作废未使用的兑换码。 */
+export function voidRedeemCode(id: number) {
+  return fetchAPI<{ ok: boolean; id: number; code?: string; status: string }>(
+    `/pro/admin/redeem-codes/${id}/void`,
+    { method: 'POST' },
+  )
+}
+
+/** owner：按用户名人工开通 Pro（售后兜底）。 */
+export function grantPro(username: string, days: number, note = '') {
+  return fetchAPI<{ ok: boolean; username: string; days: number; expires_at: string | null; keys_upgraded: number }>(
+    '/pro/admin/grant',
+    { method: 'POST', body: JSON.stringify({ username, days, note }) },
+  )
+}
