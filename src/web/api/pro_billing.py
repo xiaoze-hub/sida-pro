@@ -301,10 +301,6 @@ def list_tiers(db: Session = Depends(get_db)) -> dict:
         "tiers": rows,
         "member_limits": limits,
         "billing_enabled": False,
-        "ai_api_plans": {
-            "alipay": "SkillPay · ¥9.9/周",
-            "workbuddy": "WorkBuddy · ¥39.9/月",
-        },
         "pro_contact": {
             "wechat": PRO_CONTACT_WECHAT,
             "purchase_note": (

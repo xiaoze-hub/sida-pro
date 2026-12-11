@@ -42,8 +42,6 @@ export interface ProContact {
 
 export interface TiersResp {
   tiers: TierRow[]
-  /** 渠道购买入口（仅文案，不内嵌外链；实际购买在对应平台） */
-  ai_api_plans?: { alipay?: string; workbuddy?: string }
   pro_contact?: ProContact
   /** 免费档运行时可调上限的**实时值**; 读不到时为 null(页面如实说明, 不编数字) */
   member_limits: TierLimits | null
