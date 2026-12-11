@@ -34,8 +34,17 @@ export interface TierLimits {
   trial_daily_limit: number
 }
 
+/** 购买/开通 Pro 的对接方式（2026-12-11：渠道只卖兑换码，联系方式只放官网/站内） */
+export interface ProContact {
+  wechat: string
+  purchase_note: string
+}
+
 export interface TiersResp {
   tiers: TierRow[]
+  /** 渠道购买入口（仅文案，不内嵌外链；实际购买在对应平台） */
+  ai_api_plans?: { alipay?: string; workbuddy?: string }
+  pro_contact?: ProContact
   /** 免费档运行时可调上限的**实时值**; 读不到时为 null(页面如实说明, 不编数字) */
   member_limits: TierLimits | null
   /** 内测期恒为 false —— 有价格字段才是 True, 页面据此决定是否显示价格区 */
@@ -77,4 +86,12 @@ export function applyPro(reason = '', contact = '') {
 
 export function fetchProApplyStatus() {
   return fetchAPI<ProApplyStatus>('/pro/apply/status')
+}
+
+/** 兑换渠道买的 Pro 兑换码（需登录；后端 `POST /api/pro/redeem`）。 */
+export function redeemProCode(code: string) {
+  return fetchAPI<{ ok: boolean; days: number; expires_at: string | null; keys_upgraded: number }>(
+    '/pro/redeem',
+    { method: 'POST', body: JSON.stringify({ code }) },
+  )
 }

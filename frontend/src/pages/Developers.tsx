@@ -2,7 +2,7 @@ import { Link, useSearchParams } from 'react-router-dom'
 import { GithubMark } from '@/components/icons/GithubMark'
 import { usePublicSeo } from '@/hooks/use-public-seo'
 import { PublicSiteFrame } from '@/components/public/PublicSiteChrome'
-import { PROJECT_REPOSITORY, COMMUNITY_REPOSITORY, COMMUNITY_DEPLOYMENT, COMMUNITY_LICENSE } from '@/lib/product-links'
+import { PROJECT_REPOSITORY, COMMUNITY_REPOSITORY, COMMUNITY_DEPLOYMENT, COMMUNITY_LICENSE, PRO_CONTACT_WECHAT } from '@/lib/product-links'
 import { StatusChip } from '@sida/base-ui/components/ui/status-chip'
 import { useEffect, useMemo, useState } from 'react'
 import {
@@ -517,6 +517,11 @@ grep -n "SIDA Skill Gateway" ~/.bashrc ~/.zshrc`}
                 ))}
               </tbody>
             </table>
+            <div className="mt-4 border-t border-border pt-4 text-[12px] leading-6 text-muted-foreground">
+              <p className="text-[14px] font-medium text-foreground">额度用尽返回 402（含购买引导）</p>
+              <p className="mt-1">响应体 <code className="font-mono text-foreground">detail</code> 带 <code className="font-mono text-foreground">code=PRO_REQUIRED</code>、<code className="font-mono text-foreground">message=联系购买pro</code>、<code className="font-mono text-foreground">wechat</code> 与 <code className="font-mono text-foreground">upgrade_url</code>；Agent 可直接把 message 转给用户，不需要自己拼联系方式。</p>
+              <p className="mt-1">开通 Pro：渠道购买后到 <Link to="/tiers" className="underline">账户方案</Link> 页兑换兑换码；对公/售后可直接加微信 <span className="font-mono text-foreground">{PRO_CONTACT_WECHAT}</span>。</p>
+            </div>
           </div>
         )}
 

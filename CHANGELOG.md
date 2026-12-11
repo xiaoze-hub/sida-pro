@@ -1,5 +1,26 @@
 ## [未发布]
 
+### feat-渠道付费闭环：402 购买引导 + Pro 兑换码 + 官网联系方式（2026-12-11）
+
+渠道规则（与支付宝 SkillPay / WorkBuddy 确认）：**只卖代码**、商品页不许内嵌联系方式、平台侧开不了站内权限。
+所以三件事一起做：
+
+1. **试用额度用尽 → 402（不是 429/403）**：`_raise_pro_required()` 统一载荷
+   `{code: PRO_REQUIRED, message: "联系购买pro", wechat, upgrade_url: "/tiers", hint}` + `X-Pro-Required: 1`；
+   覆盖三条路径：游客 10 次/24h 用尽、日配额用尽（Redis/内存两支）、档位不足（free 调 pro skill）。
+   微信可经 `PRO_CONTACT_WECHAT` 覆盖，默认 `Aisino19645927`。agent 直接把 message 转给用户即可。
+2. **Pro 兑换码**：迁移 **259** `pro_redeem_codes`（code 明文唯一 / days / status / 渠道 / 兑换人）；
+   `src/core/pro_redeem.py`：一码一用在行锁内完成、**续费叠加**（从最晚到期时间往后加，不吞剩余）、
+   兑换后 user.role=pro + 名下 active key tier=pro 且带 `expires_at`（到期由既有降级任务收口）。
+   路由：`POST /api/pro/redeem`（用户自助）、`POST/GET /api/pro/admin/redeem-codes`（owner 生成/列表，明文只在生成时返回）、
+   `POST /api/pro/admin/grant`（owner 按用户名人工开通，售后兜底）。`GET /api/tiers` 增返 `pro_contact` 与 `ai_api_plans`。
+3. **官网/站内联系方式**：公开页脚与「账户方案」页展示微信 `Aisino19645927`（页脚静态兜底、方案页读后端配置），
+   方案页新增「购买与兑换」区块：渠道价格（支付宝 ¥9.9/周、WorkBuddy ¥39.9/月）、复制微信号、兑换码输入框；
+   `Developers` 限流章节写明 402 契约与兑换入口。
+
+测试：`tests/test_pro_redeem.py`（生成/兑换/一码一用/未知码/续费叠加/人工开通/列表）、
+`tests/test_pro_upsell_402.py`（游客/日配额/档位三条路径的 402 载荷与微信可配置）；迁移钉子 → 259。
+
 ### fix-历史日同步不能用实时价（2026-12-11 00:4x）
 
 - `sync_index_futures(day)` 对**非今日**仍然取新浪实时价 —— 那是**今天**的最新价，写到历史日就是错的

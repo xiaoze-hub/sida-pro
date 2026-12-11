@@ -2059,6 +2059,34 @@ class TierConfig(AuditMixin, Base):
     is_default = Column(Boolean, default=False, nullable=False)
 
 
+
+class ProRedeemCode(Base):
+    """Pro 兑换码(2026-12-11): 支付宝/WorkBuddy 渠道"只卖代码"的落地。
+
+    - 购买渠道只发码，不内嵌联系方式、不自动开权限；
+    - 用户在站内 `/api/pro/redeem` 兑换 → users.role=pro + 该用户 active key 升 pro，
+      到期时间 = 现在 + days（续费叠加）；
+    - status: unused / used / void；code 明文唯一（要发给买家）。
+    """
+
+    __tablename__ = "pro_redeem_codes"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    code = Column(String(64), unique=True, nullable=False, index=True)
+    channel = Column(String(32), default="")  # alipay / workbuddy / manual
+    days = Column(Integer, nullable=False, default=30)
+    status = Column(String(16), nullable=False, default="unused", index=True)
+    note = Column(String(255), default="")
+    created_by = Column(String(64), default="")
+    created_at = Column(DateTime, nullable=True)
+    redeemed_by_user_id = Column(String(36), nullable=True)
+    redeemed_username = Column(String(64), default="")
+    redeemed_at = Column(DateTime, nullable=True)
+
+    __table_args__ = (
+        Index("ix_pro_redeem_codes_status_created", "status", "created_at"),
+    )
+
 class TierDowngradeLog(Base):
     """档位到期降级日志(2026-09-16 任务3.3): trial/pro key 过期自动降 free 的留痕。
 

@@ -5,7 +5,7 @@ import { ArrowUpRight, Menu, Moon, Sun, X } from 'lucide-react'
 import { Button } from '@sida/base-ui/components/ui/button'
 import { BrandMark } from '@/components/BrandMark'
 import { useTheme } from '@/hooks/use-theme'
-import { PROJECT_REPOSITORY } from '@/lib/product-links'
+import { PRO_CONTACT_WECHAT, PROJECT_REPOSITORY } from '@/lib/product-links'
 
 const navigation = [
   { to: '/', label: '产品概览' },
@@ -44,7 +44,7 @@ export function PublicSiteHeader() {
 export function PublicSiteFooter() {
   return <footer className="border-t border-border bg-card">
     <div className="mx-auto flex max-w-7xl flex-wrap justify-between gap-6 px-5 py-8 text-[12px] text-muted-foreground sm:px-8">
-      <div><p className="font-medium text-foreground">SIDA Pro · 数智分析</p><p className="mt-2">技术研究与数据分析 · 非投资建议</p></div>
+      <div><p className="font-medium text-foreground">SIDA Pro · 数智分析</p><p className="mt-2">技术研究与数据分析 · 非投资建议</p><p className="mt-2">开通 Pro / 商务对接：微信 <span className="font-mono text-foreground">{PRO_CONTACT_WECHAT}</span></p></div>
       <nav aria-label="页脚导航" className="flex flex-wrap items-start gap-5"><Link to="/developers" className="hover:text-foreground">开发者文档</Link><Link to="/tiers" className="hover:text-foreground">账户方案</Link><a href={PROJECT_REPOSITORY} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 hover:text-foreground"><GithubMark size={14} />GitHub 项目仓库<ArrowUpRight size={14} /></a><Link to="/terms" className="hover:text-foreground">使用条款</Link></nav>
     </div>
   </footer>

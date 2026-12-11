@@ -7470,6 +7470,40 @@ def _m250_prediction_outcome_versions_and_system_scope(conn: Connection) -> None
         )
 
 
+def _m259_pro_redeem_codes(conn: Connection) -> None:
+    """Pro 兑换码（2026-12-11）。
+
+    渠道背景：支付宝 SkillPay / WorkBuddy **只卖代码**（发一串兑换码），平台不允许在商品页内嵌
+    联系方式，也开不了站内权限。所以购买 → 兑换码 → 用户在站内 `/tiers` 兑换 → 开通 Pro(N 天)，
+    到期由既有 `tier_downgrade_logs` 扫描任务降回 free。
+
+    - `code` 明文唯一（这是商品本身，需可读可发给用户）；
+    - `status`: unused / used / void；
+    - `days`: 兑换后 Pro 有效天数（续费时在现有到期时间上叠加）。
+    """
+    if not _has_table(conn, "pro_redeem_codes"):
+        pk = "SERIAL PRIMARY KEY" if conn.dialect.name == "postgresql" else "INTEGER PRIMARY KEY AUTOINCREMENT"
+        conn.execute(text(f"""
+            CREATE TABLE pro_redeem_codes (
+                id {pk},
+                code VARCHAR(64) NOT NULL UNIQUE,
+                channel VARCHAR(32) DEFAULT '',
+                days INTEGER NOT NULL DEFAULT 30,
+                status VARCHAR(16) NOT NULL DEFAULT 'unused',
+                note VARCHAR(255) DEFAULT '',
+                created_by VARCHAR(64) DEFAULT '',
+                created_at TIMESTAMP,
+                redeemed_by_user_id VARCHAR(36),
+                redeemed_username VARCHAR(64) DEFAULT '',
+                redeemed_at TIMESTAMP
+            )
+        """))
+        conn.execute(text(
+            "CREATE INDEX IF NOT EXISTS ix_pro_redeem_codes_status_created "
+            "ON pro_redeem_codes (status, created_at)"
+        ))
+
+
 def _m258_index_futures_daily(conn: Connection) -> None:
     """股指期货（IH/IC/IM）日度：前20会员净持仓 + 年化贴水率（2026-12-10）。
 
@@ -8046,6 +8080,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(256, "email_verify_code", _m256_email_verify_code),
     Migration(257, "breadth_amount", _m257_breadth_amount),
     Migration(258, "index_futures_daily", _m258_index_futures_daily),
+    Migration(259, "pro_redeem_codes", _m259_pro_redeem_codes),
 )
 
 

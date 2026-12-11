@@ -119,10 +119,11 @@ def _check_guest_rate(ip: str) -> None:
         hits = [t for t in _guest_ip_counts.get(ip, []) if now - t < _GUEST_WINDOW_SEC]
         if len(hits) >= GUEST_DAILY_LIMIT:
             _guest_ip_counts[ip] = hits
-            raise HTTPException(
-                429,
-                "请注册获取 API Key",
-                headers={"Retry-After": str(_GUEST_WINDOW_SEC)},
+            # 2026-12-11: 游客试用用尽 = 渠道定义的"试用期到上限" → 直接给购买引导
+            _raise_pro_required(
+                f"试用次数已用尽（游客 {GUEST_DAILY_LIMIT} 次/24h），{PRO_UPSELL_MSG}",
+                retry_after=str(_GUEST_WINDOW_SEC),
+                guest_daily_limit=GUEST_DAILY_LIMIT,
             )
         hits.append(now)
         _guest_ip_counts[ip] = hits
@@ -172,6 +173,39 @@ BLOCKED_SKILLS = {
 # 档位默认日限/突发/匀速 —— 硬编码兜底; 生产以 tier_configs 表为准(任务3.2)。
 # refresh_tier_configs(db) 会按表覆盖这些 dict(30s 缓存, 改表后新请求热生效)。
 TIER_DAILY_LIMIT = {"trial": 500, "free": 100, "pro": 5000}
+
+# ── 付费引导（2026-12-11 渠道口径）────────────────────────────────────
+# 支付宝 SkillPay / WorkBuddy 的规则：**只卖代码**（兑换码），商品页不许内嵌联系方式，
+# 也开不了站内权限。所以试用额度用尽时，接口直接把「联系购买pro」作为可读文案返回，
+# agent 会把它转给用户；购买后由用户在 /tiers 兑换（或管理员人工开通）。
+PRO_CONTACT_WECHAT = (os.getenv("PRO_CONTACT_WECHAT") or "Aisino19645927").strip()
+PRO_UPSELL_MSG = "联系购买pro"
+PRO_UPSELL_URL = "/tiers"
+
+
+def pro_required_payload(message: str = PRO_UPSELL_MSG, **extra: Any) -> dict:
+    """402 结构化载荷：AI agent 可直接读出 message/微信/兑换入口。"""
+    payload: dict[str, Any] = {
+        "code": "PRO_REQUIRED",
+        "message": message,
+        "wechat": PRO_CONTACT_WECHAT,
+        "upgrade_url": PRO_UPSELL_URL,
+        "hint": f"加微信 {PRO_CONTACT_WECHAT} 购买兑换码，登录后到站内「账户方案」页兑换即可开通 Pro",
+    }
+    payload.update(extra)
+    return payload
+
+
+def _raise_pro_required(
+    message: str = PRO_UPSELL_MSG,
+    *,
+    retry_after: str | None = None,
+    **extra: Any,
+) -> None:
+    headers: dict[str, str] = {"X-Pro-Required": "1"}
+    if retry_after is not None:
+        headers["Retry-After"] = retry_after
+    raise HTTPException(status_code=402, detail=pro_required_payload(message, **extra), headers=headers)
 TIER_RANK = {"free": 0, "trial": 1, "pro": 2}
 TRIAL_DAYS = 10
 
@@ -1374,10 +1408,10 @@ def _check_rate_limit(
             if d == 1:
                 rc.expire(day_key, 86400)
             if d > daily_limit:
-                raise HTTPException(
-                    status_code=429,
-                    detail=f"日配额已用尽({daily_limit} 次/天), 请升级 Pro 或明日再试",
-                    headers={"Retry-After": "3600"},
+                _raise_pro_required(
+                    f"日配额已用尽({daily_limit} 次/天)，{PRO_UPSELL_MSG}",
+                    retry_after="3600",
+                    daily_limit=daily_limit,
                 )
         except HTTPException:
             raise
@@ -1400,10 +1434,10 @@ def _check_rate_limit(
             d_n = d_count[1] + 1
             _MEM_DAY[key_hash] = (day, d_n)
         if d_n > daily_limit:
-            raise HTTPException(
-                status_code=429,
-                detail=f"日配额已用尽({daily_limit} 次/天)",
-                headers={"Retry-After": "3600"},
+            _raise_pro_required(
+                f"日配额已用尽({daily_limit} 次/天)，{PRO_UPSELL_MSG}",
+                retry_after="3600",
+                daily_limit=daily_limit,
             )
 
     # 2) 令牌桶(进程内存; 多 worker 时每进程各有一份, 实际总量≈workers×burst,
@@ -1860,7 +1894,12 @@ def _check_skill_tier(name: str, row: SkillApiKey) -> None:
         raise HTTPException(404, f"未知 skill: {name}")
     need = _effective_tier_min(name, meta)
     if TIER_RANK[row.tier] < TIER_RANK[need]:
-        raise HTTPException(403, f"skill {name} 需要 {need} 档位(当前 {row.tier})")
+        _raise_pro_required(
+            f"skill {name} 需要 {need} 档位(当前 {row.tier})，{PRO_UPSELL_MSG}",
+            skill=name,
+            need_tier=need,
+            current_tier=row.tier,
+        )
 
 
 def _check_call_tier(name: str, ident: _CallIdentity) -> None:
@@ -1873,10 +1912,20 @@ def _check_call_tier(name: str, ident: _CallIdentity) -> None:
     need = _effective_tier_min(name, meta)
     if ident.channel == "guest":
         if need != "free":
-            raise HTTPException(403, f"游客仅可调用免费 skill, 请注册获取 API Key: {name}")
+            _raise_pro_required(
+                f"该能力需 {need} 档位（游客仅可调用免费 skill），{PRO_UPSELL_MSG}",
+                skill=name,
+                need_tier=need,
+                current_tier="guest",
+            )
         return
     if TIER_RANK.get(ident.tier, 0) < TIER_RANK[need]:
-        raise HTTPException(403, f"skill {name} 需要 {need} 档位(当前 {ident.tier})")
+        _raise_pro_required(
+            f"skill {name} 需要 {need} 档位(当前 {ident.tier})，{PRO_UPSELL_MSG}",
+            skill=name,
+            need_tier=need,
+            current_tier=ident.tier,
+        )
 
 
 # ── 请求/响应模型 ────────────────────────────────────────────────────

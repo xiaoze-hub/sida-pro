@@ -561,4 +561,4 @@ class TestPinnedMigration:
         for prev, cur in zip(versions, versions[1:]):
             assert cur == prev + 1, f"迁移版本不连续: {prev} -> {cur}"
         # 新增迁移时同步改这里的"最新版本"钉子(254=次日验证观察记录与收盘样本, 2026-11-29)。
-        assert versions[-1] == 258
+        assert versions[-1] == 259
