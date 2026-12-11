@@ -185,12 +185,18 @@ PRO_UPSELL_URL = "/tiers"
 
 def pro_required_payload(message: str = PRO_UPSELL_MSG, **extra: Any) -> dict:
     """402 结构化载荷：AI agent 可直接读出 message/微信/兑换入口。"""
-    payload: dict[str, Any] = {
-        "code": "PRO_REQUIRED",
-        "message": message,
+    guide = {
         "wechat": PRO_CONTACT_WECHAT,
         "upgrade_url": PRO_UPSELL_URL,
         "hint": f"加微信 {PRO_CONTACT_WECHAT} 购买兑换码，登录后到站内「账户方案」页兑换即可开通 Pro",
+    }
+    payload: dict[str, Any] = {
+        "code": "PRO_REQUIRED",
+        "message": message,
+        # `src/web/response.py` 的统一失败信封只透白名单字段；`pro_guide` 是其中一个，
+        # 所以微信/兑换入口必须同时放在这里，否则到客户端只剩一句 message。
+        "pro_guide": guide,
+        **guide,
     }
     payload.update(extra)
     return payload

@@ -123,7 +123,7 @@ class ResponseWrapperMiddleware:
             # message 文本, 前端只能靠"文案里有没有 Pro"猜, 没法干净地弹升级引导。
             # 只透这几个非敏感标记(不回传 detail 全文, 免得把内部信息带出去)。
             if isinstance(detail, dict):
-                for key in ("pro_guide", "pro_only", "feature"):
+                for key in ("pro_guide", "pro_only", "feature", "wechat", "upgrade_url"):
                     if key in detail:
                         wrapped[key] = detail[key]
 

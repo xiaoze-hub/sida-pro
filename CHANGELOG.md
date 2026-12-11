@@ -1,5 +1,14 @@
 ## [未发布]
 
+### fix-402 的微信/兑换入口被统一失败信封吞掉（2026-12-11 生产实测）
+
+- 现象：free key 调 pro skill 返回 `{"code":402,"success":false,"message":"…联系购买pro"}` —— 文案在，但
+  `wechat` / `upgrade_url` 全没了，agent 拿不到联系方式，闭环断在这一层。
+- 根因：`src/web/response.py` 的统一失败信封只把 `pro_guide/pro_only/feature` 三个白名单字段透到顶层，
+  其余 detail 字段被压成 message。
+- 修法：`pro_required_payload()` 同时输出 `pro_guide={wechat,upgrade_url,hint}`；信封白名单加 `wechat`/`upgrade_url`。
+  测试补断言 `pro_guide.wechat == wechat`。
+
 ### fix-渠道闭环两处门禁（2026-12-11）
 
 - `test_w41_core_web_dependency` 红：`pro_redeem._pro_daily_limit()` 反向 import 了 `src.web.api.skills_gateway`。

@@ -25,6 +25,9 @@ def _assert_upsell(exc: HTTPException, *, hint_kw: str = "联系购买pro") -> d
     assert detail["wechat"] == gw.PRO_CONTACT_WECHAT
     assert detail["upgrade_url"] == "/tiers"
     assert "微信" in detail["hint"]
+    # 统一失败信封只透白名单字段 → pro_guide 必须带上同样的信息
+    assert detail["pro_guide"]["wechat"] == detail["wechat"]
+    assert detail["pro_guide"]["upgrade_url"] == "/tiers"
     assert exc.headers.get("X-Pro-Required") == "1"
     return detail
 
