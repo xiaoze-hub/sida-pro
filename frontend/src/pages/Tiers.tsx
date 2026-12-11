@@ -11,6 +11,13 @@ import PageHeader from '@/components/PageHeader'
 import { PublicSiteFrame } from '@/components/public/PublicSiteChrome'
 import { PROJECT_REPOSITORY, COMMUNITY_DEPLOYMENT, COMMUNITY_LICENSE, COMMUNITY_REPOSITORY } from '@/lib/product-links'
 
+// AI 数据接口的外部渠道价（2026-12-11 与渠道方确认）。**只作购买说明**：
+// 当前实例本身内测期不收费，`/api/tiers` 不返回任何价格字段。
+const AI_API_CHANNEL_PLANS = [
+  { label: '支付宝 SkillPay', price: '9.9 元/周' },
+  { label: 'WorkBuddy', price: '39.9 元/月' },
+]
+
 function GroupList({ row, otherItems }: { row: TierRow; otherItems: Set<string> }) {
   return <div className="space-y-5">{row.groups.map(group => <div key={group.group}>
     <h4 className="mb-2 text-[12px] font-semibold text-muted-foreground">{group.group}</h4>
@@ -137,9 +144,9 @@ export default function Tiers() {
                 <h3 className="text-[16px] font-semibold">购买与兑换</h3>
                 <p className="mt-2 max-w-2xl text-[14px] leading-7 text-muted-foreground">{data.pro_contact?.purchase_note ?? '购买兑换码后在本页兑换即可开通 Pro。'}</p>
               </div>
-              {data.ai_api_plans && <StatusChip tone="info">AI 数据接口</StatusChip>}
+              <StatusChip tone="info">AI 数据接口 · 外部渠道价</StatusChip>
             </div>
-            {data.ai_api_plans && <dl className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2">{[['支付宝 SkillPay', data.ai_api_plans.alipay], ['WorkBuddy', data.ai_api_plans.workbuddy]].map(([label, value]) => value ? <div key={label as string}><dt className="text-[12px] text-muted-foreground">{label}</dt><dd className="mt-1 font-mono text-[14px] tabular-nums">{value}</dd></div> : null)}</dl>}
+            <dl className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2">{AI_API_CHANNEL_PLANS.map(plan => <div key={plan.label}><dt className="text-[12px] text-muted-foreground">{plan.label}</dt><dd className="mt-1 font-mono text-[14px] tabular-nums">{plan.price}</dd></div>)}</dl>
             {data.pro_contact?.wechat && <div className="mt-5 flex flex-wrap items-center gap-3 border-t border-border pt-5">
               <span className="text-[14px] text-muted-foreground">咨询 / 人工开通（微信）</span>
               <span className="font-mono text-[16px] font-semibold tracking-wide">{data.pro_contact.wechat}</span>

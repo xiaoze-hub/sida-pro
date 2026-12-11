@@ -227,14 +227,28 @@ def grant(
 
 
 def _pro_daily_limit(db: Session) -> int:
-    """Pro 档日限走 tier_configs（热更新），读不到用内置兜底。"""
-    try:
-        from src.web.api.skills_gateway import TIER_DAILY_LIMIT, refresh_tier_configs
+    """Pro 档日限：先读 `tier_configs`，再读「免费档」面板覆盖，最后内置兜底。
 
-        refresh_tier_configs(db)
-        return int(TIER_DAILY_LIMIT.get("pro", 5000))
+    ⚠️ 不能 import `src.web.api.skills_gateway` —— core 反向依赖 web 会被 B4.1 门禁拦
+    （`test_w41_core_web_dependency`）。这里直接读同一份数据源（表 + free_tier 配置）。
+    """
+    try:
+        from src.db.models import TierConfig
+
+        row = db.query(TierConfig).filter(TierConfig.tier_name == "pro").first()
+        if row is not None and row.daily_limit and int(row.daily_limit) > 0:
+            return int(row.daily_limit)
+    except Exception:  # noqa: BLE001 — 配置表不可用就用兜底
+        pass
+    try:
+        from src.core import free_tier
+
+        lim = (free_tier.tier_limits(db) or {}).get("pro") or {}
+        if isinstance(lim.get("daily_limit"), int) and lim["daily_limit"] > 0:
+            return int(lim["daily_limit"])
     except Exception:  # noqa: BLE001
-        return 5000
+        pass
+    return 5000
 
 
 def list_codes(db: Session, *, status: str = "", limit: int = 100) -> list[dict[str, Any]]:

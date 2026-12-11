@@ -20,15 +20,24 @@ def _req_from(ip: str):
     req.headers.get = lambda k, d=None: ip if str(k).lower() == "x-forwarded-for" else d
     return req
 
-def test_guest_rate_limit_allows_then_429():
+def test_guest_rate_limit_allows_then_402_upsell():
+    """2026-12-11 渠道口径: 游客试用用尽 → 402「联系购买pro」(不再 429)。
+
+    支付宝/WorkBuddy 只卖代码、不许内嵌联系方式，接口文案就是唯一的转化入口，
+    所以这里钉住 402 + PRO_REQUIRED + 微信载荷。
+    """
     ip = "198.51.100.7"
     gw._guest_ip_counts.pop(ip, None)
     for _ in range(gw.GUEST_DAILY_LIMIT):
         gw._check_guest_rate(ip)
     with pytest.raises(HTTPException) as ei:
         gw._check_guest_rate(ip)
-    assert ei.value.status_code == 429
-    assert "请注册获取 API Key" in str(ei.value.detail)
+    assert ei.value.status_code == 402
+    detail = ei.value.detail
+    assert detail["code"] == "PRO_REQUIRED"
+    assert "联系购买pro" in detail["message"]
+    assert detail["wechat"] == gw.PRO_CONTACT_WECHAT
+    assert ei.value.headers.get("X-Pro-Required") == "1"
     gw._guest_ip_counts.pop(ip, None)
 
 
@@ -83,7 +92,8 @@ def test_check_call_tier_guest_blocks_pro():
     )
     with pytest.raises(HTTPException) as ei:
         gw._check_call_tier("get_forecast", ident)  # pro
-    assert ei.value.status_code == 403
+    assert ei.value.status_code == 402  # 2026-12-11: 付费引导，不再是沉默 403
+    assert ei.value.detail["code"] == "PRO_REQUIRED"
     # free 档应放行
     gw._check_call_tier("get_stock_quote", ident)
 

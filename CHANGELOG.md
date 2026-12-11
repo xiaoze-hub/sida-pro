@@ -1,5 +1,13 @@
 ## [未发布]
 
+### fix-渠道闭环两处门禁（2026-12-11）
+
+- `test_w41_core_web_dependency` 红：`pro_redeem._pro_daily_limit()` 反向 import 了 `src.web.api.skills_gateway`。
+  改成直接读同一份数据源（`tier_configs` 表 → `free_tier.tier_limits` 覆盖 → 内置 5000），core 不再依赖 web。
+- `test_tiers_public` 红：`/api/tiers` 里加了带 `¥` 的 `ai_api_plans`，破坏「内测期不收费、响应无价格字段」的既有钉住。
+  价格属于**外部渠道事实**，移出接口，只在 `/tiers` 页面静态展示（标注「外部渠道价」），实例方案接口保持无价格。
+- 既有网关用例跟随新口径：游客用尽/档位不足由 429/403 改成 **402 + PRO_REQUIRED**（语义仍是拦截，只是带购买引导）。
+
 ### feat-渠道付费闭环：402 购买引导 + Pro 兑换码 + 官网联系方式（2026-12-11）
 
 渠道规则（与支付宝 SkillPay / WorkBuddy 确认）：**只卖代码**、商品页不许内嵌联系方式、平台侧开不了站内权限。
