@@ -645,3 +645,29 @@ def admin_grant_pro(
     except Exception:  # noqa: BLE001
         pass
     return out
+
+@router.post("/pro/admin/redeem-codes/{code_id}/void")
+def admin_void_redeem_code(
+    code_id: int,
+    owner: User = Depends(require_owner),
+    db: Session = Depends(get_db),
+) -> dict:
+    """作废未使用的兑换码（已使用的不能作废 —— 那会变成"付了钱没记录"）。"""
+    from src.db.models import ProRedeemCode
+
+    row = db.query(ProRedeemCode).filter(ProRedeemCode.id == code_id).first()
+    if not row:
+        raise HTTPException(404, "兑换码不存在")
+    if row.status == "used":
+        raise HTTPException(400, "该兑换码已被使用，不能作废")
+    if row.status == "void":
+        return {"ok": True, "id": row.id, "status": row.status}
+    row.status = "void"
+    db.commit()
+    try:
+        from src.web.api.audit import log_audit
+
+        log_audit(db, owner, "pro_redeem_void", detail=f"作废兑换码 {row.code}")
+    except Exception:  # noqa: BLE001
+        pass
+    return {"ok": True, "id": row.id, "code": row.code, "status": row.status}

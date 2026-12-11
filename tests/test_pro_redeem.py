@@ -166,3 +166,25 @@ def test_code_list_shows_status(env):
     body = r.json()
     assert body["summary"]["used"] == 1
     assert any(item["code"] == codes[0] for item in body["items"])
+
+
+def test_void_unused_code_but_not_used(env):
+    """后台作废：未使用可作废；已使用的拒绝（否则等于"付了钱没记录"）。"""
+    c = env["client"]
+    codes = c.post("/api/pro/admin/redeem-codes", json={"count": 2, "days": 30}).json()["codes"]
+    listed = c.get("/api/pro/admin/redeem-codes").json()["items"]
+    by_code = {item["code"]: item for item in listed}
+
+    r = c.post(f"/api/pro/admin/redeem-codes/{by_code[codes[0]]['id']}/void")
+    assert r.status_code == 200 and r.json()["status"] == "void"
+
+    # 作废的码不能兑换
+    assert c.post("/api/pro/redeem", json={"code": codes[0]}).status_code == 400
+
+    # 已使用的拒绝作废
+    assert c.post("/api/pro/redeem", json={"code": codes[1]}).status_code == 200
+    r2 = c.post(f"/api/pro/admin/redeem-codes/{by_code[codes[1]]['id']}/void")
+    assert r2.status_code == 400
+
+    # 不存在的码 404
+    assert c.post("/api/pro/admin/redeem-codes/999999/void").status_code == 404

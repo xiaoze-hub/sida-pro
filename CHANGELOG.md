@@ -1,5 +1,20 @@
 ## [未发布]
 
+### feat-owner 后台「Pro 兑换码」管理页（2026-12-11）
+
+- 新增 `frontend/src/components/admin/RedeemCodesSection.tsx` 并挂到 Admin（侧栏入口「Pro 兑换码」）：
+  - **批量生成**：数量(1~200) / 有效天数 / 渠道(人工·支付宝·WorkBuddy) / 备注（订单号便于对账）→ 生成后展示明文、可「复制全部」；
+  - **列表**：状态筛选（全部/未使用/已使用/已作废）+ 汇总计数；列含兑换码、渠道、天数、状态、兑换人、兑换时间、备注；
+    未使用的可一键复制 / 作废；
+  - **人工开通**：按用户名直接开通 N 天（售后兜底，不消耗兑换码）。
+- 后端补 `POST /api/pro/admin/redeem-codes/{id}/void`（owner）：未使用可作废、**已使用的拒绝作废**（避免"付了钱没记录"）、
+  未知 id 404、重复作废幂等返回。
+- 前端 API 客户端补 `fetchRedeemCodes/createRedeemCodes/voidRedeemCode/grantPro`。
+- 测试：`test_pro_redeem` 增作废用例（作废后不能兑换 / 已使用拒绝作废 / 404），共 6 条通过。
+
+注：`frontend` 有 23 条**既有** vitest 失败（EtfWatch 页面渲染为空），已用 `git stash` 在同一工作树复现确认与本次改动无关；
+发布门禁（tsc / ui:check / vite build / 后端分片）全绿。
+
 ### fix-402 的微信/兑换入口被统一失败信封吞掉（2026-12-11 生产实测）
 
 - 现象：free key 调 pro skill 返回 `{"code":402,"success":false,"message":"…联系购买pro"}` —— 文案在，但
