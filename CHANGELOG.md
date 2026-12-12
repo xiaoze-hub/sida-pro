@@ -1,5 +1,19 @@
 ## [未发布]
 
+### test-选主接手反例与真 PG 验证（2026-12-12）
+
+- `tests/test_scheduler_leader_standby_takeover.py`（假 Redis + 注入时钟，无真实 Redis 依赖）：
+  双 worker 竞争只有一方执行；leader 退出后 standby 在 SLA 内接手并真的调用注册回调
+  （实测 35.3s ≤ 66s）；重抢失败不双跑且释放租约；Redis 不可用 fail-closed 且状态可见；
+  reload 重入不重复注册；租约丢失真停并转 standby、重抢回后 resume。
+- `tests/test_leader_services_reentry.py`：`start_leader_services` 并发/重复调用只注册一次，
+  失败状态粘滞且可见（不重跑半途注册）。
+- `tests/test_scheduler_leader_takeover_pg.py`（隔离 PG + TimescaleDB + 真 APScheduler，
+  `pg_virtualenv` 或 `SIDA_TEST_PG_ADMIN`）：leader 停掉后 standby 接手并**真的跑了一次**
+  interval job，`app_jobs` 写回执为证（实测接手 2.12s，A 回执冻结、B 新增 1 行）。
+- 文档 `docs/scheduler_leader_lease_scope.md`：逐项列出随租约启停 / 常驻组件、状态机与
+  健康面口径、接手时延上界、切换不重复推送的四条依据、排障环境变量。
+
 ### fix-选主状态如实上报：standby 不再报 ok，新增 won_but_unregistered（2026-12-12）
 
 - `/api/health` 的 scheduler 段改为逐状态投影（新增纯函数 `build_scheduler_component`）：
