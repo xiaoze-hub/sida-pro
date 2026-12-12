@@ -77,6 +77,9 @@ def record_signal(
     context: dict[str, Any] | None = None,
     source: str = "",
     regime: str | None = None,
+    visible_at: Any = None,
+    run_id: str = "",
+    pool_version: str = "",
 ) -> dict[str, Any]:
     """记录一个信号(幂等: 同 kind+symbol+trade_date 走 UPDATE, 不堆行)。
 
@@ -85,6 +88,11 @@ def record_signal(
     `regime`(可选, 2026-10-10 A 决策提胜率): 信号产生时的情绪周期态(规范 key,
     见 `src.core.market_regime`)。落库供**按 regime 分桶统计命中率**; 缺省 None →
     分桶归入 'unknown'。二次写入未给 regime 时保留原值(不抹成 NULL)。
+
+    P1a(2026-12-12): 写完最新态后**旁路**追加首次/修订证据(假设日志, 迁移 261)。
+    证据写入失败只 warn, 不影响信号主流程; 老库未跑迁移时自动跳过。
+    `visible_at` 由调用方给**真实可见时刻**; 未给时只有信号日=今日才用当前时刻,
+    历史/补录信号一律标 unknown(不拿写库时间冒充首次可见时间)。
     """
     day = trade_date or _today_cst()
     sym = str(symbol or "").strip()
@@ -127,6 +135,25 @@ ON CONFLICT (signal_kind, symbol, trade_date) DO UPDATE SET
                 {"kind": kind, "symbol": sym, "day": day, "price": price, "ctx": ctx,
                  "source": source},
             )
+    # P1a: 假设证据留痕(旁路, 失败不阻断信号)。老库未跑迁移 261 时 observe_signal 自动跳过。
+    try:
+        from src.core.decision_hypothesis import observe_signal
+
+        observe_signal(
+            engine,
+            signal_kind=kind,
+            symbol=sym,
+            trade_date=day,
+            source=source,
+            context=context,
+            price=price,
+            regime=reg,
+            visible_at=visible_at,
+            run_id=run_id,
+            pool_version=pool_version,
+        )
+    except Exception as exc:  # noqa: BLE001 —— 留痕旁路永不阻断
+        logger.warning("决策假设证据留痕失败(不影响信号): %r", exc)
     return {"signal_kind": kind, "symbol": sym, "trade_date": day, "price": price, "regime": reg}
 
 

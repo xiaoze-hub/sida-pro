@@ -472,6 +472,207 @@ export function fetchPremarketLedger(days = 5, maxRows = 30) {
   return fetchAPI<PremarketLedgerResponse>(`/decisions/premarket?${q.toString()}`, { cacheMode: 'reload' })
 }
 
+/** ── P1a 决策假设 + 只追加证据(P1a, 2026-12-12) ──────────────────────────
+ *
+ * 后端契约(迁移 261):
+ *  · `GET /api/decisions/hypotheses`：system + 本人 scope 的最新态；`unknown`(历史归属不可证)
+ *    **单列隔离**，默认只给总数，`include_unknown=true` 才展开；永远不并入 summary。
+ *  · `GET /api/decisions/hypotheses/timeline`：单条假设的只追加证据事件。
+ *  · `POST /api/decisions/hypotheses/track`：本人加入跟踪(写 user:<id>)。
+ *  · `POST /api/decisions/hypotheses/ai`：AI/参谋登记假设(正反证据必须分开给)。
+ *
+ * 诚实口径：`visible_state=unknown` 表示首次可见时间不可证(不是"刚看到")；
+ * `binding_missing` 列出缺失的来源/快照/算法/运行/候选池版本；没有证据不能确认/失效。
+ */
+export type HypothesisStatus = 'open' | 'confirmed' | 'invalidated' | 'insufficient' | 'expired'
+export type VisibleState = 'exact' | 'date_only' | 'unknown'
+
+export interface HypothesisItem {
+  id: number
+  hypothesis_key: string
+  /** system / user:<id> / unknown */
+  scope: string
+  /** signal / ai */
+  origin: string
+  signal_kind: string
+  symbol: string
+  trade_date: string
+  status: HypothesisStatus | string
+  status_reason: string
+  /** 期限(ISO 日期)；null = 无期限(不能标到期) */
+  deadline: string | null
+  supporting: number
+  counter: number
+  evidence_count: number
+  event_count: number
+  /** 首次可见时间；null = 不可证(不许拿写库时间代替) */
+  first_seen_at: string | null
+  first_seen_state: VisibleState | string
+  last_event_at: string | null
+  pool_version: string
+  algorithm: string
+  run_id: string
+  revision: number
+  is_terminal: boolean
+  scope_user_id: string | null
+}
+
+export interface EvidenceEvent {
+  id: number
+  seq: number
+  event_type: string
+  /** positive / negative / neutral / unknown */
+  stance: string
+  reason: string
+  source: string
+  actor: string
+  visible_at: string | null
+  visible_state: VisibleState | string
+  /** 证据基准日(交易/数据日，紧凑 YYYYMMDD) */
+  as_of: string | null
+  snapshot: Record<string, unknown>
+  snapshot_hash: string
+  binding_state: 'complete' | 'partial' | 'unknown' | string
+  binding_missing: string[]
+  algorithm: string
+  run_id: string
+  pool_version: string
+  payload: Record<string, unknown>
+  recorded_at: string
+}
+
+export interface HypothesisSummary {
+  available: boolean
+  total: number
+  by_status: Record<string, number>
+  by_origin: Record<string, number>
+  scopes: string[]
+  /** 历史未归属的数量(隔离，不计入 total) */
+  unknown_total: number
+  note: string
+}
+
+export interface HypothesisListResponse {
+  available: boolean
+  items: HypothesisItem[]
+  total: number
+  count: number
+  limit?: number
+  offset?: number
+  has_more?: boolean
+  summary: HypothesisSummary
+  unknown: { available: boolean; total: number; items: HypothesisItem[]; note: string }
+  scopes: string[]
+  note: string
+}
+
+export interface HypothesisTimelineResponse {
+  available: boolean
+  hypothesis: HypothesisItem | null
+  events: EvidenceEvent[]
+  count?: number
+  append_only?: boolean
+  scope_used?: string | null
+  note: string
+}
+
+export function fetchHypotheses(params: {
+  status?: string
+  kind?: string
+  symbol?: string
+  includeUnknown?: boolean
+  limit?: number
+  offset?: number
+} = {}) {
+  const q = new URLSearchParams()
+  if (params.status) q.set('status', params.status)
+  if (params.kind) q.set('kind', params.kind)
+  if (params.symbol) q.set('symbol', params.symbol)
+  if (params.includeUnknown) q.set('include_unknown', 'true')
+  q.set('limit', String(params.limit ?? 100))
+  q.set('offset', String(params.offset ?? 0))
+  return fetchAPI<HypothesisListResponse>(`/decisions/hypotheses?${q.toString()}`, { cacheMode: 'reload' })
+}
+
+export function fetchHypothesisTimeline(key: string, scope?: string, limit = 500) {
+  const q = new URLSearchParams({ key, limit: String(limit) })
+  if (scope) q.set('scope', scope)
+  return fetchAPI<HypothesisTimelineResponse>(`/decisions/hypotheses/timeline?${q.toString()}`, {
+    cacheMode: 'reload',
+  })
+}
+
+/** 用户选择：把一条判断加入本人跟踪(user:<id> 首次证据)。 */
+export function trackHypothesis(payload: {
+  signal_kind: string
+  symbol: string
+  trade_date?: string
+  deadline?: string
+  reason?: string
+}) {
+  return fetchAPI<{
+    available: boolean
+    accepted: number
+    deduped: number
+    hypothesis: HypothesisItem | null
+  }>('/decisions/hypotheses/track', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+/** AI 接入：登记假设 + 正反证据(至少一条证据，否则后端 400)。 */
+export function registerAiHypothesis(payload: {
+  symbol: string
+  trade_date?: string
+  direction: 'long' | 'short'
+  supporting: string[]
+  counter: string[]
+  reason?: string
+  deadline?: string
+  snapshot?: Record<string, unknown>
+  algorithm?: string
+  run_id?: string
+  pool_version?: string
+}) {
+  return fetchAPI<{
+    available: boolean
+    accepted: number
+    deduped: number
+    hypothesis: HypothesisItem | null
+  }>('/decisions/hypotheses/ai', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+export const HYPOTHESIS_STATUS_LABEL: Record<string, string> = {
+  open: '待证',
+  confirmed: '已确认',
+  invalidated: '已失效',
+  insufficient: '证据不足',
+  expired: '已到期',
+}
+
+export const HYPOTHESIS_EVENT_LABEL: Record<string, string> = {
+  first_seen: '首次',
+  revised: '修订',
+  support: '正证据',
+  counter: '反证据',
+  confirmed: '确认',
+  invalidated: '失效',
+  insufficient: '证据不足',
+  expired: '到期',
+}
+
+export function hypothesisStatusLabel(status: string): string {
+  return HYPOTHESIS_STATUS_LABEL[status] ?? status
+}
+
+export function hypothesisEventLabel(event: string): string {
+  return HYPOTHESIS_EVENT_LABEL[event] ?? event
+}
+
 /** 信号类型的中文名(后端用机器名, 页面给人看)。 */
 
 export const SIGNAL_KIND_LABEL: Record<string, string> = {
@@ -496,6 +697,12 @@ export const decisionsApi = {
   watchlistQuality: (days = 180, minSample = 30) => fetchWatchlistSignalQuality(days, minSample),
   /** 盘前分析账(潜伏表 + 真实信号 + 事后对账) */
   premarket: (days = 5, maxRows = 30) => fetchPremarketLedger(days, maxRows),
+  /** P1a: 决策假设(最新态 + 只追加证据) */
+  hypotheses: (params: Parameters<typeof fetchHypotheses>[0] = {}) => fetchHypotheses(params),
+  hypothesisTimeline: (key: string, scope?: string, limit = 500) =>
+    fetchHypothesisTimeline(key, scope, limit),
+  trackHypothesis,
+  registerAiHypothesis,
 }
 
 /** 信号对账(批次D)对象式导出。 */

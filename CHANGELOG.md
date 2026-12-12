@@ -1,5 +1,27 @@
 ## [未发布]
 
+### feat-决策假设状态机与只追加证据（P1a，2026-12-12）
+
+- 新增迁移 261：`decision_hypothesis`（假设最新态：状态/正反证据计数/首次可见时间/期限/
+  算法/运行/候选池版本/修订号）与 `decision_evidence_event`（**只追加**证据：首次/修订/正证据/
+  反证据/确认/失效/证据不足/到期），两张表均有 UPDATE/DELETE 拒绝触发器；`decision_log`
+  最新态保持原样。
+- 新增 `src/core/decision_hypothesis.py`：真实信号（`record_signal`）旁路写首次/修订证据，
+  数智决策（`_log_ai_hypothesis`）登记 AI 假设并**正反证据分列**，结果对账入口
+  `reconcile_outcome`（无实测证据不盖章，落「证据不足」），到期扫描 `expire_due`。
+- 首次可见时间拿不到就 `visible_state=unknown`（不拿写库时间冒充）；来源/快照/算法/运行/
+  候选池版本缺失在 `binding_missing` 显式列出；`unknown`（历史归属不可证）单列隔离，
+  永不并入任何账号或系统统计。
+- 新增 API：`GET /api/decisions/hypotheses`、`GET .../timeline`、`POST .../track`（本人选择）、
+  `POST .../ai`（AI 登记假设）、`POST .../reconcile` 与 `.../expire`（管理员）。
+- 决策账本页新增「决策假设（首次证据 · 只追加）」区块：状态/正反证据/首见时间/期限/
+  运行与候选池版本、只追加时间线、加入跟踪、历史未归属隔离展开。
+- 交易日 18:40 新增假设到期扫描 cron；隔离 PG 验证并发同键只落一条、不同证据计数精确、
+  到期并发只标一次、迁移回退后旧代码路径照常。
+- 测试：`tests/test_decision_hypothesis.py`（26）、`tests/test_decision_hypotheses_api.py`（8）、
+  `tests/test_decision_hypothesis_pg.py`（5，隔离 PG）；前端
+  `decision-hypothesis-section.test.tsx`（4）+ tsc/ui:check/生产构建。
+
 ### release-v0.11.69（2026-12-12 行情事实就绪 · 发布门禁）
 
 - P0 阶段整体发布：交易所时区收盘对账（12-11 日K/宽度/期指失约根因与自动恢复）、
