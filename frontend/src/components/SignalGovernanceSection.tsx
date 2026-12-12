@@ -166,7 +166,7 @@ function MetricRows({
                   </td>
                   <td className="py-2 pr-3 text-right align-top tabular-nums">{pct(m.value_pct)}</td>
                   <td className="py-2 pr-3 text-right align-top tabular-nums">
-                    {m.win_rate === null || m.win_rate === undefined ? '--' : pct(m.win_rate * 100)}
+                    {m.win_rate === null || m.win_rate === undefined ? '--' : safePercent(m.win_rate * 100, 2, false)}
                   </td>
                 </>
               )}
@@ -311,8 +311,6 @@ export default function SignalGovernanceSection() {
           漂移只给标签，二者都不会自动改生产权重。生命周期变更必须由有权限账号发起并经审批，审计只追加。
           无样本一律不给数字。
         </p>
-        {data?.note && <p className="mt-1 text-[12px] text-muted-foreground">{data.note}</p>}
-
         <div className="mt-2 flex flex-wrap items-center gap-2">
           {canManage && (
             <Button size="sm" variant="outline" disabled={busy || loading} onClick={() => void refresh()}>

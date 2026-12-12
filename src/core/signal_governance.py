@@ -98,6 +98,10 @@ def _iso(compact: Any) -> str | None:
     return f"{c[:4]}-{c[4:6]}-{c[6:]}" if c else None
 
 
+def _compact_or_none(value: Any) -> str | None:
+    return str(value).replace("-", "") if value else None
+
+
 def _canonical(obj: Any) -> str:
     return json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
@@ -986,8 +990,8 @@ def governance_refresh(
         if _write_metric(
             engine, as_of_date=as_of_c, metric_kind="drift", signal_kind=kind,
             horizon=item["horizon"], arm="verified", param_version_id=version.get("id"),
-            window_start=(dr.get("window_prior") or [None])[0],
-            window_end=(dr.get("window_recent") or [None])[-1],
+            window_start=_compact_or_none((dr.get("window_prior") or [None])[0]),
+            window_end=_compact_or_none((dr.get("window_recent") or [None])[-1]),
             n_days=dr["n_days"], n_slots=dr["recent_slots"],
             value_pct=dr["recent_mean"], control_pct=dr["prior_mean"],
             delta_pct=dr["delta"], ci_low=dr["ci"][0], ci_high=dr["ci"][1],
