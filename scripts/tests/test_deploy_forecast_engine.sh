@@ -78,6 +78,27 @@ OUT2=$(FORECAST_DEPLOY_STUB=1 FORECAST_SKIP_DEPS=1 \
        bash "$DEPLOY" 2>&1; echo "RC=$?")
 echo "$OUT2" | grep -q "RC=1" && ok "源码缺失 → 退出码 1(显式失败)" || bad "源码缺失未显式失败"
 
+# 同一份源码重跑: 指纹未变 + 已就绪 ⇒ 不重启(重启会重载 Kronos 中断预测)
+OUT_IDEM=$(FORECAST_DEPLOY_STUB=1 FORECAST_SKIP_DEPS=1 \
+      FORECAST_SOURCE_DIR="$SRC" FORECAST_INSTALL_DIR="$INSTALL" \
+      FORECAST_SYSTEMD_DIR="$UNITS" SYSTEMCTL="echo systemctl" \
+      bash "$DEPLOY" 2>&1; echo "RC=$?")
+echo "$OUT_IDEM" | grep -q "FORECAST_DEPLOY_SKIP_UNCHANGED" && ok "源码未变 → FORECAST_DEPLOY_SKIP_UNCHANGED" || bad "源码未变仍走了部署路径"
+echo "$OUT_IDEM" | grep -q "RC=0" && ok "未变重跑退出码 0" || bad "未变重跑未成功退出"
+echo "$OUT_IDEM" | grep -q "systemctl restart sida-forecast" && bad "源码未变却重启了服务" || ok "源码未变不重启服务"
+
+# 显式强制部署仍要重启(改配置/怀疑进程异常时的人工开关)
+OUT_FORCE=$(FORECAST_DEPLOY_STUB=1 FORECAST_SKIP_DEPS=1 FORECAST_FORCE_DEPLOY=1 \
+      FORECAST_SOURCE_DIR="$SRC" FORECAST_INSTALL_DIR="$INSTALL" \
+      FORECAST_SYSTEMD_DIR="$UNITS" SYSTEMCTL="echo systemctl" \
+      bash "$DEPLOY" 2>&1; echo "RC=$?")
+echo "$OUT_FORCE" | grep -q "systemctl restart sida-forecast" && ok "FORECAST_FORCE_DEPLOY=1 强制重启" || bad "强制部署未重启"
+
+# 就绪失败必须回滚(静态契约: 代码里有备份+回滚+可观测标记, 且慢启动窗口默认 600s)
+grep -q "FORECAST_ROLLBACK=restored" "$DEPLOY" && ok "脚本带回滚成功标记" || bad "脚本缺回滚实现"
+grep -q "FORECAST_READY_WAIT_S:-600" "$DEPLOY" && ok "就绪窗口默认 600s(Kronos 慢加载)" || bad "就绪窗口未覆盖慢加载"
+grep -q 'cp -f "$BACKUP_DIR/forecast_server.py"' "$DEPLOY" && ok "回滚会还原上一版代码" || bad "回滚未还原代码"
+
 echo ""
 echo "=== deploy_forecast_engine stub test: $PASS passed, $FAIL failed ==="
 [ "$FAIL" -eq 0 ]

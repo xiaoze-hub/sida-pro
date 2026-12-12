@@ -1,5 +1,18 @@
 ## [未发布]
 
+### fix-预测引擎按代码指纹幂等部署，未变不重启且失败自动回滚（2026-12-12）
+
+- `deploy/deploy_forecast_engine.sh` 新增源码指纹（forecast_server.py + forecast_lib/*.py +
+  kronos_src/model/*.py + forecast_requirements.txt 的相对路径 sha256 汇总）：指纹、env、unit 均未变
+  且 `/health` 报 `kronos_ready=true` 时**跳过重启**（重启要重载 Kronos，预测接口中断 1-2 分钟），
+  输出 `FORECAST_DEPLOY_SKIP_UNCHANGED`；`FORECAST_FORCE_DEPLOY=1` 可强制部署。
+- 同步新代码前备份上一版到 `$INSTALL/.forecast_prev`；就绪检查失败（HTTP 不通或 kronos_ready=false）
+  自动回滚旧代码并重启，打印 `FORECAST_ROLLBACK=restored|restore_unhealthy|none`，退出码 1 不静默。
+- 就绪窗口从固定 30×4s 改为 `FORECAST_READY_WAIT_S`（默认 600s，实测 Kronos 慢加载 1-2 分钟），
+  首次 HTTP 通与 Kronos 就绪分别记录耗时。
+- `scripts/tests/test_deploy_forecast_engine.sh` 增补 8 条契约（未变跳过/强制重启/回滚实现/慢加载窗口），
+  现 30 例全绿。
+
 ### fix-前端全量 Vitest 分片与类型/UI/构建接入发布硬门禁（2026-12-12）
 
 - `.github/workflows/build-push-acr.yml` 新增 `frontend-vitest` 四片矩阵（`--shard=i/4`、
