@@ -9,6 +9,8 @@ import time
 from pathlib import Path
 
 import httpx
+from typing import Any
+
 from openai import AsyncOpenAI
 
 logger = logging.getLogger(__name__)
@@ -180,7 +182,7 @@ class AIClient:
 
     def __init__(self, base_url: str, api_key: str, model: str = "",
                  proxy: str = "", scene: str = "other"):
-        kwargs = {
+        kwargs: dict[str, Any] = {
             "base_url": base_url,
             "api_key": api_key,
         }
@@ -208,6 +210,14 @@ class AIClient:
             "timeout",
             httpx.Timeout(connect=10.0, read=_read, write=30.0, pool=10.0),
         )
+        # Go 订阅端点要求会话标识。按客户端生成，流式、工具轮次与重试复用；不改余额通道。
+        if base_url and base_url.rstrip("/") in {
+            "https://opencode.ai/inference/go/openai/v1",
+            "https://opencode.ai/zen/go/v1",
+        }:
+            from uuid import uuid4
+
+            kwargs["default_headers"] = {"x-opencode-session": str(uuid4())}
         self.client = AsyncOpenAI(**kwargs)
         # 保留原始配置作为实例属性,供需要桥接到第三方 LLM 框架的 agent 使用
         # (e.g. TradingAgents 需要 base_url+api_key 重新构造 langchain 的 LLM)
