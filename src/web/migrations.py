@@ -7470,6 +7470,38 @@ def _m250_prediction_outcome_versions_and_system_scope(conn: Connection) -> None
         )
 
 
+def _m260_fact_observation_columns(conn: Connection) -> None:
+    """行情/网关观测列（2026-12-12, P0b）。
+
+    把「这次调用有没有业务数据」与「LLM 调用属于哪个场景任务」落库，供健康看板
+    与成本归因查询；此前只写日志，无法按天/按任务聚合。
+
+    硬约束：
+    - 只加列 + 索引，历史行保持 NULL；**不按正文回填历史状态**（正文是数据内容，
+      不是状态证据）。
+    - 状态取值固定六态（ok/no_data/upstream_timeout/parse_failed/forbidden/unknown），
+      由 `src/core/skill_data_quality.py` 判定。
+    """
+    _add_column_if_missing(conn, "skill_usage", "data_status",
+                           "ALTER TABLE skill_usage ADD COLUMN data_status VARCHAR(16)")
+    _add_column_if_missing(conn, "skill_usage", "data_status_evidence",
+                           "ALTER TABLE skill_usage ADD COLUMN data_status_evidence VARCHAR(64)")
+    _add_column_if_missing(conn, "llm_usage", "task",
+                           "ALTER TABLE llm_usage ADD COLUMN task VARCHAR(48)")
+    _add_column_if_missing(conn, "llm_usage", "reason",
+                           "ALTER TABLE llm_usage ADD COLUMN reason VARCHAR(24)")
+    if _has_table(conn, "skill_usage"):
+        conn.execute(text(
+            "CREATE INDEX IF NOT EXISTS ix_skill_usage_status_created "
+            "ON skill_usage (data_status, created_at)"
+        ))
+    if _has_table(conn, "llm_usage"):
+        conn.execute(text(
+            "CREATE INDEX IF NOT EXISTS ix_llm_usage_task_created "
+            "ON llm_usage (task, created_at)"
+        ))
+
+
 def _m259_pro_redeem_codes(conn: Connection) -> None:
     """Pro 兑换码（2026-12-11）。
 
@@ -8081,6 +8113,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(257, "breadth_amount", _m257_breadth_amount),
     Migration(258, "index_futures_daily", _m258_index_futures_daily),
     Migration(259, "pro_redeem_codes", _m259_pro_redeem_codes),
+    Migration(260, "fact_observation_columns", _m260_fact_observation_columns),
 )
 
 

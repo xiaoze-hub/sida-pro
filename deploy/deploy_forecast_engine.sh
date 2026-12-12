@@ -58,17 +58,50 @@ SKIP_KRONOS="${FORECAST_SKIP_KRONOS:-0}"
 
 log() { echo "[forecast-deploy] $*"; }
 
-# ── ① 源码就位 ──────────────────────────────────────────────
+# ── ① 源码就位(幂等 + 变更检测) ──────────────────────────────
 if [ ! -f "$SOURCE_DIR/forecast_server.py" ] || [ ! -d "$SOURCE_DIR/forecast_lib" ]; then
   echo "[forecast-deploy] ❌ 源码缺失: $SOURCE_DIR 需含 forecast_server.py + forecast_lib/" >&2
   exit 1
 fi
+
+# 变更指纹 = 决定引擎行为的文件内容(服务端代码 + Kronos 源码 + 依赖清单)。
+# 未变更的发布**不重启引擎**: 重启要重载 Kronos(实测 1-2 分钟), 期间预测接口不可用。
+FINGERPRINT_FILE="$INSTALL_DIR/.forecast_src_sha256"
+BACKUP_DIR="$INSTALL_DIR/.forecast_prev"
+SOURCE_SHA="$(
+  {
+    sha256sum "$SOURCE_DIR/forecast_server.py"
+    find "$SOURCE_DIR/forecast_lib" -maxdepth 1 -name '*.py' -print0 | sort -z | xargs -0 sha256sum
+    [ -f "$SOURCE_DIR/forecast_requirements.txt" ] && sha256sum "$SOURCE_DIR/forecast_requirements.txt"
+    if [ -d "$KRONOS_SRC_DIR/model" ]; then
+      find "$KRONOS_SRC_DIR/model" -maxdepth 1 -name '*.py' -print0 | sort -z | xargs -0 sha256sum
+    fi
+  } 2>/dev/null | sed "s#$SOURCE_DIR/##" | sha256sum | awk '{print $1}'
+)"
+INSTALLED_SHA="$(cat "$FINGERPRINT_FILE" 2>/dev/null || true)"
+CODE_SAME=0
+if [ -n "$INSTALLED_SHA" ] && [ "$INSTALLED_SHA" = "$SOURCE_SHA" ] && [ -f "$INSTALL_DIR/forecast_server.py" ] && [ -d "$INSTALL_DIR/forecast_lib" ]; then
+  CODE_SAME=1
+fi
+[ "${FORECAST_FORCE_DEPLOY:-0}" = "1" ] && CODE_SAME=0
+
 mkdir -p "$INSTALL_DIR"
-cp -f "$SOURCE_DIR/forecast_server.py" "$INSTALL_DIR/forecast_server.py"
-rm -rf "$INSTALL_DIR/forecast_lib"
-mkdir -p "$INSTALL_DIR/forecast_lib"
-cp -f "$SOURCE_DIR"/forecast_lib/*.py "$INSTALL_DIR/forecast_lib/"
-log "代码已同步 → $INSTALL_DIR (forecast_server.py + forecast_lib/)"
+if [ "$CODE_SAME" = "1" ]; then
+  log "源码指纹未变($SOURCE_SHA) → 跳过代码同步/依赖安装"
+else
+  if [ -f "$INSTALL_DIR/forecast_server.py" ] && [ -d "$INSTALL_DIR/forecast_lib" ]; then
+    rm -rf "$BACKUP_DIR"
+    mkdir -p "$BACKUP_DIR"
+    cp -f "$INSTALL_DIR/forecast_server.py" "$BACKUP_DIR/" 2>/dev/null || true
+    cp -r "$INSTALL_DIR/forecast_lib" "$BACKUP_DIR/" 2>/dev/null || true
+    log "已备份上一版代码 → $BACKUP_DIR(本次就绪失败时自动回滚)"
+  fi
+  cp -f "$SOURCE_DIR/forecast_server.py" "$INSTALL_DIR/forecast_server.py"
+  rm -rf "$INSTALL_DIR/forecast_lib"
+  mkdir -p "$INSTALL_DIR/forecast_lib"
+  cp -f "$SOURCE_DIR"/forecast_lib/*.py "$INSTALL_DIR/forecast_lib/"
+  log "代码已同步 → $INSTALL_DIR (forecast_server.py + forecast_lib/)"
+fi
 
 if [ "$STUB" != "1" ]; then
   # ── ② venv(没有就建; 建完仍无 pip 则 ensurepip 兜底) ──────
@@ -86,7 +119,7 @@ if [ "$STUB" != "1" ]; then
   fi
 
   # ── ③ 依赖(懒加载: torch 等缺失时引擎降级, 核心端点仍可用) ──
-  if [ "$SKIP_DEPS" != "1" ]; then
+  if [ "$SKIP_DEPS" != "1" ] && [ "$CODE_SAME" != "1" ]; then
     "$VENV_DIR/bin/python3" -m pip install -q --upgrade pip -i "$PIP_MIRROR" 2>&1 | tail -1
     REQ="$SOURCE_DIR/forecast_requirements.txt"
     if [ -f "$REQ" ]; then
@@ -170,23 +203,23 @@ else
 fi
 
 mkdir -p "$(dirname "$ENV_FILE")"
-cat > "$ENV_FILE" <<ENVEOF
-# 由 deploy/deploy_forecast_engine.sh 生成 —— 重跑脚本会覆盖, 勿手改。
+ENV_NEW="# 由 deploy/deploy_forecast_engine.sh 生成 —— 重跑脚本会覆盖, 勿手改。
 # 引擎经主服务(8000)拿资金流/裁判配置; 历史库落 FORECAST_DB_PATH。
 SIDA_MAIN_API_URL=$MAIN_API_URL
 FORECAST_HOST=$BIND_HOST
 FORECAST_DB_PATH=$DB_PATH
 TZ=Asia/Shanghai
 PYTHONUNBUFFERED=1
-SIDA_SERVICE_TOKEN=$SERVICE_TOKEN
-ENVEOF
+SIDA_SERVICE_TOKEN=$SERVICE_TOKEN"
+ENV_SAME=0
+[ -f "$ENV_FILE" ] && [ "$(cat "$ENV_FILE")" = "$ENV_NEW" ] && ENV_SAME=1
+printf '%s\n' "$ENV_NEW" > "$ENV_FILE"
 chmod 600 "$ENV_FILE"
-log "env 已写: $ENV_FILE (HOST=$BIND_HOST DB=$DB_PATH)"
+log "env 已写: $ENV_FILE (HOST=$BIND_HOST DB=$DB_PATH; $([ "$ENV_SAME" = 1 ] && echo 内容未变 || echo 已更新))"
 
 # ── ⑤ systemd unit ─────────────────────────────────────────
 mkdir -p "$UNIT_DIR"
-cat > "$UNIT_DIR/$UNIT_NAME" <<UNITEOF
-[Unit]
+UNIT_NEW="[Unit]
 Description=SIDA A-Share Forecast Engine (Kronos + XGBoost + Chronos-Bolt + TimesFM + LinearReg)
 Documentation=file:$INSTALL_DIR/forecast_server.py
 After=network-online.target docker.service
@@ -207,18 +240,55 @@ StandardOutput=append:$LOG_FILE
 StandardError=append:$LOG_FILE
 
 [Install]
-WantedBy=multi-user.target
-UNITEOF
-log "unit 已写: $UNIT_DIR/$UNIT_NAME"
+WantedBy=multi-user.target"
+UNIT_SAME=0
+[ -f "$UNIT_DIR/$UNIT_NAME" ] && [ "$(cat "$UNIT_DIR/$UNIT_NAME")" = "$UNIT_NEW" ] && UNIT_SAME=1
+printf '%s\n' "$UNIT_NEW" > "$UNIT_DIR/$UNIT_NAME"
+log "unit 已写: $UNIT_DIR/$UNIT_NAME ($([ "$UNIT_SAME" = 1 ] && echo 内容未变 || echo 已更新))"
 
-# ── ⑥ 拉起 ─────────────────────────────────────────────────
+# ── ⑥ 拉起(未变更且已就绪则不重启) ────────────────────────
+probe_health() {
+  "$VENV_DIR/bin/python3" -c "import urllib.request;print(urllib.request.urlopen('http://127.0.0.1:$PORT/health', timeout=5).read().decode())" 2>/dev/null || true
+}
+
+rollback_previous() {
+  if [ -f "$BACKUP_DIR/forecast_server.py" ] && [ -d "$BACKUP_DIR/forecast_lib" ]; then
+    log "↩️ 新代码未就绪 → 回滚到上一版($BACKUP_DIR)"
+    cp -f "$BACKUP_DIR/forecast_server.py" "$INSTALL_DIR/forecast_server.py"
+    rm -rf "$INSTALL_DIR/forecast_lib"
+    cp -r "$BACKUP_DIR/forecast_lib" "$INSTALL_DIR/forecast_lib"
+    [ -n "$INSTALLED_SHA" ] && printf '%s\n' "$INSTALLED_SHA" > "$FINGERPRINT_FILE"
+    $SYSTEMCTL restart "$SERVICE" 2>/dev/null || true
+    for _i in $(seq 1 60); do
+      if [ -n "$(probe_health)" ]; then
+        echo "FORECAST_ROLLBACK=restored(旧版已重新就绪)"
+        return 0
+      fi
+      sleep 5
+    done
+    echo "FORECAST_ROLLBACK=restore_unhealthy(旧版也未就绪, 需人工)" >&2
+    return 1
+  fi
+  echo "FORECAST_ROLLBACK=none(首次部署, 无上一版代码可回滚)" >&2
+  return 1
+}
+
+finish_ok() {
+  printf '%s\n' "$SOURCE_SHA" > "$FINGERPRINT_FILE"
+  echo "$1"
+  exit 0
+}
+
 if [ "$STUB" = "1" ]; then
+  if [ "$CODE_SAME" = "1" ] && [ "$ENV_SAME" = "1" ] && [ "$UNIT_SAME" = "1" ] && [ "${FORECAST_FORCE_DEPLOY:-0}" != "1" ]; then
+    log "[stub] 源码/env/unit 均未变更 → 跳过重启"
+    finish_ok "FORECAST_DEPLOY_SKIP_UNCHANGED (stub)"
+  fi
   log "[stub] $SYSTEMCTL daemon-reload"
   log "[stub] $SYSTEMCTL enable --now $SERVICE"
   log "[stub] $SYSTEMCTL restart $SERVICE"
   log "[stub] 健康检查跳过"
-  echo "FORECAST_DEPLOY_OK (stub)"
-  exit 0
+  finish_ok "FORECAST_DEPLOY_OK (stub)"
 fi
 
 if ! command -v "$SYSTEMCTL" >/dev/null 2>&1; then
@@ -226,36 +296,56 @@ if ! command -v "$SYSTEMCTL" >/dev/null 2>&1; then
   exit 1
 fi
 $SYSTEMCTL daemon-reload
-$SYSTEMCTL enable --now "$SERVICE" || { echo "[forecast-deploy] ❌ enable/start $SERVICE 失败" >&2; exit 1; }
+$SYSTEMCTL enable --now "$SERVICE" || { echo "[forecast-deploy] ❌ enable/start $SERVICE 失败" >&2; rollback_previous; exit 1; }
+
+# 未变更 + 当前已就绪 ⇒ 不重启(重启会重载 Kronos, 预测接口中断 1-2 分钟)。
+if [ "$CODE_SAME" = "1" ] && [ "$ENV_SAME" = "1" ] && [ "$UNIT_SAME" = "1" ] && [ "${FORECAST_FORCE_DEPLOY:-0}" != "1" ]; then
+  _cur="$(probe_health)"
+  case "$_cur" in
+    *'"kronos_ready": true'*|*'"kronos_ready":true'*)
+      log "源码/env/unit 均未变更且引擎已就绪 → 跳过重启(不中断预测)"
+      finish_ok "FORECAST_DEPLOY_SKIP_UNCHANGED" ;;
+  esac
+  log "⚠️ 配置未变更但引擎当前不就绪(健康探测为空或 kronos_ready=false) → 仍执行重启修复"
+fi
+
 $SYSTEMCTL restart "$SERVICE"
 
-# ── ⑦ 健康检查(引擎慢启动: Kronos 加载 ~25-60s) ────────────
+# ── ⑦ 就绪检查(引擎慢启动: Kronos 加载实测 1-2 分钟, 默认窗口 600s) ──
+READY_WAIT="${FORECAST_READY_WAIT_S:-600}"
+case "$READY_WAIT" in *[!0-9]*|'') READY_WAIT=600 ;; esac
+[ "$READY_WAIT" -lt 30 ] && READY_WAIT=600
+deadline=$((SECONDS + READY_WAIT))
+started=$SECONDS
 ok=0
 kronos_ready=0
-for i in $(seq 1 30); do
-  _body=$("$VENV_DIR/bin/python3" -c "import urllib.request;print(urllib.request.urlopen('http://127.0.0.1:$PORT/health', timeout=5).read().decode())" 2>/dev/null) || _body=""
+i=0
+while [ "$SECONDS" -lt "$deadline" ]; do
+  i=$((i + 1))
+  _body="$(probe_health)"
   if [ -n "$_body" ]; then
     ok=1
-    log "✅ 引擎健康(第 ${i} 次探测): http://127.0.0.1:$PORT/health → $_body"
+    log "✅ 引擎健康(第 ${i} 次探测, 已等 $((SECONDS - started))s): http://127.0.0.1:$PORT/health → $_body"
     # /health 永不 500(模型缺失只在 body 里报 kronos_ready=false), 所以 HTTP 通 ≠ 主模型在。
     # 主模型缺失必须显式失败, 否则就是 2026-10-21 那种"部署全绿但 Kronos 缺席"的静默降级。
     case "$_body" in
       *'"kronos_ready": true'*|*'"kronos_ready":true'*) kronos_ready=1; break ;;
     esac
-    log "⏳ 引擎已起但 Kronos 未就绪(第 ${i} 次), 继续等模型加载..."
+    [ $((i % 6)) -eq 0 ] && log "⏳ 引擎已起但 Kronos 未就绪(已等 $((SECONDS - started))s/上限 ${READY_WAIT}s), 继续等模型加载..."
   fi
-  sleep 4
+  sleep 5
 done
 if [ "$ok" = "1" ] && [ "$kronos_ready" = "1" ]; then
-  echo "FORECAST_DEPLOY_OK"
-  exit 0
+  finish_ok "FORECAST_DEPLOY_OK"
 fi
 if [ "$ok" = "1" ]; then
   echo "[forecast-deploy] ❌ 引擎 HTTP 通了但 kronos_ready=false(主模型缺席 = 静默降级, 不算部署成功)。" >&2
   echo "    修复: 确认 $KRONOS_HOME/model 存在、权重已下载、依赖 einops/safetensors/huggingface_hub 在 venv 内。" >&2
   echo "    仅想先上其它模型可显式 FORECAST_SKIP_KRONOS=1 重跑(此时 /health 会如实报 kronos_error)。" >&2
+  rollback_previous
   exit 1
 fi
-echo "[forecast-deploy] ❌ 引擎 30 次探测未通过; 日志尾:" >&2
+echo "[forecast-deploy] ❌ 引擎在 ${READY_WAIT}s 内未通过健康探测; 日志尾:" >&2
 tail -20 "$LOG_FILE" 2>/dev/null || true
+rollback_previous
 exit 1

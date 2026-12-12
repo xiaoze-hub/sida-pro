@@ -1,5 +1,114 @@
 ## [未发布]
 
+### release-v0.11.69（2026-12-12 行情事实就绪 · 发布门禁）
+
+- P0 阶段整体发布：交易所时区收盘对账（12-11 日K/宽度/期指失约根因与自动恢复）、
+  行情事实可用性契约与网关业务有效性埋点、行情事实快照就绪与三层健康贯通 API/AI/图表（迁移 260）、
+  前端全量 Vitest 四分片与类型/UI/生产构建硬门禁、预测引擎按代码指纹幂等部署
+  （源码未变不重启、就绪失败自动回滚、Kronos 慢加载窗口 600s）。
+- 发布前全量门禁在本机按 CI 口径实跑：后端 4 片 + 覆盖率棘轮、前端 4 片 Vitest、tsc/UI/构建、
+  actionlint/gitleaks/静态门禁、隔离 PG 迁移 260 应用与回退。
+
+### fix-全量门禁暴露的两处回归：chat.py 行数护栏与就绪条缺 QueryClient（2026-12-12）
+
+- `src/web/api/chat.py` 超 2320 行硬护栏（P0b 把 try/except 注入块内联）。把「读取失败也返回显式未知」
+  的逻辑下沉到 `src/core/market_fact_readiness.prompt_block_or_unknown()`，chat.py 只留一行调用（2320 行内），
+  并新增用例钉住读取失败必须返回「读取失败（未知）」而不是静默跳过。
+- 前端 5 个渲染真实 `StockWorkbench`/工作台的用例在新增就绪条后触发 `No QueryClient set`
+  （`stock-workbench`、`stock-workbench-chart-context`、`stock-workbench-load`、
+  `chan-snapshot-chart-to-copilot`、`copilot-dock-route-anchor`）：补 `useMarketFactReadiness` 替身（固定「未知」），
+  断言目标仍是骨架/标签/上下文发布，不放宽任何断言。
+- `board-heatmap.test.tsx` 的动效断言改为「所有 treemap 绘制调用都必须 `animation:false`」：原写法取
+  「第一个带 opts 的 setOption」，负载下会被页内其它 canvas 的调用抢占而假红（同代码 v0.11.68 即存在）。
+
+### fix-预测引擎按代码指纹幂等部署，未变不重启且失败自动回滚（2026-12-12）
+
+- `deploy/deploy_forecast_engine.sh` 新增源码指纹（forecast_server.py + forecast_lib/*.py +
+  kronos_src/model/*.py + forecast_requirements.txt 的相对路径 sha256 汇总）：指纹、env、unit 均未变
+  且 `/health` 报 `kronos_ready=true` 时**跳过重启**（重启要重载 Kronos，预测接口中断 1-2 分钟），
+  输出 `FORECAST_DEPLOY_SKIP_UNCHANGED`；`FORECAST_FORCE_DEPLOY=1` 可强制部署。
+- 同步新代码前备份上一版到 `$INSTALL/.forecast_prev`；就绪检查失败（HTTP 不通或 kronos_ready=false）
+  自动回滚旧代码并重启，打印 `FORECAST_ROLLBACK=restored|restore_unhealthy|none`，退出码 1 不静默。
+- 就绪窗口从固定 30×4s 改为 `FORECAST_READY_WAIT_S`（默认 600s，实测 Kronos 慢加载 1-2 分钟），
+  首次 HTTP 通与 Kronos 就绪分别记录耗时。
+- `scripts/tests/test_deploy_forecast_engine.sh` 增补 8 条契约（未变跳过/强制重启/回滚实现/慢加载窗口），
+  现 30 例全绿。
+
+### fix-前端全量 Vitest 分片与类型/UI/构建接入发布硬门禁（2026-12-12）
+
+- `.github/workflows/build-push-acr.yml` 新增 `frontend-vitest` 四片矩阵（`--shard=i/4`、
+  `--passWithNoTests=false`、`--allowOnly=false`，独立步骤用 jq 校验真实通过数 > 0 且等于总数，
+  空集/全跳过/失败均硬红）；新增 `frontend-gate` 作业跑 `tsc -b` + `tsc -p tsconfig.tests.json` +
+  `check_ui_rules.mjs`/`test_ui_design_rules.mjs` + `pnpm build`；`coverage-ratchet` 同时
+  `needs` 这两组前端作业，绕过测试或类型/构建直接推 tag 会被拦。
+- 新增 `tests/test_vitest_gate.py`（3 例）钉住契约：无 `if`/`continue-on-error` 绕过、
+  安装与测试命令逐字校验、前端类型/UI/构建不得缺项。
+
+### feat-收盘数据看门狗：调度器没跑也要喊出来（2026-12-12）
+
+- 新增 `src/core/close_watchdog.py`：交易日 18:40 CST 后按主库读数（当日 TQ 有效日K根数 + 宽度行家数）
+  判定是否收齐；未收齐/读不到 → 给 owner 告警，每个交易日只推一次（Redis NX 去重）。
+- 它是唯一**不依赖选主与 APScheduler** 的兜底：调度器整体没启动时，收盘对账一次都不会触发、
+  也就没有失败回执，此前这种静默只能靠人工发现。
+- 启动挂在 `startup` 的选主判断之外，所有 worker 都起；`SIDA_CLOSE_WATCHDOG=0` 可关。
+- 新增 `tests/test_close_watchdog.py`（8 例）：宽限期与跨周末的目标日、日K与宽度必须双全、
+  读库异常记 unknown 而非收齐、非交易日跳过、每日只告警一次。
+
+### fix-收盘回执存采集后指纹，避免每日重采全市场（2026-12-12）
+
+- `close_readiness._locked` 原先在采集**前**算内容指纹并写进 `app_jobs` 回执，导致下一次运行必然判
+  "数据变了"→每个交易日白跑一遍全市场采集（约 5.5k 标的、180s 窗口）。改为采集成功后先 `rollback()`
+  结束旧事务、再重算指纹落库。
+- 新增 `tests/test_close_digest.py`：钉住「成功必须重算一次且存采集后指纹」，以及「内容未变时必须
+  `verified` 且一次都不再采集」。
+
+### feat-行情事实快照就绪、三层健康与决策降级（2026-12-12）
+
+- 新增 `src/core/market_fact_readiness.py`：把 `app_jobs` 收盘回执（`close:market|futures:<交易日>:<尝试>`）
+  与主库独立重算（当日 TQ 有效日K根数、宽度家数自洽、期指三品种完整）对齐后交给纯判定契约，
+  输出每类数据集的交易日/来源/口径/采集与首次可见时间/覆盖分子分母/修订号/披露与故障。
+  回执与重算不一致、或回执自报 partial/empty 一律 `unknown`；两融只有行值没有批次证据 → `no_batch_ledger`（不可用于决策）；
+  全市场 ETF 份额仅 dry-run 采集器 → `dataset_not_collected`；主力意图必须由 `get_main_intent` 现场逐笔证据判定。
+- 新增只读 API `GET /api/market-facts/readiness?purpose=...` 与 `GET /api/market-facts/health-layers`：
+  后台服务/数据/决策三层分开，`/api/health` 存活探针语义不变（决策层自带 `liveness_probe_unchanged`）。
+  `purpose` 显式列出必要依赖（market_overview=daily_k+breadth、derivatives=index_futures、leverage=margin+etf_shares），
+  未满足时返回阻塞项，不靠服务层健康掩盖数据缺口。
+- 数智参谋 system 提示注入「行情事实快照」硬块：不可用/缺失/未知/披露延迟的数据集禁止当作当日事实，
+  读取失败时显式写「未知」并要求说明数据未就绪，杜绝用昨日数据冒充今日。
+- 个股工作台 K 线区上方新增一行 hairline 就绪条（浅/深色与手机宽度真浏览器验证，无横向溢出）：
+  逐数据集显示状态与决策准入，悬停可看交易日/来源/口径/采集可见时间/修订/覆盖口径。
+- 迁移 **260** `fact_observation_columns`：`skill_usage.data_status/data_status_evidence`、
+  `llm_usage.task/reason` 及两条索引；历史行保持 NULL，不按正文回填。网关用量行与 LLM 用量行写入新列。
+- 测试：适配器 15 例（一致/回执与重算不符/部分覆盖/无回执/失败回执/修订与时间线/期指/两融/ETF/提示块/三层），
+  API 4 例（未登录 401、形状与诚实降级、非法 purpose 422、三层健康），观测列 2 例；
+  隔离 PG（pg_virtualenv）验证迁移 260 应用/幂等/回退/重应用，回退后旧列路径仍可读写。
+- 真实上游样本抽查（腾讯/东财可达链路，4 次真实 handler 调用）发现并修掉一处「默认猜成功」：
+  `get_stock_quote` 取不到数据时开头是「未能获取 … 口径：取不到」，原标记表漏词被判 `ok`；
+  补 `未能获取/取不到/无法获取` 后复测为 `no_data`，并加进回归用例。
+
+### feat-行情事实可用性纯判定契约与网关业务有效性埋点（2026-12-12）
+
+- 新增 `src/core/market_readiness_contract.py`：按用途显式列出必要行情依赖，逐项核验目标交易日、
+  来源口径、采集/首次可见时间、覆盖分子分母、修订号与披露状态；只有 `decision_allowed` 才放行决策，
+  数据缺失、源故障与披露延迟分开表达（缺失/不完整/未知/披露延迟/过期/可用六态）。
+- 网关 `POST /api/skills/{name}/run` 不再把 HTTP 200 当「有数据」：新增
+  `data_status`（ok/no_data/upstream_timeout/parse_failed/forbidden/unknown）、`data_status_label`、
+  `data_effective`、`data_status_evidence` 与响应头 `X-Skill-Data-Status`；执行前拒权/配额只记日志不写用量行，
+  缓存命中沿用写入时状态。
+- LLM 归因受控词表（task/reason/recipe）在 `ai_client` 落库前写 `llm_usage_attribution` 日志，
+  零 token 调用也留痕，路由后可绑定场景任务。
+
+### fix-收盘日K/宽度/期指失约与自动恢复（2026-12-12）
+
+- 生产 12-11 日K 全缺、宽度与期指停在 12-10：原容器 15:58–18:31 子进程反复退出，错过 16:00/17:10 两个 CST 定时；18:40 宽度任务又用旧目标日报成功。改为交易所时区的收盘对账（16:00 日K+宽度、17:10 期指，UTC 触发，之后每小时有界重试），每次尝试落 `app_jobs`，成功须同交易日主库内容指纹回验一致。
+- 日K 分母按 TQ 有效证券名单（12-11 实测 5,586 → 剔除零成交停牌 4 只、未激活 3 只），金额取同轮 TQ 前复权日线 `Amount`（万元×1e4，量价区间校验），家数/额/派生指标同次写入；不删历史行、不改写旧交易日。
+- 期指只用当月合约的目标日日K，中金所排名须 20 名完整且交易日匹配，交割日按交易所休市顺延；缺项不覆盖上次已核实记录。
+- 隔离 PG（普通表 + TimescaleDB）验证首次成功、部分覆盖、金额缺失、恢复、重复执行与跨进程互斥。
+
+### fix-市场宽度首次落库同步金额（2026-12-12）
+
+- 在事务外取额，按交易日将本轮金额与宽度指标同次写入主库；保留历史值，未取到本轮金额不报新鲜。新增新日与上游超时回归。
+
 ### feat-OpenCode Go 订阅通道适配（2026-12-12）
 
 - 模型服务地址填 `https://opencode.ai/inference/go/openai/v1`，模型 ID 使用 `deepseek-v4.1-flash` 等 Go 支持的名称。

@@ -19,7 +19,10 @@ def test_no_user_and_no_trace_clears_both_previous_fields():
     tokens = llm_context.bind(user_id='old-user', run_id='old-run', scene='chat')
     try:
         bind_llm_context(None, None)
-        assert llm_context.current() == {'user_id': None, 'run_id': None, 'scene': 'chat'}
+        # 2026-12-12: current() 新增 task/reason 两个归因维度(未绑定 → None)
+        assert llm_context.current() == {
+            'user_id': None, 'run_id': None, 'scene': 'chat', 'task': None, 'reason': None,
+        }
     finally:
         llm_context.unbind(tokens)
 
@@ -28,6 +31,8 @@ def test_real_trace_replaces_previous_run():
     tokens = llm_context.bind(user_id='old-user', run_id='old-run')
     try:
         bind_llm_context(SimpleNamespace(id='new-user'), SimpleNamespace(run_id='new-run'))
-        assert llm_context.current() == {'user_id': 'new-user', 'run_id': 'new-run', 'scene': 'chat'}
+        assert llm_context.current() == {
+            'user_id': 'new-user', 'run_id': 'new-run', 'scene': 'chat', 'task': None, 'reason': None,
+        }
     finally:
         llm_context.unbind(tokens)

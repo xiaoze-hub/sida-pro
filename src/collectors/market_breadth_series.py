@@ -56,7 +56,7 @@ def _is_pg() -> bool:
 
 def _day_expr(col: str = "ts") -> str:
     """双方言"取日期"表达式。"""
-    return f"({col})::date" if _is_pg() else f"date({col})"
+    return f"({col} AT TIME ZONE 'Asia/Shanghai')::date" if _is_pg() else f"date({col})"
 
 
 def load_bars_from_pg(db, *, days: int = DEFAULT_DAYS, now=None) -> list[BreadthBar]:
@@ -73,6 +73,12 @@ def load_bars_from_pg(db, *, days: int = DEFAULT_DAYS, now=None) -> list[Breadth
     # 窗口会触发 PG statement timeout)。
     lookback_calendar_days = int(int(days) * 1.7) + 30
     start = now_cn(now).date() - timedelta(days=lookback_calendar_days)
+    # 用时间戳下界让 TimescaleDB 能按 chunk 裁剪；对列做 ::date 会退化成全表扫描。
+    from datetime import datetime as _dt, time as _time
+
+    from src.core.trade_phase import CN_TZ
+
+    start_ts = _dt.combine(start, _time.min, CN_TZ)
     sql = text(
         f"""
 WITH dedup AS (
@@ -109,7 +115,7 @@ ORDER BY td
         # 用完立刻复位, 避免污染连接池里的其他查询。
         _set_timeout(db, "600s")
         try:
-            rows = db.execute(sql, {"start_date": start}).fetchall()
+            rows = db.execute(sql, {"start_date": start_ts}).fetchall()
         finally:
             _set_timeout(db, "0")
     except Exception as exc:  # noqa: BLE001
@@ -185,48 +191,63 @@ def _split_complete(bars: list[BreadthBar]) -> tuple[list[BreadthBar], int, int]
     return [b for b in bars if (b.up + b.down + b.flat) >= threshold], median, threshold
 
 
-def sync_breadth_series(db, *, days: int = DEFAULT_DAYS) -> dict[str, Any]:
+def sync_breadth_series(
+    db, *, days: int = DEFAULT_DAYS,
+    verified_bar: BreadthBar | None = None,
+    fresh_amounts: dict[str, dict[str, float | None]] | None = None,
+) -> dict[str, Any]:
     """自算并落库。返回 {ok, bars, written, skipped_thin, skipped_no_volume, last_date}。
 
     数据不足时如实返回 `ok=False`（**不伪造**）；未收全的交易日跳过并计数。
     """
     from src.db.dialect import acquire_write, upsert_sql
 
-    bars = load_bars_from_pg(db, days=days)
-    if not bars:
-        return {"ok": False, "reason": "no_data", "bars": 0, "written": 0}
-    # klines 只有 volume：把额口径采集器先写进表的 up/down_amount 并进来再算指标。
-    # 不并的话每次重算都会把额口径派生列冲成 NULL。
-    amounts = {
-        str(r[0])[:10]: (r[1], r[2])
-        for r in db.execute(
-            text(
-                "SELECT trade_date, up_amount, down_amount FROM market_breadth_daily "
-                "WHERE up_amount IS NOT NULL OR down_amount IS NOT NULL"
-            )
-        ).fetchall()
-    }
-    if amounts:
-        merged: list[BreadthBar] = []
-        for b in bars:
-            up_a, down_a = amounts.get(b.trade_date, (None, None))
-            merged.append(
-                BreadthBar(
-                    trade_date=b.trade_date, up=b.up, down=b.down, flat=b.flat,
-                    up_volume=b.up_volume, down_volume=b.down_volume,
-                    up_amount=None if up_a is None else float(up_a),
-                    down_amount=None if down_a is None else float(down_a),
+    if verified_bar is not None:
+        # 目标日的金额和家数必须来自同一批，不从已存目标行借额；不改写任何历史日。
+        history = _load_stored_bars(db, days=days + 1)
+        bars = [b for b in history if b.trade_date < verified_bar.trade_date][-days:] + [verified_bar]
+    else:
+        bars = load_bars_from_pg(db, days=days)
+        if not bars:
+            return {"ok": False, "reason": "no_data", "bars": 0, "written": 0}
+        # klines 只有 volume：把额口径采集器先写进表的 up/down_amount 并进来再算指标。
+        # 不并的话每次重算都会把额口径派生列冲成 NULL。
+        amounts = {
+            str(r[0])[:10]: (r[1], r[2])
+            for r in db.execute(
+                text(
+                    "SELECT trade_date, up_amount, down_amount FROM market_breadth_daily "
+                    "WHERE up_amount IS NOT NULL OR down_amount IS NOT NULL"
                 )
-            )
-        bars = merged
+            ).fetchall()
+        }
+        # 尚未建行的新交易日也在同一笔 UPSERT 写入金额和派生值。
+        for day, values in (fresh_amounts or {}).items():
+            amounts[day] = (values["up_amount"], values["down_amount"])
+        if amounts:
+            merged: list[BreadthBar] = []
+            for b in bars:
+                up_a, down_a = amounts.get(b.trade_date, (None, None))
+                merged.append(
+                    BreadthBar(
+                        trade_date=b.trade_date, up=b.up, down=b.down, flat=b.flat,
+                        up_volume=b.up_volume, down_volume=b.down_volume,
+                        up_amount=None if up_a is None else float(up_a),
+                        down_amount=None if down_a is None else float(down_a),
+                    )
+                )
+            bars = merged
     rows = compute_series_with_percentile(bars)
 
     sql = text(upsert_sql(TABLE, _INSERT_COLS, ["trade_date"], list(_UPDATE_COLS)))
     lock = acquire_write()
-    written = skipped_thin = 0
+    written = skipped_thin = amount_days = 0
+    last_amount_date = None
     last_date = ""
     try:
         for bar, row in zip(bars, rows):
+            if verified_bar is not None and bar is not verified_bar:
+                continue
             total = bar.up + bar.down + bar.flat
             if total < MIN_FULL_DAY_SYMBOLS:
                 skipped_thin += 1
@@ -261,6 +282,9 @@ def sync_breadth_series(db, *, days: int = DEFAULT_DAYS) -> dict[str, Any]:
             db.execute(sql, params)
             written += 1
             last_date = bar.trade_date
+            if last_date in (fresh_amounts or {}) and row.get("up_amount_ratio") is not None:
+                amount_days += 1
+                last_amount_date = last_date
         db.commit()
     except Exception:
         db.rollback()
@@ -273,6 +297,8 @@ def sync_breadth_series(db, *, days: int = DEFAULT_DAYS) -> dict[str, Any]:
         "written": written,
         "skipped_thin": skipped_thin,
         "last_date": last_date,
+        "fresh_amount_days": amount_days,
+        "last_amount_date": last_amount_date,
     }
 
 

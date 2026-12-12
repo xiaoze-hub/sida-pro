@@ -162,6 +162,14 @@ async def lifespan(app):
     _leader_ok, _leader_why = _try_sched_leader()
     if not _leader_ok:
         logger.info("[选主] 本 worker 不启动调度器/微信BOT: %s", _leader_why)
+    # 收盘数据看门狗(2026-12-12 P0): 不依赖选主/调度器存活。调度器整体没跑时
+    # 仍会按主库读数判定当日是否收齐并告警, 避免"接口 200 但数据是前一天的"静默。
+    try:
+        from src.core.close_watchdog import start_in_thread as _start_close_watchdog
+
+        _start_close_watchdog()
+    except Exception as e:
+        logger.warning(f"收盘看门狗启动失败: {e}")
     if _leader_ok:
         rt._kline_oneoff_loop = asyncio.get_running_loop()  # 跨线程调度用
         # v0.4.36 P0 派活 1: WS Hub 绑定到 running loop (broadcast 跨线程投递用)
@@ -1022,26 +1030,6 @@ async def lifespan(app):
         except Exception as e:
             logger.error(f"ETF 成交额落库注册失败: {e}")
 
-        # 股指期货净持仓 + 贴水(2026-12-10): 中金所盘后排名 ~15:30 发布 → 交易日 17:10
-        try:
-            from src.collectors.cffex_futures import run_job as index_futures_job
-
-            rt.scheduler.scheduler.add_job(
-                index_futures_job,
-                "cron",
-                day_of_week="mon-fri",
-                hour=17,
-                minute=10,
-                id="index-futures-daily",
-                name="股指期货净持仓+贴水",
-                replace_existing=True,
-                max_instances=1,
-                coalesce=True,
-            )
-            logger.info("股指期货净持仓+贴水已注册(交易日 17:10)")
-        except Exception as e:
-            logger.error(f"股指期货任务注册失败: {e}")
-
         # 龙虎榜每日增量(2026-09-10, 妖股因子 lhb 维数据底座): 交易日 17:45
         # 榜单 ~17:30 发布 → 拉近 3 个交易日落 dragon_tiger_events → 有新行的股票因子重算
         try:
@@ -1088,27 +1076,6 @@ async def lifespan(app):
             logger.info("龙虎榜机构/营业部明细回填已注册(交易日 17:50)")
         except Exception as e:
             logger.error(f"龙虎榜机构/营业部明细回填注册失败: {e}")
-
-        # 全市场日线(qfq)每日增量(v0.5.87, 老板批"全市场日线回填"): 交易日 16:00
-        # 上游增量提交并核验目标日后，再计算个股因子；不再按独立时钟抢跑。
-        try:
-            from src.core.klines_daily_refresh import daily_job_with_factors as klines_fullmarket_job
-
-            rt.scheduler.scheduler.add_job(
-                klines_fullmarket_job,
-                "cron",
-                day_of_week="mon-fri",
-                hour=16,
-                minute=0,
-                id="klines-fullmarket-daily",
-                name="全市场日线每日增量",
-                replace_existing=True,
-                max_instances=1,
-                coalesce=True,
-            )
-            logger.info("全市场日线每日增量已注册(16:00，落库核验后计算个股因子)")
-        except Exception as e:
-            logger.error(f"全市场日线每日增量注册失败: {e}")
 
         # 连板梯队盘中实时(v0.5.87, 老板"盘中实时跟踪直到收盘定型"): 60s 一轮
         # scan_tick 内部自判交易时段(时段外返回 None 不写态); 15:05 后 /ladder 切 finalized。

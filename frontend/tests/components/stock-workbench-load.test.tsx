@@ -73,6 +73,11 @@ const reasonOf = () => ''
 vi.mock('@/hooks/useSourceHealth', () => ({
   useSourceHealth: () => ({ health: {}, loading: false, isReady, reasonOf }),
 }))
+// P0b: 工作台新增市场级就绪条（useMarketFactReadiness → useApiQuery 需 QueryClient）。
+// 本文件断言骨架/上下文，就绪条固定「未知」以免污染用例意图。
+vi.mock('@/hooks/useMarketFactReadiness', () => ({
+  useMarketFactReadiness: () => ({ report: null, loading: false, error: true }),
+}))
 
 import StockWorkbench from '@/pages/StockWorkbench'
 

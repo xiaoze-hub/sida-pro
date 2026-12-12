@@ -16,8 +16,7 @@
 
 ## 不补数原则
 
-- 期货价或现货价任一缺失 → `futures_close/spot_close` 照实写 NULL，`basis_pct`/`annualized_pct`
-  一并不写（绝不拿单边价硬算）；
+- 期货价或现货价任一缺失 → 本轮不给该品种出回执、不覆盖旧记录（绝不拿单边价硬算）；
 - 中金所当日文件未发布（节假日/尚未公布）→ 返回 `ok=False, reason=...`，不写空行；
 - 只更新 `sentiment_daily` 里**已存在**的两融/情绪行，不新建全 NULL 行。
 """
@@ -26,10 +25,13 @@ from __future__ import annotations
 import csv
 import io
 import logging
+import math
 import re
 import urllib.request
-from datetime import date, datetime, timezone
-from typing import Any, Callable, Iterable, Sequence
+from datetime import date, timedelta
+
+from src.core.timezone import db_now_naive
+from typing import Any, Callable, Sequence
 
 logger = logging.getLogger(__name__)
 
@@ -52,7 +54,7 @@ CONTRACT_RE = re.compile(r"^(IH|IC|IM)(\d{4})$")
 CALIBER = (
     "净持仓=中金所前20会员(Σ持买单量−Σ持卖单量, 当月合约, 手)；"
     "贴水 basis_pct=(现货−期货)/现货×100，正=贴水；"
-    "年化=贴水×365/到期天数(交割月第三个周五)；期货价取新浪 nf_合约，现货取库内指数日K。"
+    "年化=贴水×365/到期天数(交割月第三个周五遇休市顺延)；期货取新浪合约日K，现货取TQ指数日K。"
 )
 
 
@@ -80,7 +82,11 @@ def days_to_expiry(contract: str, today: date) -> int | None:
     if not parsed:
         return None
     _product, year, month = parsed
+    from src.core.trading_calendar import is_trading_day
+
     expiry = third_friday(year, month)
+    while expiry.weekday() >= 5 or not is_trading_day(expiry):
+        expiry += timedelta(days=1)
     delta = (expiry - today).days
     return delta if delta >= 0 else None
 
@@ -126,22 +132,22 @@ def parse_cffex_positions(csv_text: str) -> dict[str, dict[str, Any]]:
 
 
 def main_contract(contracts: dict[str, dict[str, Any]], today: date) -> str | None:
-    """当月合约优先（未到期且成交量最大）；都到期则取成交量最大者。"""
-    live = [(c, v) for c, v in contracts.items() if days_to_expiry(c, today) is not None]
-    pool = live or list(contracts.items())
-    if not pool:
-        return None
-    return max(pool, key=lambda kv: kv[1].get("volume") or 0)[0]
+    """只取最近未交割合约，不能拿已交割或远月高成交合约顶替。"""
+    live = [c for c in contracts if parse_contract(c) and c == _front(c[:2], today)]
+    return max(live, key=lambda c: contracts[c].get("volume", 0), default=None)
 
 
 def compute_basis(spot: float | None, fut: float | None, days: int | None) -> tuple[float | None, float | None]:
     """→ (basis_pct, annualized_pct)；任一价缺失或 days 无意义 → (None, None)。"""
-    if not spot or not fut or spot <= 0:
+    if spot is None or fut is None or not all(math.isfinite(x) and x > 0 for x in (spot, fut)):
         return None, None
     basis = (spot - fut) / spot * 100.0
+    if not math.isfinite(basis):
+        return None, None
     if not days or days <= 0:
         return basis, None
-    return basis, basis * 365.0 / days
+    annual = basis * 365.0 / days
+    return basis, annual if math.isfinite(annual) else None
 
 
 def fetch_cffex_csv(product: str, day: date, *, timeout: int = 20) -> str:
@@ -152,30 +158,6 @@ def fetch_cffex_csv(product: str, day: date, *, timeout: int = 20) -> str:
     if "<html" in text[:200].lower():
         raise ValueError(f"中金所未发布 {product} @ {day}（返回 HTML 壳）")
     return text
-
-
-def fetch_futures_close(contract: str, *, timeout: int = 15) -> float | None:
-    """新浪期货实时行情 → 最新价。`nf_IM2612` 优先，失败退回主力连续 `nf_IM0`。"""
-    code = contract.upper()
-    fallback = f"{code[:2]}0"
-    for sym in (code, fallback):
-        url = f"https://hq.sinajs.cn/list=nf_{sym}"
-        try:
-            req = urllib.request.Request(url, headers={"User-Agent": UA, "Referer": "https://finance.sina.com.cn/"})
-            text = urllib.request.urlopen(req, timeout=timeout).read().decode("gbk", "replace")
-        except Exception:  # noqa: BLE001
-            continue
-        m = re.search(r'="([^"]*)"', text)
-        if not m or not m.group(1).strip():
-            continue
-        parts = m.group(1).split(",")
-        if len(parts) < 4:
-            continue
-        try:
-            return float(parts[3]) or None  # 0=开 1=高 2=低 3=最新
-        except (TypeError, ValueError):
-            continue
-    return None
 
 
 EM_KLINE_API = (
@@ -256,111 +238,96 @@ def spot_closes(symbols: Sequence[str], day: date, session_factory=None) -> dict
     return {sym: close for (sym, d), close in pairs.items() if d == iso}
 
 
-def sync_index_futures(
-    day: date | None = None,
-    *,
-    csv_fetcher: Callable[[str, date], str] | None = None,
-    quote_fetcher: Callable[[str], float | None] | None = None,
-    session_factory=None,
-) -> dict:
-    """采集当日 IH/IC/IM：前20净持仓 + 期货价 + 现货价 → 贴水/年化。"""
+def _front(product: str, day: date) -> str:
+    current = f"{product}{day:%y%m}"
+    if days_to_expiry(current, day) is not None:
+        return current
+    following = day.replace(day=28) + timedelta(days=4)
+    return f"{product}{following:%y%m}"
+
+
+def _positions(raw: str, product: str, day: date) -> dict:
+    contract = _front(product, day)
+    rows = [r for r in csv.reader(io.StringIO(raw)) if len(r) > 1 and r[1].strip() == contract]
+    if len(rows) != 20 or any(len(r) < 12 or r[0].strip() != day.strftime("%Y%m%d") for r in rows):
+        raise ValueError("rank_date")
+    if {int(r[2]) for r in rows} != set(range(1, 21)):
+        raise ValueError("rank_set")
+    for r in rows:
+        if any(not r[i].replace(",", "").strip().isdecimal() for i in (4, 7, 10)):
+            raise ValueError("rank_value")
+    info = parse_cffex_positions(raw)[contract]
+    if min(info["volume"], info["long"], info["short"]) <= 0:
+        raise ValueError("rank_empty")
+    return {**info, "contract": contract, "product": product, "trade_date": day}
+
+
+def _verified_products(factory: Callable, day: date, rows: list[dict]) -> set[str]:
     from sqlalchemy import text
 
-    day = day or date.today()
-    csv_fetcher = csv_fetcher or fetch_cffex_csv
-    quote_fetcher = quote_fetcher or fetch_futures_close
-    if session_factory is None:
-        from src.db.session import SessionLocal as session_factory  # type: ignore[assignment]
+    fields = {"long_position": "long", "short_position": "short", "net_position": "net",
+              "total_volume": "volume"}
+    with factory() as db:
+        stored = {r["product"]: r for r in db.execute(text(
+            "SELECT * FROM index_futures_daily WHERE trade_date=:day"), {"day": day}).mappings()}
+    return {r["product"] for r in rows if r["product"] in stored and all(
+        r[fields.get(key, key)] == value for key, value in stored[r["product"]].items()
+        if key not in ("updated_at", "trade_date"))}
 
-    rows: list[dict[str, Any]] = []
+
+def sync_index_futures(
+    day: date | None = None, *, csv_fetcher: Callable[[str, date], str] | None = None,
+    history_fetcher: Callable[[str], dict[str, float]] | None = None, session_factory=None,
+) -> dict:
+    """仅接受同日、同交割月的完整证据；缺项不覆盖上一次已核实的行。"""
+    from src.core.trade_phase import cn_now
+    from src.core.trading_calendar import is_trading_day
+    from src.db.session import WriteSessionLocal
+
+    now = cn_now()
+    day = day or now.date()
+    if not is_trading_day(day) or day > now.date() or (day == now.date() and now.hour < 15):
+        return {"ok": False, "reason": "not_closed_session", "rows": []}
+    factory = session_factory or WriteSessionLocal
     errors: dict[str, str] = {}
-    for product, (spot_symbol, spot_name) in PRODUCTS.items():
+    positions = []
+    for product in PRODUCTS:
         try:
-            text_csv = csv_fetcher(product, day)
-        except Exception as e:  # noqa: BLE001
-            errors[product] = f"{type(e).__name__}: {e}"
+            positions.append(_positions((csv_fetcher or fetch_cffex_csv)(product, day), product, day))
+        except Exception:
+            errors[product] = "positions_unverified"
+    spots = spot_closes([PRODUCTS[r["product"]][0] for r in positions], day, session_factory=factory) if positions else {}
+    rows: list[dict[str, Any]] = []
+    for r in positions:
+        product, contract = r["product"], r["contract"]
+        symbol = PRODUCTS[product][0]
+        try:
+            future = (history_fetcher or sina_futures_history)(contract).get(day.isoformat())
+        except Exception:
+            future = None
+        spot = spots.get(symbol)
+        days = days_to_expiry(contract, day)
+        basis, annual = compute_basis(spot, future, days)
+        if days is None or basis is None or (days and annual is None):
+            errors[product] = "closes_unverified"
             continue
-        contracts = parse_cffex_positions(text_csv)
-        main = main_contract(contracts, day)
-        if not main:
-            errors[product] = "无有效合约"
-            continue
-        info = contracts[main]
-        rows.append(
-            {
-                "product": product,
-                "contract": main,
-                "net": int(info["net"]),
-                "long": int(info["long"]),
-                "short": int(info["short"]),
-                "volume": int(info["volume"]),
-                "spot_symbol": spot_symbol,
-                "spot_name": spot_name,
-            }
-        )
-
-    if not rows:
-        return {"ok": False, "reason": "中金所无数据", "errors": errors, "trade_date": day.isoformat()}
-
-    spots = spot_closes([r["spot_symbol"] for r in rows], day, session_factory=session_factory)
-
-    today = date.today()
-    hist_cache: dict[str, dict[str, float]] = {}
-    for r in rows:
-        if day != today:
-            # 历史日不能用实时价（那里是**今天**的最新价）→ 取该合约当日收盘
-            if r["contract"] not in hist_cache:
-                try:
-                    hist_cache[r["contract"]] = sina_futures_history(r["contract"])
-                except Exception:  # noqa: BLE001
-                    hist_cache[r["contract"]] = {}
-            r["futures_close"] = hist_cache[r["contract"]].get(day.isoformat())
-        else:
-            r["futures_close"] = quote_fetcher(r["contract"])
-        r["spot_close"] = spots.get(r["spot_symbol"])
-        days = days_to_expiry(r["contract"], day)
-        r["days_to_expiry"] = days
-        r["basis_pct"], r["annualized_pct"] = compute_basis(r["spot_close"], r["futures_close"], days)
-
-    payload = [
-        {
-            "trade_date": day,
-            "product": r["product"],
-            "contract": r["contract"],
-            "long": r["long"],
-            "short": r["short"],
-            "net": r["net"],
-            "volume": r["volume"],
-            "futures_close": r["futures_close"],
-            "spot_close": r["spot_close"],
-            "spot_symbol": f"{r['spot_symbol']}.SH",
-            "days_to_expiry": r["days_to_expiry"],
-            "basis_pct": r["basis_pct"],
-            "annualized_pct": r["annualized_pct"],
-            "source": "cffex+sina+klines",
-        }
-        for r in rows
-    ]
-    _upsert_rows(payload, session_factory=session_factory)
-
+        rows.append({**r, "spot_symbol": symbol + ".SH", "spot_close": spot, "futures_close": future,
+                     "days_to_expiry": days, "basis_pct": basis, "annualized_pct": annual,
+                     "source": "cffex+sina_daily+tq_index"})
+    if rows:
+        _upsert_rows(rows, session_factory=factory)
+    valid = _verified_products(factory, day, rows) if rows else set()
+    for product in PRODUCTS.keys() - valid:
+        errors.setdefault(product, "readback_mismatch")
     return {
-        "ok": True,
-        "trade_date": day.isoformat(),
-        "rows": [
-            {
-                "product": r["product"],
-                "contract": r["contract"],
-                "net_position": r["net"],
-                "futures_close": r["futures_close"],
-                "spot_close": r["spot_close"],
-                "days_to_expiry": r["days_to_expiry"],
-                "basis_pct": None if r["basis_pct"] is None else round(r["basis_pct"], 2),
-                "annualized_pct": None if r["annualized_pct"] is None else round(r["annualized_pct"], 2),
-            }
-            for r in rows
-        ],
-        "errors": errors,
-        "caliber": CALIBER,
+        "ok": not errors, "trade_date": day.isoformat(), "caliber": CALIBER, "errors": errors,
+        "valid_count": len(valid), "expected_count": len(PRODUCTS),
+        "reason": "中金所无数据或排名不完整" if not positions else "partial" if errors else "complete",
+        "rows": [{"product": r["product"], "contract": r["contract"], "net_position": r["net"],
+                  "futures_close": r["futures_close"], "spot_close": r["spot_close"],
+                  "days_to_expiry": r["days_to_expiry"], "basis_pct": round(r["basis_pct"], 2),
+                  "annualized_pct": None if r["annualized_pct"] is None else round(r["annualized_pct"], 2)}
+                 for r in rows if r["product"] in valid],
     }
 
 
@@ -381,11 +348,11 @@ def _spot_close_map(symbols: Sequence[str], start: date, end: date, session_fact
     try:
         payload = tq_rpc(
             "get_market_data",
-            {"stock_list": codes, "period": "1d", "count": int(span)},
+            {"stock_list": codes, "period": "1d", "count": int(span), "fill_data": False, "dividend_type": "none"},
             timeout=40,
         )
     except Exception as e:  # noqa: BLE001 - 现货拿不到就不算贴水（不猜）
-        logger.warning("[cffex] 指数现货获取失败: %s", e)
+        logger.warning("[cffex] 指数现货获取失败: %s", type(e).__name__)
         return out
     for code in codes:
         node = payload.get(code) if isinstance(payload, dict) else None
@@ -393,10 +360,12 @@ def _spot_close_map(symbols: Sequence[str], start: date, end: date, session_fact
             continue
         dates = node.get("Date") or []
         closes = node.get("Close") or []
+        if len(dates) != len(closes) or len(set(dates)) != len(dates):
+            continue
         base = code.split(".")[0]
         for i, raw_date in enumerate(dates):
-            s_ = str(raw_date).replace("-", "")[:8]
-            if len(s_) < 8 or not s_.isdigit():
+            s_ = str(raw_date).replace("-", "")
+            if len(s_) != 8 or not s_.isdigit():
                 continue
             iso = f"{s_[:4]}-{s_[4:6]}-{s_[6:8]}"
             try:
@@ -437,7 +406,7 @@ def _upsert_rows(rows: list[dict[str, Any]], session_factory=None) -> int:
     from sqlalchemy import text
 
     if session_factory is None:
-        from src.db.session import SessionLocal as session_factory  # type: ignore[assignment]
+        from src.db.session import WriteSessionLocal as session_factory  # type: ignore[assignment]
     sess = session_factory()
     written = 0
     legacy_ok = _legacy_sentiment_available(sess.get_bind())
@@ -471,7 +440,7 @@ def _upsert_rows(rows: list[dict[str, Any]], session_factory=None) -> int:
                     "basis": r.get("basis_pct"),
                     "ann": r.get("annualized_pct"),
                     "src": r.get("source", "cffex+sina+klines"),
-                    "now": datetime.now(timezone.utc),
+                    "now": db_now_naive(),
                 },
             )
             if legacy_ok:
@@ -491,99 +460,28 @@ def _upsert_rows(rows: list[dict[str, Any]], session_factory=None) -> int:
 
 
 def backfill(start: date, end: date, *, session_factory=None, progress=None) -> dict:
-    """按工作日回补：中金所排名（净持仓）+ 东财 `220.<合约>` 历史收盘（期货）+ 库内指数日K（现货）。
+    """历史与当日共用校验和回读；仅在这一批内复用各合约历史。"""
+    from functools import lru_cache
+    from src.core.trading_calendar import is_trading_day
 
-    贴水计算需要的三个输入全部按**同一交易日**对齐；任一缺失该行 basis/annualized 为 NULL。
-    """
-    days: list[date] = []
-    cur = start
-    while cur <= end:
-        if cur.weekday() < 5:
-            days.append(cur)
-        cur = date.fromordinal(cur.toordinal() + 1)
-
-    # 1) 每个交易日的中金所排名 → 合约与净持仓
-    per_day: list[dict[str, Any]] = []
-    skipped: list[str] = []
-    for d in days:
-        day_rows: list[dict[str, Any]] = []
-        for product, (spot_symbol, _name) in PRODUCTS.items():
-            try:
-                text_csv = fetch_cffex_csv(product, d)
-            except Exception:  # noqa: BLE001 - 节假日/未发布 → 跳过该日
-                continue
-            contracts = parse_cffex_positions(text_csv)
-            main = main_contract(contracts, d)
-            if not main:
-                continue
-            info = contracts[main]
-            day_rows.append(
-                {
-                    "trade_date": d,
-                    "product": product,
-                    "contract": main,
-                    "long": int(info["long"]),
-                    "short": int(info["short"]),
-                    "net": int(info["net"]),
-                    "volume": int(info["volume"]),
-                    "spot_symbol": f"{spot_symbol}.SH",
-                }
-            )
-        if day_rows:
-            per_day.append({"date": d, "rows": day_rows})
-        else:
-            skipped.append(d.isoformat())
+    history = lru_cache(maxsize=32)(sina_futures_history)
+    days = written = positions = 0
+    skipped = []
+    while start <= end:
+        day, start = start, start + timedelta(days=1)
+        if not is_trading_day(day):
+            continue
+        result = sync_index_futures(day, history_fetcher=history, session_factory=session_factory)
+        days += 1
+        written += len(result["rows"])
+        positions += bool(result["rows"])
+        if not result["ok"]:
+            skipped.append(day.isoformat())
         if progress:
-            progress(len(per_day), len(skipped))
-
-    if not per_day:
-        return {"ok": False, "reason": "区间内中金所无任何数据", "days": len(days)}
-
-    # 2) 期指历史收盘（每个用到的合约只拉一次）
-    contracts_needed = {r["contract"] for d in per_day for r in d["rows"]}
-    fut_hist: dict[str, dict[str, float]] = {}
-    hist_fail: list[str] = []
-    for contract in sorted(contracts_needed):
-        try:
-            fut_hist[contract] = sina_futures_history(contract)
-        except Exception:  # noqa: BLE001
-            hist_fail.append(contract)
-            fut_hist[contract] = {}
-
-    # 3) 现货收盘（一次区间查询）
-    spots = _spot_close_map(sorted({r["spot_symbol"] for d in per_day for r in d["rows"]}), start, end, session_factory)
-    rows: list[dict[str, Any]] = []
-    for d in per_day:
-        iso = d["date"].isoformat()
-        for r in d["rows"]:
-            fut = fut_hist.get(r["contract"], {}).get(iso)
-            spot = spots.get((r["spot_symbol"].split(".")[0], iso))
-            dte = days_to_expiry(r["contract"], d["date"])
-            basis, ann = compute_basis(spot, fut, dte)
-            rows.append(
-                {
-                    **r,
-                    "futures_close": fut,
-                    "spot_close": spot,
-                    "days_to_expiry": dte,
-                    "basis_pct": basis,
-                    "annualized_pct": ann,
-                    "source": "cffex+eastmoney+klines",
-                }
-            )
-
-    written = _upsert_rows(rows, session_factory=session_factory)
-    with_basis = sum(1 for r in rows if r["basis_pct"] is not None)
-    return {
-        "ok": written > 0,
-        "days": len(days),
-        "days_with_positions": len(per_day),
-        "skipped_days": skipped[:10],
-        "skipped_count": len(skipped),
-        "rows": written,
-        "rows_with_basis": with_basis,
-        "quote_missing_contracts": hist_fail,
-    }
+            progress(positions, len(skipped))
+    return {"ok": bool(days) and not skipped, "days": days, "days_with_positions": positions,
+            "skipped_days": skipped[:10], "skipped_count": len(skipped),
+            "rows": written, "rows_with_basis": written}
 
 
 def run_job(*, day: date | None = None) -> dict:
@@ -602,8 +500,8 @@ def run_job(*, day: date | None = None) -> dict:
         jobs.start(job_id, "fetching")
         out = sync_index_futures(today)
     except Exception as e:  # noqa: BLE001
-        jobs.fail(job_id, str(e))
-        logger.exception("股指期货采集异常: %s", e)
-        return {"ok": False, "error": str(e), "job_id": job_id}
+        jobs.fail(job_id, "collection_failed")
+        logger.error("股指期货采集异常: %s", type(e).__name__)
+        return {"ok": False, "error": "collection_failed", "job_id": job_id}
     jobs.finish(job_id, out, context="股指期货: ")
     return {**out, "job_id": job_id}

@@ -1562,6 +1562,9 @@ class LLMUsage(CreatedAtMixin, Base):
     # 原先只有 scene/model —— 无法回答"谁在烧 token", 也就没法做多用户配额。
     user_id = Column(String(36), nullable=True, index=True)
     run_id = Column(String(36), nullable=True, index=True)
+    # 2026-12-12 (P0b 埋点): 受控词表的场景任务与调用原因; 历史行 NULL, 不回填。
+    task = Column(String(48), nullable=True, index=True)
+    reason = Column(String(24), nullable=True)
 
 
 class CopilotMemory(Base):
@@ -1967,6 +1970,10 @@ class SkillUsage(UpdatedAtMixin, Base):
     channel = Column(String(16), default="api", nullable=False)  # api/web/guest
     user_id = Column(String(36), nullable=True, index=True)  # 冗余, 方便按用户统计
     client_ip = Column(String(64), nullable=True)             # 客户端真实 IP (2026-11-04)
+    # 2026-12-12 (P0b): 网关业务有效性(ok/no_data/upstream_timeout/parse_failed/forbidden/unknown)
+    # 与证据短码; 历史行 NULL, 禁止按正文回填历史状态。
+    data_status = Column(String(16), nullable=True)
+    data_status_evidence = Column(String(64), nullable=True)
     created_at = Column(DateTime, server_default=func.now(), index=True)
 
     __table_args__ = (

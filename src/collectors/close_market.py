@@ -1,0 +1,234 @@
+"""收盘增量：同一轮 TQ 前复权日线提供 OHLCV、前收和金额，主库复核后派生宽度。"""
+from __future__ import annotations
+
+import hashlib
+import math
+import re
+from dataclasses import dataclass
+from datetime import date, datetime, time, timedelta
+from time import monotonic
+from typing import Callable
+
+from sqlalchemy import text
+
+from src.collectors.kline_collector import KlineData
+from src.collectors.klines_ingestor import validate_bar
+from src.core.limit_up_calc import limit_up_ratio
+from src.core.trade_phase import CN_TZ
+from src.core.trading_calendar import prev_trading_day
+
+# TQ market=5 证券码表；不能把 .SH 指数或老库里任意裸码塞进分母。
+_STOCK = re.compile(r"(?:(?:60|68)[0-9]{4}\.SH|(?:00|30)[0-9]{4}\.SZ|92[0-9]{4}\.BJ)")
+MIN_LIST = 5000
+
+
+@dataclass(frozen=True)
+class ClosingBar:
+    kline: KlineData
+    previous: float | None
+    amount: float | None
+
+
+def stock_codes(stocks: list[dict]) -> dict[str, str]:
+    result = {}
+    for stock in stocks:
+        code = stock.get("Code", "")
+        if not _STOCK.fullmatch(code):
+            continue
+        if code in result:
+            raise ValueError("duplicate_security")
+        result[code] = stock.get("Name", "")
+    return result
+
+
+def parse_bar(node: dict, code: str, name: str, day: date, *, listing: date | None = None) -> ClosingBar:
+    dates = [date.fromisoformat(str(d)) for d in node["Date"]]
+    if sorted(set(dates)) != dates:
+        raise ValueError("ambiguous_date")
+    j = dates.index(day)
+    if any(len(node[f]) != len(dates) for f in ("Open", "Close", "High", "Low", "Volume")):
+        raise ValueError("misaligned")
+    o, c, h, low, volume = (float(node[f][j]) for f in ("Open", "Close", "High", "Low", "Volume"))
+    if not all(math.isfinite(x) for x in (o, c, h, low, volume)) or not volume.is_integer() or volume <= 0:
+        raise ValueError("invalid_bar")
+    previous = None
+    if j and dates[j - 1] == prev_trading_day(day):
+        previous = float(node["Close"][j - 1])
+        if not math.isfinite(previous) or previous <= 0:
+            raise ValueError("bad_previous")
+    elif listing != day or j:
+        raise ValueError("missing_previous")
+    kline = KlineData(day.isoformat(), o, c, h, low, volume)
+    # 主板风险警示股 2026-07-06 起执行 10%，不能用 is_st=None 的保守 5% 代替。
+    if validate_bar(code[:6], kline, previous, is_st=limit_up_ratio(code, name, day) == 0.05):
+        raise ValueError("quality_rejected")
+    amount = None
+    try:
+        if len(node["Amount"]) == len(dates):
+            value = float(node["Amount"][j]) * 10000  # TQ 万元 → 元；Volume 原生股
+            if value > 0 and low - 0.01 <= value / volume <= h + 0.01:
+                amount = value
+    except (KeyError, ValueError, TypeError):
+        pass
+    return ClosingBar(kline, previous, amount)
+
+def _bounds(day: date) -> dict:
+    start = datetime.combine(day, time.min, CN_TZ)
+    return {"lo": start, "hi": start + timedelta(days=1)}
+
+
+def _prior_pool(day: date) -> tuple[set[str], set[str]]:
+    from src.db.session import WriteSessionLocal
+
+    with WriteSessionLocal() as db:
+        prior = set(db.scalars(text("""
+            SELECT DISTINCT symbol FROM klines WHERE market='CN' AND period='1d' AND adjust='qfq'
+              AND ts >= :lo AND ts < :hi AND source IN ('tq','tencent') AND volume > 0
+              AND symbol ~ '^(60|68|00|30|92)[0-9]{4}$'
+        """), _bounds(prev_trading_day(day))))
+        halted = set(db.scalars(text("""
+            SELECT symbol FROM trading_halts WHERE market='CN' AND start_date <= :d
+              AND (end_date IS NULL OR end_date='' OR end_date >= :d)
+        """), {"d": day.isoformat()}))
+    return prior, halted
+
+
+def _fetch(day: date, rpc: Callable) -> tuple[set[str], dict[str, ClosingBar], dict]:
+    prior, halted = _prior_pool(day)
+    names = stock_codes(rpc("get_stock_list", {"market": "5", "list_type": 1}, timeout=15))
+    if len(names) < MIN_LIST or not all(any(k.endswith(s) for k in names) for s in (".SH", ".SZ", ".BJ")):
+        raise ValueError("universe_unverified")
+    # 码表截断不能缩小分母；上日已成交、本日消失的代码留作未核实，不认定退市。
+    codes = sorted(k for k in names if k[:6] not in halted)
+    expected = (prior | {k[:6] for k in codes}) - halted
+    bars: dict[str, ClosingBar] = {}
+    zero = inactive = lookups = 0
+    deadline = monotonic() + 180
+    for start in range(0, len(codes), 20):
+        if monotonic() >= deadline:
+            break
+        batch = codes[start:start + 20]
+        try:
+            data = rpc("get_market_data", {"stock_list": batch, "period": "1d", "count": 8,
+                                           "dividend_type": "front", "fill_data": False}, timeout=12)
+        except Exception:
+            continue
+        if not isinstance(data, dict) or data.get("ErrorId") not in (None, 0, "0"):
+            continue
+        for code in batch:
+            symbol = code[:6]
+            node = data.get(code) or {}
+            try:
+                dates = [date.fromisoformat(str(d)) for d in node.get("Date", [])]
+                listing = None
+                if (not dates or dates[0] == day) and symbol not in prior and lookups < 30:
+                    lookups += 1
+                    info = rpc("get_stock_info", {"stock_code": code, "field_list": []}, timeout=4)
+                    if info.get("ErrorId") != "0":
+                        continue
+                    # 无上市日起点且总股本、流通股本同为零的未激活码单列，不把单纯缺 bar 当停牌。
+                    if not dates and info.get("J_start") == "0" and all(
+                        float(info[key]) == 0 for key in ("J_zgb", "ActiveCapital")
+                    ):
+                        inactive += 1
+                        expected.discard(symbol)
+                        continue
+                    listing = date.fromisoformat(str(info["J_start"]))
+                    if listing > day and day not in dates:
+                        inactive += 1
+                        expected.discard(symbol)
+                        continue
+                j = dates.index(day)
+                if (sorted(set(dates)) == dates and len(node["Volume"]) == len(dates)
+                        and float(node["Volume"][j]) == 0 and len(node["Amount"]) == len(dates)
+                        and float(node["Amount"][j]) == 0):
+                    zero += 1
+                    expected.discard(symbol)
+                    continue
+                bars[symbol] = parse_bar(node, code, names[code], day, listing=listing)
+            except (KeyError, TypeError, ValueError, IndexError, AttributeError, TimeoutError):
+                continue
+    return expected, bars, {"list_count": len(names), "zero_trade": zero, "inactive": inactive,
+                            "halted": len(names) - len(codes)}
+
+
+def _read_bars(day: date, bars: dict[str, ClosingBar]) -> dict[str, ClosingBar]:
+    from src.db.session import WriteSessionLocal
+
+    with WriteSessionLocal() as db:
+        rows = db.execute(text("""
+            SELECT DISTINCT ON (symbol) symbol, open, high, low, close, volume, amount FROM klines
+            WHERE market='CN' AND period='1d' AND adjust='qfq' AND source IN ('tq','tencent')
+              AND ts=:lo AND quality_flag=1
+            ORDER BY symbol, CASE WHEN source='tq' THEN 0 ELSE 1 END
+        """), _bounds(day)).all()
+    verified = {}
+    for symbol, o, h, low, c, vol, amount in rows:
+        item = bars.get(symbol)
+        if item is None:
+            continue
+        k = item.kline
+        if (o, h, low, c, vol) == (k.open, k.high, k.low, k.close, k.volume):
+            verified[symbol] = ClosingBar(k, item.previous, amount if amount == item.amount else None)
+    return verified
+
+
+def _breadth(day: date, bars: dict[str, ClosingBar]) -> dict:
+    from src.collectors.market_breadth_series import sync_breadth_series
+    from src.core.market_breadth import BreadthBar, compute_series
+    from src.db.session import WriteSessionLocal
+
+    comparable = [b for b in bars.values() if b.previous is not None]
+    up = [b for b in comparable if b.previous is not None and b.kline.close > b.previous]
+    down = [b for b in comparable if b.previous is not None and b.kline.close < b.previous]
+    directional = len(up) + len(down)
+    matched = sum(b.amount is not None for b in up + down)
+    full = matched == directional and bool(up and down)
+    bar = BreadthBar(day.isoformat(), len(up), len(down), len(comparable) - directional,
+                     sum(b.kline.volume or 0 for b in up), sum(b.kline.volume or 0 for b in down),
+                     math.fsum(b.amount for b in up if b.amount is not None) if full else None,
+                     math.fsum(b.amount for b in down if b.amount is not None) if full else None)
+    with WriteSessionLocal() as db:
+        result = sync_breadth_series(db, verified_bar=bar)
+    metrics = compute_series([bar])[0]
+    with WriteSessionLocal() as db:
+        row = db.execute(text("SELECT * FROM market_breadth_daily WHERE trade_date=:d"),
+                         {"d": day.isoformat()}).mappings().one_or_none()
+    verified = bool(result["written"] == 1 and row and row["symbols"] == len(comparable)
+                    and (row["up_count"], row["down_count"], row["flat_count"]) == (bar.up, bar.down, bar.flat)
+                    and all(row[f] == metrics[f] or (row[f] is not None and metrics[f] is not None
+                            and math.isclose(row[f], metrics[f], rel_tol=1e-6)) for f in (
+                        "up_volume", "down_volume", "up_amount", "down_amount", "up_amount_ratio",
+                        "amount_spread", "trin_amount")))
+    return {"breadth_count": len(comparable) if verified else None, "directional_count": directional,
+            "amount_count": matched, "ok": full and verified}
+
+
+def collect(day: date, *, rpc: Callable | None = None) -> dict:
+    from src.collectors.klines_ingestor import _to_db_row, ingest_close_rows
+    from src.core.trade_phase import cn_now
+    from src.core.trading_calendar import is_trading_day
+
+    if rpc is None:
+        from marketdata.vendors.tq import tq_rpc as rpc
+    now = cn_now()
+    if not is_trading_day(day) or day > now.date() or (day == now.date() and now.hour < 15):
+        raise ValueError("not_closed_session")
+    expected, bars, counts = _fetch(day, rpc)
+    if len(expected) < MIN_LIST * 0.95:
+        raise ValueError("effective_pool_unverified")
+    ts = _bounds(day)["lo"]
+    ingest_close_rows([{**_to_db_row(s, "CN", "1d", "tq", item.kline, ts), "amount": item.amount}
+                       for s, item in bars.items()])
+    valid = _read_bars(day, bars)
+    complete = expected == valid.keys()
+    receipt = {"trade_date": day.isoformat(), "started_at": now.isoformat(), **counts,
+               "expected_count": len(expected), "valid_count": len(valid),
+               "universe": "tq_market5_active_sh_sz_bj", "caliber": "tq_front_traded_ohlcv",
+               "universe_sha256": hashlib.sha256(",".join(sorted(expected)).encode()).hexdigest(),
+               "missing": sorted(expected - valid.keys())[:20],
+               "status": "complete" if complete else "partial" if valid else "empty", "ok": False}
+    if complete:
+        receipt.update(_breadth(day, valid))
+    receipt["finished_at"] = cn_now().isoformat()
+    return receipt

@@ -6,15 +6,15 @@
 
 | 指标 | 数值 |
 | --- | --- |
-| API 路由（`src/web/api/*.py` 装饰器） | **554** |
-| 平台表（models ∪ migrations） | **146** |
-| 　其中 `models.py` `__tablename__` | 100 |
-| 　仅 `migrations.py` 声明（含 hypertable） | 46 |
+| API 路由（`src/web/api/*.py` 装饰器） | **590** |
+| 平台表（models ∪ migrations） | **157** |
+| 　其中 `models.py` `__tablename__` | 102 |
+| 　仅 `migrations.py` 声明（含 hypertable） | 55 |
 | 目录域总数（`src/harness/data_catalog.yaml`） | **27** |
 | **有实现的域** | **27 / 27 = 100.0%** |
 | source 非空但零命中表的域 | 0 |
-| 域已触达的表 | 46 / 146 = 31.5% |
-| 未被任何域覆盖的表 | 100 |
+| 域已触达的表 | 46 / 157 = 29.3% |
+| 未被任何域覆盖的表 | 111 |
 | 域引用了不存在的表（目录写错） | 0 个域 / 0 处 |
 
 ## ① 域覆盖率：27 / 27（100.0%）
@@ -59,7 +59,7 @@
 
 口径：「已实现」= source 里至少解析出一张**真实存在**的表；source 为空或只写了模块名/路径都算待接。
 
-## ② 未被任何域覆盖的表：100 张
+## ② 未被任何域覆盖的表：111 张
 
 候选域为按表名前缀/关键词的启发式建议，仅作归类参考。
 
@@ -80,91 +80,102 @@
 | 13 | `llm_usage` | models | `ops.config` | — |
 | 14 | `log_entries` | models | `ops.config` | — |
 | 15 | `pro_applications` | models/migrations | `ops.config` | — |
-| 16 | `schema_migrations` | migrations | `ops.config` | 仅 migrations 声明（ORM 未建模） |
-| 17 | `tier_configs` | models/migrations | `ops.config` | — |
-| 18 | `tier_downgrade_logs` | models/migrations | `ops.config` | — |
-| 19 | `user_ai_prefs` | models/migrations | `ops.config` | — |
-| 20 | `user_ai_services` | models/migrations | `ops.config` | — |
-| 21 | `user_sessions` | models/migrations | `ops.config` | — |
-| 22 | `users` | models | `ops.config` | — |
-| 23 | `price_distribution_daily` | models | `stock.chip` | — |
-| 24 | `price_distribution_snapshots` | models | `stock.chip` | — |
-| 25 | `news_topic_snapshots` | models | `stock.dossier` | — |
-| 26 | `report_subscriptions` | models | `stock.dossier` | — |
-| 27 | `demon_factors` | migrations | `stock.factor`, `strategy.signal` | 仅 migrations 声明（ORM 未建模） |
-| 28 | `factor_weight_history` | models | `stock.factor` | — |
-| 29 | `factor_weights` | models | `stock.factor` | — |
-| 30 | `factor_winrate_daily` | models/migrations | `stock.factor` | — |
-| 31 | `dark_fund_top_snapshots` | models | `stock.flow` | — |
-| 32 | `index_flow_daily` | models/migrations | `stock.flow` | — |
-| 33 | `img_orderbook_frames` | migrations | `stock.intraday` | 仅 migrations 声明（ORM 未建模） |
-| 34 | `l2_ticks` | migrations | `stock.intraday` | 仅 migrations 声明（ORM 未建模） |
-| 35 | `tick_archive` | migrations | `stock.intraday` | 仅 migrations 声明（ORM 未建模） |
-| 36 | `adj_factors` | models | `stock.kline`, `stock.factor` | — |
-| 37 | `kline_annotations` | models | `stock.kline` | — |
-| 38 | `recipe_versions` | models/migrations | `strategy.signal` | — |
-| 39 | `signal_summary_daily` | models | `strategy.signal` | — |
-| 40 | `strategy_catalog` | models/migrations | `strategy.signal` | — |
-| 41 | `strategy_signal_runs` | models/migrations | `strategy.signal` | — |
-| 42 | `strategy_weight_history` | models/migrations | `strategy.signal` | — |
-| 43 | `strategy_weights` | models/migrations | `strategy.signal` | — |
-| 44 | `_m121_stock_dup` | migrations | （待归类） | 仅 migrations 声明（ORM 未建模） |
-| 45 | `_m121_stock_keep` | migrations | （待归类） | 仅 migrations 声明（ORM 未建模） |
-| 46 | `accounts` | models | （待归类） | — |
-| 47 | `agent_configs` | models | （待归类） | — |
-| 48 | `agent_context_runs` | models | （待归类） | — |
-| 49 | `agent_prediction_outcomes` | models | （待归类） | — |
-| 50 | `agent_runs` | models | （待归类） | — |
-| 51 | `ai_models` | models | （待归类） | — |
-| 52 | `ai_pattern_shadow` | migrations | （待归类） | 仅 migrations 声明（ORM 未建模） |
-| 53 | `ai_scene_bindings` | models/migrations | （待归类） | — |
-| 54 | `ai_services` | models | （待归类） | — |
-| 55 | `analysis_history` | models/migrations | （待归类） | — |
-| 56 | `caliber_snapshots` | migrations | （待归类） | 仅 migrations 声明（ORM 未建模） |
-| 57 | `captcha_challenges` | models/migrations | （待归类） | — |
-| 58 | `cb_daily_snapshot` | models | （待归类） | — |
-| 59 | `cb_terms` | models | （待归类） | — |
-| 60 | `chat_conversations` | models/migrations | （待归类） | — |
-| 61 | `chat_messages` | models/migrations | （待归类） | — |
-| 62 | `copilot_actions` | models | （待归类） | — |
-| 63 | `copilot_feedback` | models | （待归类） | — |
-| 64 | `copilot_memories` | models | （待归类） | — |
-| 65 | `copilot_quotas` | models | （待归类） | — |
-| 66 | `copilot_runs` | models | （待归类） | — |
-| 67 | `copilot_schedule_runs` | models/migrations | （待归类） | — |
-| 68 | `copilot_steps` | models | （待归类） | — |
-| 69 | `decision_cache` | migrations | （待归类） | 仅 migrations 声明（ORM 未建模） |
-| 70 | `decision_log` | migrations | （待归类） | 仅 migrations 声明（ORM 未建模） |
-| 71 | `decision_pioneer_history` | migrations | （待归类） | 仅 migrations 声明（ORM 未建模） |
-| 72 | `entry_candidate_feedback` | models/migrations | （待归类） | — |
-| 73 | `entry_candidate_outcomes` | models/migrations | （待归类） | — |
-| 74 | `entry_candidates` | models/migrations | （待归类） | — |
-| 75 | `exday_daily` | models/migrations | （待归类） | — |
-| 76 | `harness_experiments` | models/migrations | （待归类） | — |
-| 77 | `harness_proposals` | models | （待归类） | — |
-| 78 | `high_value_api_logs` | models/migrations | （待归类） | — |
-| 79 | `manual_query_candidates` | models | （待归类） | — |
-| 80 | `market_phase_daily` | models | （待归类） | — |
-| 81 | `market_replay_daily` | models/migrations | （待归类） | — |
-| 82 | `market_scan_ranks` | models | （待归类） | — |
-| 83 | `market_scan_snapshots` | models/migrations | （待归类） | — |
-| 84 | `price_alert_hits` | models | （待归类） | — |
-| 85 | `price_alert_rules` | models | （待归类） | — |
-| 86 | `resonance_ai_verdicts` | migrations | （待归类） | 仅 migrations 声明（ORM 未建模） |
-| 87 | `resonance_scan` | migrations | （待归类） | 仅 migrations 声明（ORM 未建模） |
-| 88 | `skill_api_keys` | models/migrations | （待归类） | — |
-| 89 | `skill_usage` | models/migrations | （待归类） | — |
-| 90 | `stock_agents` | models | （待归类） | — |
-| 91 | `stock_context_snapshots` | models | （待归类） | — |
-| 92 | `stock_suggestions` | models | （待归类） | — |
-| 93 | `stock_universe_snapshots` | models | （待归类） | — |
-| 94 | `suggestion_feedback` | models/migrations | （待归类） | — |
-| 95 | `summary_cache` | migrations | （待归类） | 仅 migrations 声明（ORM 未建模） |
-| 96 | `tq_formula_signal_daily` | migrations | （待归类） | 仅 migrations 声明（ORM 未建模） |
-| 97 | `trading_halts` | models | （待归类） | — |
-| 98 | `war_report_daily` | models | （待归类） | — |
-| 99 | `webhook_subscriptions` | models/migrations | （待归类） | — |
-| 100 | `workbench_layer_daily` | migrations | （待归类） | 仅 migrations 声明（ORM 未建模） |
+| 16 | `pro_redeem_codes` | models/migrations | `ops.config` | — |
+| 17 | `schema_migrations` | migrations | `ops.config` | 仅 migrations 声明（ORM 未建模） |
+| 18 | `tier_configs` | models/migrations | `ops.config` | — |
+| 19 | `tier_downgrade_logs` | models/migrations | `ops.config` | — |
+| 20 | `user_ai_prefs` | models/migrations | `ops.config` | — |
+| 21 | `user_ai_services` | models/migrations | `ops.config` | — |
+| 22 | `user_sessions` | models/migrations | `ops.config` | — |
+| 23 | `users` | models | `ops.config` | — |
+| 24 | `price_distribution_daily` | models | `stock.chip` | — |
+| 25 | `price_distribution_snapshots` | models | `stock.chip` | — |
+| 26 | `news_topic_snapshots` | models | `stock.dossier` | — |
+| 27 | `report_subscriptions` | models | `stock.dossier` | — |
+| 28 | `demon_factors` | migrations | `stock.factor`, `strategy.signal` | 仅 migrations 声明（ORM 未建模） |
+| 29 | `factor_weight_history` | models | `stock.factor` | — |
+| 30 | `factor_weights` | models | `stock.factor` | — |
+| 31 | `factor_winrate_daily` | models/migrations | `stock.factor` | — |
+| 32 | `premarket_factor_evidence` | models/migrations | `stock.factor` | — |
+| 33 | `dark_fund_top_snapshots` | models | `stock.flow` | — |
+| 34 | `index_flow_daily` | models/migrations | `stock.flow` | — |
+| 35 | `img_orderbook_frames` | migrations | `stock.intraday` | 仅 migrations 声明（ORM 未建模） |
+| 36 | `l2_ticks` | migrations | `stock.intraday` | 仅 migrations 声明（ORM 未建模） |
+| 37 | `tick_archive` | migrations | `stock.intraday` | 仅 migrations 声明（ORM 未建模） |
+| 38 | `adj_factors` | models | `stock.kline`, `stock.factor` | — |
+| 39 | `kline_annotations` | models | `stock.kline` | — |
+| 40 | `recipe_versions` | models/migrations | `strategy.signal` | — |
+| 41 | `signal_summary_daily` | models | `strategy.signal` | — |
+| 42 | `strategy_catalog` | models/migrations | `strategy.signal` | — |
+| 43 | `strategy_signal_runs` | models/migrations | `strategy.signal` | — |
+| 44 | `strategy_weight_history` | models/migrations | `strategy.signal` | — |
+| 45 | `strategy_weights` | models/migrations | `strategy.signal` | — |
+| 46 | `board_anomaly_records` | migrations | `theme.mood` | 仅 migrations 声明（ORM 未建模） |
+| 47 | `board_anomaly_snapshots` | migrations | `theme.mood` | 仅 migrations 声明（ORM 未建模） |
+| 48 | `board_research_close` | migrations | `theme.mood` | 仅 migrations 声明（ORM 未建模） |
+| 49 | `_m121_stock_dup` | migrations | （待归类） | 仅 migrations 声明（ORM 未建模） |
+| 50 | `_m121_stock_keep` | migrations | （待归类） | 仅 migrations 声明（ORM 未建模） |
+| 51 | `accounts` | models | （待归类） | — |
+| 52 | `agent_configs` | models | （待归类） | — |
+| 53 | `agent_context_runs` | models | （待归类） | — |
+| 54 | `agent_prediction_outcomes` | models | （待归类） | — |
+| 55 | `agent_runs` | models | （待归类） | — |
+| 56 | `ai_models` | models | （待归类） | — |
+| 57 | `ai_pattern_shadow` | migrations | （待归类） | 仅 migrations 声明（ORM 未建模） |
+| 58 | `ai_scene_bindings` | models/migrations | （待归类） | — |
+| 59 | `ai_services` | models | （待归类） | — |
+| 60 | `analysis_history` | models/migrations | （待归类） | — |
+| 61 | `caliber_snapshots` | migrations | （待归类） | 仅 migrations 声明（ORM 未建模） |
+| 62 | `captcha_challenges` | models/migrations | （待归类） | — |
+| 63 | `cb_daily_snapshot` | models | （待归类） | — |
+| 64 | `cb_terms` | models | （待归类） | — |
+| 65 | `chat_conversations` | models/migrations | （待归类） | — |
+| 66 | `chat_messages` | models/migrations | （待归类） | — |
+| 67 | `copilot_actions` | models | （待归类） | — |
+| 68 | `copilot_feedback` | models | （待归类） | — |
+| 69 | `copilot_memories` | models | （待归类） | — |
+| 70 | `copilot_quotas` | models | （待归类） | — |
+| 71 | `copilot_runs` | models | （待归类） | — |
+| 72 | `copilot_schedule_runs` | models/migrations | （待归类） | — |
+| 73 | `copilot_steps` | models | （待归类） | — |
+| 74 | `decision_cache` | migrations | （待归类） | 仅 migrations 声明（ORM 未建模） |
+| 75 | `decision_log` | migrations | （待归类） | 仅 migrations 声明（ORM 未建模） |
+| 76 | `decision_pioneer_history` | migrations | （待归类） | 仅 migrations 声明（ORM 未建模） |
+| 77 | `decision_research_observations` | migrations | （待归类） | 仅 migrations 声明（ORM 未建模） |
+| 78 | `email_verify_code` | migrations | （待归类） | 仅 migrations 声明（ORM 未建模） |
+| 79 | `entry_candidate_feedback` | models/migrations | （待归类） | — |
+| 80 | `entry_candidate_outcomes` | models/migrations | （待归类） | — |
+| 81 | `entry_candidates` | models/migrations | （待归类） | — |
+| 82 | `etf_daily_amount` | migrations | （待归类） | 仅 migrations 声明（ORM 未建模） |
+| 83 | `exday_daily` | models/migrations | （待归类） | — |
+| 84 | `harness_experiments` | models/migrations | （待归类） | — |
+| 85 | `harness_proposals` | models | （待归类） | — |
+| 86 | `high_value_api_logs` | models/migrations | （待归类） | — |
+| 87 | `index_futures_daily` | migrations | （待归类） | 仅 migrations 声明（ORM 未建模） |
+| 88 | `manual_query_candidates` | models | （待归类） | — |
+| 89 | `market_phase_daily` | models | （待归类） | — |
+| 90 | `market_replay_daily` | models/migrations | （待归类） | — |
+| 91 | `market_scan_ranks` | models | （待归类） | — |
+| 92 | `market_scan_snapshots` | models/migrations | （待归类） | — |
+| 93 | `national_team_holder_registry` | migrations | （待归类） | 仅 migrations 声明（ORM 未建模） |
+| 94 | `national_team_holdings` | migrations | （待归类） | 仅 migrations 声明（ORM 未建模） |
+| 95 | `price_alert_hits` | models | （待归类） | — |
+| 96 | `price_alert_rules` | models | （待归类） | — |
+| 97 | `resonance_ai_verdicts` | migrations | （待归类） | 仅 migrations 声明（ORM 未建模） |
+| 98 | `resonance_scan` | migrations | （待归类） | 仅 migrations 声明（ORM 未建模） |
+| 99 | `skill_api_keys` | models/migrations | （待归类） | — |
+| 100 | `skill_usage` | models/migrations | （待归类） | — |
+| 101 | `stock_agents` | models | （待归类） | — |
+| 102 | `stock_context_snapshots` | models | （待归类） | — |
+| 103 | `stock_suggestions` | models | （待归类） | — |
+| 104 | `stock_universe_snapshots` | models | （待归类） | — |
+| 105 | `suggestion_feedback` | models/migrations | （待归类） | — |
+| 106 | `summary_cache` | migrations | （待归类） | 仅 migrations 声明（ORM 未建模） |
+| 107 | `tq_formula_signal_daily` | migrations | （待归类） | 仅 migrations 声明（ORM 未建模） |
+| 108 | `trading_halts` | models | （待归类） | — |
+| 109 | `war_report_daily` | models | （待归类） | — |
+| 110 | `webhook_subscriptions` | models/migrations | （待归类） | — |
+| 111 | `workbench_layer_daily` | migrations | （待归类） | 仅 migrations 声明（ORM 未建模） |
 
 ## ③ 域引用了不存在的表：0 个域
 
@@ -176,7 +187,7 @@
 
 | 域 id | 匹配路由数 | 示例路径 |
 | --- | --- | --- |
-| `ops.config` | 34 | GET /secrets/status, GET /health, POST /login |
+| `ops.config` | 42 | GET /secrets/status, GET /health, POST /login |
 | `portfolio.risk` | 14 | GET /positions, POST /positions, PUT /positions/{position_id} |
 | `stock.flow` | 14 | GET /fund-structure/{symbol}, GET /{symbol}/pool-flow-series, GET /capital-flow/{symbol} |
 | `strategy.signal` | 11 | GET /backtest, GET /strategy-catalog, GET /strategy-signals |
@@ -193,5 +204,5 @@
 | `stock.chip` | 1 | GET /chip-daily |
 | `limit.pool` | 1 | GET /ladder |
 
-可粗映射到域的路由：115 / 554 = 20.8%；其余属认证/运维/未归类。
+可粗映射到域的路由：123 / 590 = 20.8%；其余属认证/运维/未归类。
 

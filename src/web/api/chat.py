@@ -1010,6 +1010,11 @@ async def _build_ai_messages(
     except Exception as e:  # noqa: BLE001
         logger.warning("[chat] 时间锚注入失败(静默降级): %s", e)
 
+    # 行情事实快照（P0b）：读取失败时 helper 返回显式「未知」块，禁止静默跳过。
+    from src.core.market_fact_readiness import prompt_block_or_unknown
+
+    system_content += prompt_block_or_unknown(db)
+
     # 绑定股票提示
     if conv.stock_symbol and conv.stock_market:
         system_content += f"\n\n当前对话关联股票：{conv.stock_market}:{conv.stock_symbol}"

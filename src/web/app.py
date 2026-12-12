@@ -469,6 +469,15 @@ from src.web.api import decisions  # noqa: E402
 from src.web.api.auth import get_user_or_service  # noqa: E402
 
 data_read = [Depends(get_user_or_service)]
+# 行情事实快照质量契约(2026-12-12 P0b): 六类数据集质量回执 + 三层健康; 登录只读,
+# 不改 /api/health 的存活探针语义。
+from src.web.api import market_facts as market_facts_api  # noqa: E402
+
+app.include_router(
+    market_facts_api.router,
+    prefix="/api/market-facts",
+    tags=["market-facts"],
+)
 # 市场主线识别(2026-08-24, v0.3.0): Top20 主线 + 成分股; 60s 进程内缓存; 需登录
 app.include_router(
     market_mainline.router,

@@ -48,7 +48,12 @@ def test_log_usage_passes_ctx_across_threads(monkeypatch):
         await asyncio.sleep(0.05)
 
     asyncio.run(main())
-    assert captured["ctx"] == {"user_id": "u1", "run_id": "r1", "scene": "chat"}
+    # 2026-12-12: ctx 多了 task/reason(未绑定 → None), 老的三个归因维度不变
+    assert captured["ctx"]["user_id"] == "u1"
+    assert captured["ctx"]["run_id"] == "r1"
+    assert captured["ctx"]["scene"] == "chat"
+    assert captured["ctx"]["task"] is None
+    assert captured["ctx"]["reason"] is None
 
 
 def test_log_usage_sync_falls_back_to_ctx_argument():
