@@ -1,5 +1,15 @@
 ## [未发布]
 
+### release-v0.11.73（2026-12-12 P0 补收口：选主接手 + 四类采集失败）
+
+- 集成两条 P0 补分支：调度器选主 standby 周期重抢并在获租后实际注册/resume（`bootstrap/leader_services.py`，
+  `/api/health` scheduler 段区分 leader/standby/failed/won_but_unregistered），以及四类长期静默采集失败修复
+  （科创板成交量单位、恒等式判据改 VWAP 区间、thsdk 并发会话串行、可转债域显式 `unavailable`）。
+- 合并冲突按语义解决：`startup.py` 取选主的新生命周期，并把 P1a 的 `decision-hypothesis-expiry`
+  （交易日 18:40）**补进 leader 注册路径**，避免抽块时丢掉该任务；CHANGELOG 两侧记录均保留。
+- 集成后定向回归 144 passed（选主接手/重入、成交量单位、thsdk 锁、假设状态机与 API、迁移钉子）。
+- 说明：可转债域在通达信客户端不存在，作业落 `unavailable` 而非 failed；12-08/12-10 情绪序列断点属快照型接口不可回补，保持如实缺失。
+
 ### fix-四类长期静默采集失败：科创板成交量单位、恒等式判据、thsdk 并发会话、可转债域缺失（2026-12-12）
 
 生产只读审计（app_jobs 近 14 天）发现四类「接口 200 / 服务健康，但数据或校验没通过」的长期失败，
