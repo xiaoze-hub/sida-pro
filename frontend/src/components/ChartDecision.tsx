@@ -6,6 +6,7 @@ type Snapshot = { digest: string; symbol: string; days: number; instrument: 'sto
 type View = Snapshot & {
   proof: string; owner: string; revision: number; level: number; date: string; deadline: string
   prices: { close: number }; choice: string; registered: boolean
+  source: string
   previous: null | { date: string; level: number; close: number; choice: string; deadline: string; status: string; reason: string; changed: boolean; close_delta: number }
 }
 type Saved = View & { choice: string; registered: boolean }
@@ -65,6 +66,7 @@ export function ChartDecision({ owner, snapshot, draw }: { owner: string; snapsh
         {view ? (
           <>
             <span className="text-muted-foreground">{view.date} 收盘 <span className="tabular-nums text-foreground">{safeFixed(view.prices.close)}</span></span>
+            <span className="text-muted-foreground">来源 {view.source === 'unknown' ? '未声明' : view.source}</span>
             <span className="text-muted-foreground">{view.deadline} 收盘 &gt; <span className="tabular-nums text-foreground">{safeFixed(view.level)}</span> 为突破（非成交）</span>
           </>
         ) : <span className="text-muted-foreground">{state || '读取中'}</span>}

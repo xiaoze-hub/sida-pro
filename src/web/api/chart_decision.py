@@ -42,16 +42,16 @@ def _read(body: Chart, user: User) -> dict[str, Any]:
     except Exception:
         raise HTTPException(503, "行情暂不可用") from None
     try:
-        if (frame.get("is_index") is not False or frame.get("source") != "pg_klines_hypertable"
+        if (frame.get("is_index") is not False
                 or frame.get("symbol") != body.symbol or frame.get("market") != "CN"
                 or frame.get("interval") != "1d" or frame.get("days") != body.days):
             raise ValueError
         digest = compute_snapshot_digest(symbol=body.symbol, market="CN", instrument="stock", interval="1d",
-                                         bars=frame["klines"], source=frame["source"], today_bar=frame.get("today_bar"))
+                                         bars=frame["klines"], source=frame.get("source"), today_bar=frame.get("today_bar"))
         if digest != body.digest:
             raise ValueError
         return chart_decision.review(session.get_write_engine(), key=JWT_SECRET_KEY.encode(), uid=user.id, symbol=body.symbol,
-                                     digest=digest, bars=frame["klines"], proof=getattr(body, "proof", None),
+                                     digest=digest, bars=frame["klines"], source=str(frame.get("source") or "unknown"), proof=getattr(body, "proof", None),
                                      choice=getattr(body, "choice", None), revision=getattr(body, "revision", None))
     except journal.HypothesisError as exc:
         raise HTTPException(409, str(exc)) from None
