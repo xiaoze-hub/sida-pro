@@ -2225,12 +2225,14 @@ async def run_skill(
     cached = _hot_cache_get(cache_key)
     if cached is not None:
         # 命中: 仍然记账(配额照算), 但不打上游、不触发突增冻结
+        # 业务状态沿用写入时存下的判定(旧条目无该字段 → unknown, 不重新猜)
+        cached_quality = sdq.quality_from_cached(cached)
         _log_usage(
             db, ident.api_key_id, name, 200, 0,
             channel=ident.channel, user_id=ident.user_id, client_ip=ip,
+            data_status=cached_quality.status,
+            data_status_evidence=cached_quality.evidence,
         )
-        # 业务状态沿用写入时存下的判定(旧条目无该字段 → unknown, 不重新猜)
-        cached_quality = sdq.quality_from_cached(cached)
         _log_effectiveness(
             skill=name, quality=cached_quality, channel=ident.channel,
             api_key_id=ident.api_key_id, user_id=ident.user_id,
@@ -2259,6 +2261,7 @@ async def run_skill(
         _log_usage(
             db, ident.api_key_id, name, 500, duration_ms,
             channel=ident.channel, user_id=ident.user_id, client_ip=ip,
+            data_status=quality.status, data_status_evidence=quality.evidence,
         )
         _log_effectiveness(
             skill=name, quality=quality, channel=ident.channel,
@@ -2275,6 +2278,7 @@ async def run_skill(
     _log_usage(
         db, ident.api_key_id, name, 200, duration_ms,
         channel=ident.channel, user_id=ident.user_id, client_ip=ip,
+        data_status=quality.status, data_status_evidence=quality.evidence,
     )
     _log_effectiveness(
         skill=name, quality=quality, channel=ident.channel,
@@ -2328,6 +2332,8 @@ def _log_usage(
     channel: str = "api",
     user_id: str | None = None,
     client_ip: str | None = None,
+    data_status: str | None = None,
+    data_status_evidence: str | None = None,
 ) -> None:
     try:
         db.add(SkillUsage(
@@ -2339,6 +2345,9 @@ def _log_usage(
             user_id=user_id,
             # 落库前收口: 只存合法 IP 且长度受控(列宽 64), 其余统一 unknown
             client_ip=normalize_client_ip(client_ip),
+            # 2026-12-12 (P0b): 业务有效性落库; 历史行保持 NULL, 禁止按正文回填。
+            data_status=data_status,
+            data_status_evidence=(data_status_evidence or "")[:64] or None,
         ))
         db.commit()
     except Exception as e:  # noqa: BLE001

@@ -8,6 +8,7 @@ import HeaderBand from '@sida/biz-ui/components/workbench/HeaderBand'
 import { QuoteSymbolPicker } from '@/components/QuoteSymbolPicker'
 import { loadQuoteUniverse, preferredQuote, quotePath, rememberQuote } from '@/lib/quote-universe'
 import { CopilotCapsule } from '@/components/copilot/CopilotCapsule'
+import { MarketFactReadinessStrip } from '@/components/MarketFactReadinessBar'
 import { useCopilotBrief } from '@/hooks/useCopilotBrief'
 import { DisciplineCoolDownBanner } from '@/components/DisciplineCoolDownBanner'
 import { DefenseLineBanner } from '@/components/DefenseLineBanner'
@@ -648,6 +649,9 @@ export default function StockWorkbench() {
         back={back}
         symbolPicker={<QuoteSymbolPicker symbol={symbol} market={MARKET} type={type} defaultIndex={sp.get('default') === '1'} compact />}
       />
+
+      {/* 行情事实快照就绪（2026-12-12 P0b）：交易日/覆盖/可见时间/决策准入，一行 hairline */}
+      <MarketFactReadinessStrip className="mt-2" compact />
 
       {/* 市场退潮/冰点期冷静期警示条 (个股视图专属) */}
       {type === 'stock' ? <DisciplineCoolDownBanner /> : null}

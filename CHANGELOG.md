@@ -1,5 +1,29 @@
 ## [未发布]
 
+### feat-行情事实快照就绪、三层健康与决策降级（2026-12-12）
+
+- 新增 `src/core/market_fact_readiness.py`：把 `app_jobs` 收盘回执（`close:market|futures:<交易日>:<尝试>`）
+  与主库独立重算（当日 TQ 有效日K根数、宽度家数自洽、期指三品种完整）对齐后交给纯判定契约，
+  输出每类数据集的交易日/来源/口径/采集与首次可见时间/覆盖分子分母/修订号/披露与故障。
+  回执与重算不一致、或回执自报 partial/empty 一律 `unknown`；两融只有行值没有批次证据 → `no_batch_ledger`（不可用于决策）；
+  全市场 ETF 份额仅 dry-run 采集器 → `dataset_not_collected`；主力意图必须由 `get_main_intent` 现场逐笔证据判定。
+- 新增只读 API `GET /api/market-facts/readiness?purpose=...` 与 `GET /api/market-facts/health-layers`：
+  后台服务/数据/决策三层分开，`/api/health` 存活探针语义不变（决策层自带 `liveness_probe_unchanged`）。
+  `purpose` 显式列出必要依赖（market_overview=daily_k+breadth、derivatives=index_futures、leverage=margin+etf_shares），
+  未满足时返回阻塞项，不靠服务层健康掩盖数据缺口。
+- 数智参谋 system 提示注入「行情事实快照」硬块：不可用/缺失/未知/披露延迟的数据集禁止当作当日事实，
+  读取失败时显式写「未知」并要求说明数据未就绪，杜绝用昨日数据冒充今日。
+- 个股工作台 K 线区上方新增一行 hairline 就绪条（浅/深色与手机宽度真浏览器验证，无横向溢出）：
+  逐数据集显示状态与决策准入，悬停可看交易日/来源/口径/采集可见时间/修订/覆盖口径。
+- 迁移 **260** `fact_observation_columns`：`skill_usage.data_status/data_status_evidence`、
+  `llm_usage.task/reason` 及两条索引；历史行保持 NULL，不按正文回填。网关用量行与 LLM 用量行写入新列。
+- 测试：适配器 15 例（一致/回执与重算不符/部分覆盖/无回执/失败回执/修订与时间线/期指/两融/ETF/提示块/三层），
+  API 4 例（未登录 401、形状与诚实降级、非法 purpose 422、三层健康），观测列 2 例；
+  隔离 PG（pg_virtualenv）验证迁移 260 应用/幂等/回退/重应用，回退后旧列路径仍可读写。
+- 真实上游样本抽查（腾讯/东财可达链路，4 次真实 handler 调用）发现并修掉一处「默认猜成功」：
+  `get_stock_quote` 取不到数据时开头是「未能获取 … 口径：取不到」，原标记表漏词被判 `ok`；
+  补 `未能获取/取不到/无法获取` 后复测为 `no_data`，并加进回归用例。
+
 ### feat-行情事实可用性纯判定契约与网关业务有效性埋点（2026-12-12）
 
 - 新增 `src/core/market_readiness_contract.py`：按用途显式列出必要行情依赖，逐项核验目标交易日、

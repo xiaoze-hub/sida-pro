@@ -299,6 +299,8 @@ class AIClient:
                     latency_ms=int(latency_ms),
                     user_id=_ctx.get("user_id"),
                     run_id=_ctx.get("run_id"),
+                    task=_ctx.get("task"),
+                    reason=_ctx.get("reason"),
                 ))
                 db.commit()
             finally:

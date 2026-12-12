@@ -171,6 +171,9 @@ def test_classify_no_data_markers_come_from_real_handler_text():
         "北向资金查询失败: 无结果",
         "[数据源: thsdk] 暂无实时资讯数据(可能非交易时段或数据源未就绪)。",
         "无数据，不伪造。",
+        # 2026-12-12 真实上游抽查: get_stock_quote 取不到时的真实措辞(腾讯可达、行情为空),
+        # 修复前被判成 ok —— 这是「默认猜成功」的反例，必须钉住。
+        "未能获取 CN:600519 的行情数据。 口径：取不到（库无新鲜快照 / 实时源不可用）",
     ):
         q = sdq.classify_result(text)
         assert q.status == sdq.STATUS_NO_DATA, text

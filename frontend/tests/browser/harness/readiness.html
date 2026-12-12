@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>market-fact-readiness harness</title>
+    <style>
+      html, body { margin: 0; padding: 0; }
+      body { background: hsl(var(--background)); color: hsl(var(--foreground)); }
+      .page { padding: 16px; }
+      .stack { display: grid; gap: 12px; max-width: 1100px; }
+      .label { font-size: 12px; opacity: .7; margin: 8px 0 4px; }
+      @media (max-width: 480px) { .page { padding: 8px; } }
+    </style>
+  </head>
+  <body>
+    <div class="page">
+      <div class="stack" id="root"></div>
+    </div>
+    <script type="module" src="./readiness.tsx"></script>
+  </body>
+</html>

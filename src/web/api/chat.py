@@ -1010,6 +1010,21 @@ async def _build_ai_messages(
     except Exception as e:  # noqa: BLE001
         logger.warning("[chat] 时间锚注入失败(静默降级): %s", e)
 
+    # 行情事实快照就绪（2026-12-12 P0b）：把「哪个数据集可用于决策」写进系统提示，
+    # 数据不可用时模型必须明说「数据未就绪」，禁止补数/用昨日冒充今日。
+    # 读取失败也要显式告知不可用，不能静默跳过（否则模型会自由发挥）。
+    try:
+        from src.core.market_fact_readiness import prompt_block
+        from src.core.trade_phase import cn_now
+
+        system_content += "\n\n" + prompt_block(db, as_of=cn_now())
+    except Exception as e:  # noqa: BLE001
+        logger.warning("[chat] 行情事实快照注入失败: %s", e)
+        system_content += (
+            "\n\n--- 行情事实快照 ---\n- 状态: 读取失败（未知）\n"
+            "- 判断纪律: 本轮不得声称任何行情数据为当日完整数据；涉及数据时效时必须说明「数据未就绪」。"
+        )
+
     # 绑定股票提示
     if conv.stock_symbol and conv.stock_market:
         system_content += f"\n\n当前对话关联股票：{conv.stock_market}:{conv.stock_symbol}"
