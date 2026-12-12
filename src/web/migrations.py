@@ -7994,6 +7994,259 @@ CREATE TABLE signal_lifecycle_event (
         ), {"k": kind})
 
 
+def _m268_trade_journal_consent(conn: Connection) -> None:
+    """P3a 个人行为实验室：交割单授权台账（自愿 · 可撤销 · 逐版本留痕）。
+
+    授权是**导入与分析的唯一前提**：没有 `revoked_at IS NULL` 的现行授权，导入、
+    逐笔授权、跑实验室一律拒绝（fail-closed），不是「默认允许」。
+    只存授权文本快照、来源与哈希后的请求指纹，**不存明文 IP / UA**；撤销后原行
+    保留（`revoked_at`），用于证明「曾授权、何时撤销」，撤销本身会清掉逐笔明细。
+    """
+    if not _has_table(conn, "trade_journal_consent"):
+        pk = "SERIAL PRIMARY KEY" if _dialect_is_pg(conn) else "INTEGER PRIMARY KEY AUTOINCREMENT"
+        conn.execute(text(f"""
+CREATE TABLE trade_journal_consent (
+  id {pk},
+  user_id VARCHAR(36) NOT NULL,
+  consent_version VARCHAR(16) NOT NULL,
+  scope VARCHAR(32) NOT NULL DEFAULT 'behavior_lab',
+  consent_text TEXT NOT NULL DEFAULT '',
+  source VARCHAR(16) NOT NULL DEFAULT 'web',
+  ip_hash VARCHAR(64) NOT NULL DEFAULT '',
+  ua_hash VARCHAR(64) NOT NULL DEFAULT '',
+  granted_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  revoked_at TIMESTAMP,
+  revoke_reason VARCHAR(200) NOT NULL DEFAULT '',
+  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+)
+"""))
+    conn.execute(text(
+        "CREATE INDEX IF NOT EXISTS ix_trade_journal_consent_user "
+        "ON trade_journal_consent(user_id, granted_at DESC)"
+    ))
+
+
+def _m269_trade_journal_import(conn: Connection) -> None:
+    """P3a：一次交割单导入批次（先暂存、逐笔授权，才对分析可见）。
+
+    `status` 语义：`staged`（已解析、未授权，逐笔明细存在但 `authorized=0`）
+    → `authorized`（用户逐笔确认后可用）→ `revoked`（撤销，明细被删、只留计数与哈希）。
+    同一用户同一文件内容（sha256）只登记一次：重复上传返回原批次，不重复堆行。
+    """
+    if not _has_table(conn, "trade_journal_import"):
+        pk = "SERIAL PRIMARY KEY" if _dialect_is_pg(conn) else "INTEGER PRIMARY KEY AUTOINCREMENT"
+        conn.execute(text(f"""
+CREATE TABLE trade_journal_import (
+  id {pk},
+  user_id VARCHAR(36) NOT NULL,
+  consent_id INTEGER,
+  file_sha256 VARCHAR(64) NOT NULL,
+  format VARCHAR(24) NOT NULL DEFAULT 'unknown',
+  source_kind VARCHAR(16) NOT NULL DEFAULT 'upload',
+  filename_masked VARCHAR(128) NOT NULL DEFAULT '',
+  trade_rows INTEGER NOT NULL DEFAULT 0,
+  authorized_rows INTEGER NOT NULL DEFAULT 0,
+  excluded_rows INTEGER NOT NULL DEFAULT 0,
+  date_start VARCHAR(10),
+  date_end VARCHAR(10),
+  status VARCHAR(16) NOT NULL DEFAULT 'staged',
+  note TEXT NOT NULL DEFAULT '',
+  authorized_at TIMESTAMP,
+  revoked_at TIMESTAMP,
+  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+)
+"""))
+    conn.execute(text(
+        "CREATE UNIQUE INDEX IF NOT EXISTS ux_trade_journal_import_user_sha "
+        "ON trade_journal_import(user_id, file_sha256)"
+    ))
+    conn.execute(text(
+        "CREATE INDEX IF NOT EXISTS ix_trade_journal_import_user "
+        "ON trade_journal_import(user_id, created_at DESC)"
+    ))
+
+
+def _m270_trade_journal_trade(conn: Connection) -> None:
+    """P3a：逐笔成交流水（`authorized=0` 即「已暂存但用户没授权」，任何分析都不读）。
+
+    `seq` 是批次内稳定序号（解析顺序），供前端逐笔勾选；`dedupe_key` 由
+    (日期|时间|代码|方向|数量|价格) 归一化后哈希，同一批次内重复行只留一条。
+    撤销批次 = 物理删除本表该批次行（最小留存），不保留任何成交流水副本。
+    """
+    if not _has_table(conn, "trade_journal_trade"):
+        pk = "SERIAL PRIMARY KEY" if _dialect_is_pg(conn) else "INTEGER PRIMARY KEY AUTOINCREMENT"
+        conn.execute(text(f"""
+CREATE TABLE trade_journal_trade (
+  id {pk},
+  import_id INTEGER NOT NULL,
+  user_id VARCHAR(36) NOT NULL,
+  seq INTEGER NOT NULL,
+  trade_date VARCHAR(10) NOT NULL,
+  trade_time VARCHAR(8) NOT NULL DEFAULT '',
+  symbol VARCHAR(16) NOT NULL,
+  name VARCHAR(64) NOT NULL DEFAULT '',
+  side VARCHAR(8) NOT NULL,
+  quantity DOUBLE PRECISION NOT NULL,
+  price DOUBLE PRECISION NOT NULL,
+  amount DOUBLE PRECISION,
+  fee DOUBLE PRECISION NOT NULL DEFAULT 0,
+  market VARCHAR(16) NOT NULL DEFAULT 'china_a',
+  authorized INTEGER NOT NULL DEFAULT 0,
+  excluded INTEGER NOT NULL DEFAULT 0,
+  dedupe_key VARCHAR(64) NOT NULL,
+  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+)
+"""))
+    conn.execute(text(
+        "CREATE UNIQUE INDEX IF NOT EXISTS ux_trade_journal_trade_dedupe "
+        "ON trade_journal_trade(import_id, dedupe_key)"
+    ))
+    conn.execute(text(
+        "CREATE INDEX IF NOT EXISTS ix_trade_journal_trade_import "
+        "ON trade_journal_trade(import_id, seq)"
+    ))
+    conn.execute(text(
+        "CREATE INDEX IF NOT EXISTS ix_trade_journal_trade_user_day "
+        "ON trade_journal_trade(user_id, trade_date)"
+    ))
+
+
+def _m271_behavior_lab_plan(conn: Connection) -> None:
+    """P3a：**事前**计划（反事实复盘与「计划外交易」的唯一依据）。
+
+    只在成交前登记才有意义：`valid_from`/`valid_to` 是计划有效期，`stop_loss` 是
+    防守位，`max_chase_pct` 是允许的最高追高幅度（相对前收），`max_hold_days` 是
+    计划持有上限。事后补登记的计划会被 `declared_at` 与成交日对比后显式标注
+    「事后登记，不能作为事前规则」，不静默当成事前证据。
+    """
+    if not _has_table(conn, "behavior_lab_plan"):
+        pk = "SERIAL PRIMARY KEY" if _dialect_is_pg(conn) else "INTEGER PRIMARY KEY AUTOINCREMENT"
+        conn.execute(text(f"""
+CREATE TABLE behavior_lab_plan (
+  id {pk},
+  user_id VARCHAR(36) NOT NULL,
+  symbol VARCHAR(16) NOT NULL,
+  name VARCHAR(64) NOT NULL DEFAULT '',
+  plan_kind VARCHAR(8) NOT NULL DEFAULT 'buy',
+  entry_low DOUBLE PRECISION,
+  entry_high DOUBLE PRECISION,
+  stop_loss DOUBLE PRECISION,
+  target_price DOUBLE PRECISION,
+  max_hold_days INTEGER,
+  max_chase_pct DOUBLE PRECISION,
+  position_pct DOUBLE PRECISION,
+  valid_from VARCHAR(10) NOT NULL,
+  valid_to VARCHAR(10) NOT NULL,
+  note TEXT NOT NULL DEFAULT '',
+  status VARCHAR(16) NOT NULL DEFAULT 'active',
+  declared_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  cancelled_at TIMESTAMP,
+  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+)
+"""))
+    conn.execute(text(
+        "CREATE INDEX IF NOT EXISTS ix_behavior_lab_plan_user_symbol "
+        "ON behavior_lab_plan(user_id, symbol, valid_from)"
+    ))
+
+
+def _m272_behavior_lab_run(conn: Connection) -> None:
+    """P3a：一次行为实验室计算（按「授权明细集合 + 参数」哈希去重，可重跑）。"""
+    if not _has_table(conn, "behavior_lab_run"):
+        pk = "SERIAL PRIMARY KEY" if _dialect_is_pg(conn) else "INTEGER PRIMARY KEY AUTOINCREMENT"
+        conn.execute(text(f"""
+CREATE TABLE behavior_lab_run (
+  id {pk},
+  user_id VARCHAR(36) NOT NULL,
+  import_id INTEGER NOT NULL,
+  run_key VARCHAR(64) NOT NULL,
+  as_of VARCHAR(10) NOT NULL,
+  environment_version VARCHAR(24) NOT NULL DEFAULT '',
+  params_hash VARCHAR(64) NOT NULL DEFAULT '',
+  trades_used INTEGER NOT NULL DEFAULT 0,
+  roundtrips INTEGER NOT NULL DEFAULT 0,
+  env_known INTEGER NOT NULL DEFAULT 0,
+  env_unknown INTEGER NOT NULL DEFAULT 0,
+  findings_count INTEGER NOT NULL DEFAULT 0,
+  reminders_count INTEGER NOT NULL DEFAULT 0,
+  profile_json TEXT NOT NULL DEFAULT '{{}}',
+  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+)
+"""))
+    conn.execute(text(
+        "CREATE UNIQUE INDEX IF NOT EXISTS ux_behavior_lab_run_key "
+        "ON behavior_lab_run(user_id, run_key)"
+    ))
+    conn.execute(text(
+        "CREATE INDEX IF NOT EXISTS ix_behavior_lab_run_user "
+        "ON behavior_lab_run(user_id, created_at DESC)"
+    ))
+
+
+def _m273_behavior_lab_finding(conn: Connection) -> None:
+    """P3a：行为结论（维度 × 环境一行），带证据等级与样本量。
+
+    `evidence_grade` 只表达**证据强度**（insufficient/weak/adequate/strong），
+    不表达建议；样本不足的行照存，读取端必须显示「样本不足」而不是给数字。
+    """
+    if not _has_table(conn, "behavior_lab_finding"):
+        pk = "SERIAL PRIMARY KEY" if _dialect_is_pg(conn) else "INTEGER PRIMARY KEY AUTOINCREMENT"
+        conn.execute(text(f"""
+CREATE TABLE behavior_lab_finding (
+  id {pk},
+  run_id INTEGER NOT NULL,
+  user_id VARCHAR(36) NOT NULL,
+  dimension VARCHAR(32) NOT NULL,
+  environment VARCHAR(24) NOT NULL DEFAULT 'all',
+  severity VARCHAR(16) NOT NULL DEFAULT 'info',
+  evidence_grade VARCHAR(16) NOT NULL DEFAULT 'insufficient',
+  sample_size INTEGER NOT NULL DEFAULT 0,
+  effect DOUBLE PRECISION,
+  statement TEXT NOT NULL DEFAULT '',
+  evidence_json TEXT NOT NULL DEFAULT '{{}}',
+  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+)
+"""))
+    conn.execute(text(
+        "CREATE UNIQUE INDEX IF NOT EXISTS ux_behavior_lab_finding_key "
+        "ON behavior_lab_finding(run_id, dimension, environment)"
+    ))
+    conn.execute(text(
+        "CREATE INDEX IF NOT EXISTS ix_behavior_lab_finding_run "
+        "ON behavior_lab_finding(run_id, dimension)"
+    ))
+
+
+def _m274_behavior_lab_reminder(conn: Connection) -> None:
+    """P3a：行为提醒（只有证据达标才生成；`reminder_key` 稳定，跨次运行不重复刷屏）。"""
+    if not _has_table(conn, "behavior_lab_reminder"):
+        pk = "SERIAL PRIMARY KEY" if _dialect_is_pg(conn) else "INTEGER PRIMARY KEY AUTOINCREMENT"
+        conn.execute(text(f"""
+CREATE TABLE behavior_lab_reminder (
+  id {pk},
+  run_id INTEGER NOT NULL,
+  finding_id INTEGER,
+  user_id VARCHAR(36) NOT NULL,
+  reminder_key VARCHAR(64) NOT NULL,
+  dimension VARCHAR(32) NOT NULL,
+  environment VARCHAR(24) NOT NULL DEFAULT 'all',
+  text TEXT NOT NULL,
+  evidence_grade VARCHAR(16) NOT NULL DEFAULT 'adequate',
+  sample_size INTEGER NOT NULL DEFAULT 0,
+  acknowledged_at TIMESTAMP,
+  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+)
+"""))
+    conn.execute(text(
+        "CREATE UNIQUE INDEX IF NOT EXISTS ux_behavior_lab_reminder_key "
+        "ON behavior_lab_reminder(user_id, reminder_key)"
+    ))
+    conn.execute(text(
+        "CREATE INDEX IF NOT EXISTS ix_behavior_lab_reminder_user "
+        "ON behavior_lab_reminder(user_id, created_at DESC)"
+    ))
+
+
 def _m260_fact_observation_columns(conn: Connection) -> None:
     """行情/网关观测列（2026-12-12, P0b）。
 
@@ -8647,6 +8900,15 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(265, "signal_governance_metric", _m265_signal_governance_metric),
     Migration(266, "signal_shadow_run", _m266_signal_shadow_run),
     Migration(267, "signal_lifecycle", _m267_signal_lifecycle),
+    # P3a 个人行为实验室：交割单授权(268) / 导入批次(269) / 逐笔流水(270) /
+    # 事前计划(271) / 计算批次(272) / 行为结论(273) / 提醒(274)。
+    Migration(268, "trade_journal_consent", _m268_trade_journal_consent),
+    Migration(269, "trade_journal_import", _m269_trade_journal_import),
+    Migration(270, "trade_journal_trade", _m270_trade_journal_trade),
+    Migration(271, "behavior_lab_plan", _m271_behavior_lab_plan),
+    Migration(272, "behavior_lab_run", _m272_behavior_lab_run),
+    Migration(273, "behavior_lab_finding", _m273_behavior_lab_finding),
+    Migration(274, "behavior_lab_reminder", _m274_behavior_lab_reminder),
 )
 
 
