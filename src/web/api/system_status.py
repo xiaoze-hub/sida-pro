@@ -23,7 +23,8 @@ router = APIRouter()
 
 def _state(value: str | None) -> str:
     return {"ok": "ok", "connected": "ok", "down": "fail", "fail": "fail",
-            "degraded": "slow", "slow": "slow", "disabled": "disabled"}.get(value or "", "unknown")
+            "degraded": "slow", "slow": "slow", "disabled": "disabled",
+            "standby": "standby"}.get(value or "", "unknown")
 
 
 def build_status_snapshot(payload: dict[str, Any], sources: list[dict[str, Any]],
@@ -46,11 +47,22 @@ def build_status_snapshot(payload: dict[str, Any], sources: list[dict[str, Any]]
         state = _state(value.get("status"))
         connected = state == "ok"
         detail = {"ok": "最近探测连通", "fail": "最近探测未连通", "slow": "服务降级或部分异常",
-                  "disabled": "当前未启用", "unknown": "未取得检测结果"}[state]
+                  "disabled": "当前未启用", "standby": "本进程待命(不执行定时任务)",
+                  "unknown": "未取得检测结果"}[state]
         if key == "database" and value.get("dialect"):
             detail = str(value["dialect"]) + " · " + detail
         if key == "scheduler" and value.get("leader_state") == "standby":
-            state, connected, detail = "standby", False, "当前进程待命；未验证主调度进程"
+            owner = value.get("leader_owner") or "unknown"
+            retry = "on" if value.get("standby_retry") else "off"
+            state, connected, detail = (
+                "standby", False,
+                f"当前进程待命(不跑定时任务); 租约持有者={owner}, 重抢线程={retry}",
+            )
+        if key == "scheduler" and value.get("leader_state") == "won_but_unregistered":
+            state, connected = "fail", False
+            detail = "抢到选主租约但 leader 服务未注册: " + str(
+                value.get("note") or "原因未知"
+            )
         if key == "scheduler" and isinstance(value.get("running"), int) and state == "ok":
             detail = f"{value['running']} 个调度器运行中"
         if key == "forecast_engine":

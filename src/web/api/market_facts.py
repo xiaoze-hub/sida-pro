@@ -42,12 +42,21 @@ def _service_layer(db: Session) -> dict[str, Any]:
         checks["database"] = {"status": "down", "error": type(exc).__name__}
 
     try:
-        from src.core.scheduler_leader import leader_state
+        from src.core.scheduler_leader import leader_state, leader_state_detail
 
         state = leader_state()
+        detail = leader_state_detail()
+        # 2026-12-12 P0 补: standby(本进程不跑调度)不是 ok; leader 才算 ok;
+        # 抢到租约但服务没注册(won_but_unregistered)与 fail-closed 一律 down。
         checks["scheduler_leader"] = {
-            "status": "ok" if state in ("leader", "standby") else "down",
+            "status": "ok" if state == "leader" else ("standby" if state == "standby" else "down"),
             "state": state,
+            "worker": detail.get("worker_id"),
+            "leader_owner": detail.get("leader_owner"),
+            "services_registered": detail.get("services_registered"),
+            "standby_retry": detail.get("standby_retry"),
+            "takeover_sla_seconds": detail.get("takeover_sla_seconds"),
+            "error": detail.get("error"),
         }
     except Exception as exc:  # noqa: BLE001
         checks["scheduler_leader"] = {"status": "down", "error": type(exc).__name__}

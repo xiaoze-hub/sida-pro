@@ -1,5 +1,19 @@
 ## [未发布]
 
+### fix-选主状态如实上报：standby 不再报 ok，新增 won_but_unregistered（2026-12-12）
+
+- `/api/health` 的 scheduler 段改为逐状态投影（新增纯函数 `build_scheduler_component`）：
+  `leader`+调度器在跑→`ok`；`standby`→`status="standby"`（本进程确实不跑定时任务，不再是
+  旧实现的 `ok`+一句 note）；`failed`/`init`/`won_but_unregistered`→`down` 并翻 overall；
+  `leader` 但调度器没全起来→`degraded` 并翻 overall。同时回显 `leader_owner`、
+  `services_registered`、`standby_retry`、`takeover_sla_seconds`。
+- `leader_state()` 语义扩展到五态（`init/leader/standby/failed/won_but_unregistered`），
+  新增 `leader_state_detail()` 供接口消费；`/api/market-facts/health-layers` 的
+  `scheduler_leader` 检查：`leader→ok`、`standby→standby`（服务层 degraded，不阻塞决策）、
+  其它→`down`；`/api/system/status` 增加 `standby` 节点态与未注册的显式失败文案。
+- Prometheus 组件指标仍只在能判定的状态打点（`standby` 不打 0，避免误触
+  `SidaSchedulerLeaderDown`）。
+
 ### fix-调度器选主缺口：standby 周期重抢租约并在 leader 退出后真正接手（2026-12-12）
 
 - 真实缺陷（12-11 两个 cron 静默跳过的根因）：`scheduler_leader.try_acquire` 只在进程启动后
