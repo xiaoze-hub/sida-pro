@@ -1,5 +1,17 @@
 ## [未发布]
 
+### fix-工作台就绪条取数路径重复 /api 前缀致生产 404（2026-12-12）
+
+- 生产实测发现：v0.11.69 工作台图表上方的行情事实就绪条恒显示「数据就绪状态读取失败（未知）」。
+  根因是 `useMarketFactReadiness` 传 `/api/market-facts/readiness`，而 `fetchAPI` 自身会拼
+  `API_BASE='/api'`（`frontend/packages/api/src/client.ts`），真实请求变成
+  `/api/api/market-facts/readiness` → 404（服务端访问日志 20:06:30 起多条，ua 为本机 Chrome）。
+- 修正为相对 `/api` 的路径 `/market-facts/readiness?purpose=...`；新增
+  `frontend/src/hooks/__tests__/useMarketFactReadiness.test.tsx` 两例：① 全局只允许一次 `/api` 前缀；
+  ② `purpose` 必须透传。反例（换回旧路径）实测 2 failed，修复后 2 passed。
+- 后端一侧无缺陷，生产复验：带用户凭据 200（owner/member 四账号同值），匿名 401，POST 403（只读），
+  12-11 日K 5579/5579、宽度 5578 家自洽、期指 IH/IC/IM 3/3，`market_overview` 决策准入 allowed。
+
 ### release-v0.11.69（2026-12-12 行情事实就绪 · 发布门禁）
 
 - P0 阶段整体发布：交易所时区收盘对账（12-11 日K/宽度/期指失约根因与自动恢复）、
