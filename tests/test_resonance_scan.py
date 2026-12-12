@@ -93,7 +93,16 @@ def test_scan_upserts_and_is_idempotent(monkeypatch):
         },
     )
 
+    from src.web.migrations import _m175_decision_log, _m261_decision_hypothesis_journal
+    from src.core.decision_hypothesis import get_timeline
+    with eng.begin() as conn:
+        _m175_decision_log(conn)
+        _m261_decision_hypothesis_journal(conn)
+    monkeypatch.setattr(dbs, "get_write_engine", lambda: eng)
     out = rs.scan()
+    first = get_timeline(eng, key=f"resonance3|600519|{out['trade_date']}")["events"][0]
+    assert first["binding_state"] == "complete" and first["run_id"] == out["run_id"]
+    assert first["pool_version"] == out["pool_version"] and first["visible_state"] == "exact"
     assert out["ok"] is True and out["scanned"] == 2 and out["resonance"] == 1 and out["near"] == 1
     rs.scan()  # 幂等重扫
     with eng.begin() as conn:

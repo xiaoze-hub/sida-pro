@@ -77,6 +77,10 @@ def record_signal(
     context: dict[str, Any] | None = None,
     source: str = "",
     regime: str | None = None,
+    visible_at: Any = None,
+    algorithm: str = "decision_log.record_signal/v1",
+    run_id: str = "",
+    pool_version: str = "",
 ) -> dict[str, Any]:
     """记录一个信号(幂等: 同 kind+symbol+trade_date 走 UPDATE, 不堆行)。
 
@@ -85,6 +89,10 @@ def record_signal(
     `regime`(可选, 2026-10-10 A 决策提胜率): 信号产生时的情绪周期态(规范 key,
     见 `src.core.market_regime`)。落库供**按 regime 分桶统计命中率**; 缺省 None →
     分桶归入 'unknown'。二次写入未给 regime 时保留原值(不抹成 NULL)。
+
+    P1a(2026-12-12): 写完最新态后**旁路**追加首次/修订证据(假设日志, 迁移 261)。
+    证据写入失败只 warn, 不影响信号主流程; 老库未跑迁移时自动跳过。
+    `visible_at` 仅采信调用方实际观察时间；缺失一律标 unknown。
     """
     day = trade_date or _today_cst()
     sym = str(symbol or "").strip()
@@ -93,40 +101,36 @@ def record_signal(
         raise ValueError("signal_kind 与 symbol 都必填")
     ctx = json.dumps(context or {}, ensure_ascii=False, separators=(",", ":"))[:4000]
     reg = _norm_regime(regime)
-    # 兼容老库(未跑 v184): 表无 regime 列时**不写 regime**(不炸), 待迁移后自然生效。
-    if reg is not None and _has_regime_column(engine):
-        with engine.begin() as conn:
-            conn.execute(
-                text(
-                    """
-INSERT INTO decision_log (signal_kind, symbol, trade_date, price_at_signal, context_json, source, regime)
-VALUES (:kind, :symbol, :day, :price, :ctx, :source, :regime)
+    from src.core.decision_hypothesis import has_journal_tables, observe_signal
+
+    with_regime = reg is not None and _has_regime_column(engine)
+    journal = has_journal_tables(engine)
+    extra_col = ", regime" if with_regime else ""
+    extra_val = ", :regime" if with_regime else ""
+    extra_set = ", regime = COALESCE(excluded.regime, decision_log.regime)" if with_regime else ""
+    with engine.begin() as conn:
+        # 同一事务内留痕，确保并发修订的顺序与最新态一致；旁路异常只回滚保存点。
+        log_id = conn.execute(text(f"""
+INSERT INTO decision_log (signal_kind, symbol, trade_date, price_at_signal, context_json, source{extra_col})
+VALUES (:kind, :symbol, :day, :price, :ctx, :source{extra_val})
 ON CONFLICT (signal_kind, symbol, trade_date) DO UPDATE SET
   price_at_signal = COALESCE(excluded.price_at_signal, decision_log.price_at_signal),
   context_json = excluded.context_json,
-  source = excluded.source,
-  regime = COALESCE(excluded.regime, decision_log.regime)
-"""
-                ),
-                {"kind": kind, "symbol": sym, "day": day, "price": price, "ctx": ctx,
-                 "source": source, "regime": reg},
-            )
-    else:
-        with engine.begin() as conn:
-            conn.execute(
-                text(
-                    """
-INSERT INTO decision_log (signal_kind, symbol, trade_date, price_at_signal, context_json, source)
-VALUES (:kind, :symbol, :day, :price, :ctx, :source)
-ON CONFLICT (signal_kind, symbol, trade_date) DO UPDATE SET
-  price_at_signal = COALESCE(excluded.price_at_signal, decision_log.price_at_signal),
-  context_json = excluded.context_json,
-  source = excluded.source
-"""
-                ),
-                {"kind": kind, "symbol": sym, "day": day, "price": price, "ctx": ctx,
-                 "source": source},
-            )
+  source = excluded.source{extra_set}
+RETURNING id
+"""), {"kind": kind, "symbol": sym, "day": day, "price": price, "ctx": ctx,
+       "source": source, "regime": reg}).scalar_one()
+        if journal:
+            try:
+                with conn.begin_nested():
+                    observe_signal(
+                        engine, connection=conn, decision_log_id=log_id, signal_kind=kind,
+                        symbol=sym, trade_date=day, source=source, context=context, price=price,
+                        regime=reg, visible_at=visible_at, algorithm=algorithm, run_id=run_id,
+                        pool_version=pool_version,
+                    )
+            except Exception as exc:
+                logger.warning("决策信号证据写入失败: %s", type(exc).__name__)
     return {"signal_kind": kind, "symbol": sym, "trade_date": day, "price": price, "regime": reg}
 
 

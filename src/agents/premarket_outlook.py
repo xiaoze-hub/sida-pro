@@ -1753,6 +1753,20 @@ class PremarketOutlookAgent(BaseAgent):
                 )
                 # 只有**真的写入了计分行**才算 saved; 追加的审计版本单列 version_appended;
                 # 「被拒/幂等/并发」都不是成功, 不能像旧代码那样一律当 saved 报出去。
+                if horizon == 1 and res.written and ok and trace_id_run and stock.market.value == "CN":
+                    # 只绑定已保存正文和同运行的 T+1 版本，不把后续重跑覆盖为首次成绩。
+                    try:
+                        from src.core.decision_hypothesis import observe_premarket
+                        from src.db.session import get_write_engine
+
+                        observe_premarket(
+                            get_write_engine(), symbol=symbol, day=analysis_date,
+                            suggestion=sug, run_id=trace_id_run, user_id=owner_id,
+                            completed_at=save_result.report_completed_at,
+                            candidates=[f"{s.market.value}:{s.symbol}" for s in context.watchlist],
+                        )
+                    except Exception as exc:
+                        logger.warning("盘前假设留痕失败: %s", type(exc).__name__)
                 if res.scored:
                     counters["outcome_saved"] += 1
                 elif res.written:

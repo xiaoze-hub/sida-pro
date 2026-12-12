@@ -24,6 +24,11 @@ logger = logging.getLogger(__name__)
 router = APIRouter(tags=["decisions"])
 router.include_router(research_router)
 
+# P1a(2026-12-12): 决策假设 + 只追加证据时间线。路由 `/hypotheses*`，与既有账本端点同前缀。
+from src.web.api.decision_hypotheses import router as _hypothesis_router  # noqa: E402
+
+router.include_router(_hypothesis_router)
+
 
 @router.get("/stats")
 def decisions_stats(

@@ -282,6 +282,11 @@ def scan(limit: int | None = None, *, trade_date: str | None = None, on_progress
     pool = [c for c, _ in pairs]
     if limit:
         pool = pool[: int(limit)]
+    from uuid import uuid4
+    from src.core.decision_hypothesis import pool_fingerprint
+
+    run_id = uuid4().hex
+    pool_version = pool_fingerprint(pool)
     report(0.1, f"股票池 {len(pool)} 只")
 
     report(0.12, "拉日K")
@@ -406,6 +411,10 @@ def scan(limit: int | None = None, *, trade_date: str | None = None, on_progress
         payload = [
             {
                 "signal_kind": "resonance3",
+                "visible_at": r["created_at"],  # 扫描器实际生成时刻，不回填成历史交易日
+                "algorithm": "resonance_scan.v1",
+                "run_id": run_id,
+                "pool_version": pool_version,
                 "symbol": r["symbol"],
                 "trade_date": r["trade_date"],
                 "price": r.get("close"),
@@ -414,6 +423,8 @@ def scan(limit: int | None = None, *, trade_date: str | None = None, on_progress
                     **{k: r.get(k) for k in ("trend", "activity", "level", "fund_net", "hits", "near")},
                     # 完整性标注: complete=False 时该信号来自"部分失败"的扫描, 命中/口径不完整
                     "scan_complete": complete,
+                    "bar_date": bars_by[_tdx_code(r["symbol"])][-1].get("date")
+                    if bars_by.get(_tdx_code(r["symbol"])) else None,
                     "regime": regime,
                 },
             }
@@ -436,6 +447,8 @@ def scan(limit: int | None = None, *, trade_date: str | None = None, on_progress
         "near": n_near,
         "inserted": inserted,
         "logged": n_logged,
+        "run_id": run_id,
+        "pool_version": pool_version,
         # 分片健康度 + 完整性契约: 返回体**永远**带 chunks_failed/chunks_total/complete,
         # 个别片失败(chunks_failed>0 ⇒ complete=False)上游可见、不静默。
         "chunks_failed": daily_failed,
