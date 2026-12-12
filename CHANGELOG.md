@@ -1,5 +1,43 @@
 ## [未发布]
 
+### feat-P2a 同池量化对照：现有信号按同日同池等额同期基准算增量（2026-12-13）
+
+裸胜率会被大盘 β 整体抬/压（牛市人人 70%、熊市人人 20%），看不出信号本身有没有 α。新增
+`src/core/signal_baseline.py`，把 `decision_log` 现有各类信号与「**同日 · 同池 · 等额（等权）· 同期**」
+基准**逐日配对**，只报增量：
+
+- **同日**：基准只取信号所在交易日；**同池**：`klines` 前复权 A 股，与信号侧同一套过滤（缺第 n 根 K 线、
+  跨度护栏、涨跌停不可成交同规则剔除）；**同额**：每只 1 份名义金额；**每个交易日一票**（先日均，
+  再日间等权平均），某天信号多不会把结论压成那一天的结论；**同期**：同一持有期 1/3/5 个**可用** K 线。
+- **两种口径分开报**：`gross` = 信号日收盘 → 第 n 根收盘（与既有账本 `ret_tn` 同口径）；`exec` =
+  **次日开盘**买入、卖出根 `max(n,2)` 收盘卖出，扣往返成本（滑点 5bp×2 + 佣金 2.5bp×2 + 卖出印花税 5bp = 20bp，
+  可配）；**n=1 因 A 股 T+1（当日买入不能当日卖出）顺延到买入次一交易日收盘**（与 gross 不同根，分别展示，
+  不合并成一个「超额」）；一字涨停买不进 / 一字跌停卖不出**只从 exec 剔除**并在页面单列，`gross` 保留标注。
+- **不确定性按交易日聚类**：日配对差做 bootstrap（1000 次，种子按 kind/cohort/horizon/as_of 稳定派生），
+  取 2.5%/97.5% 分位；**不按样本条数算标准误**（同一天几十只票共享同一波冲击，会把 n 虚高几十倍）。
+  信号行 < 30 或配对交易日 < 20 → 全部指标 None + 「样本不足」，不给半成品数字。
+- **最大不利波动（MAE）**：期内最低价相对买入价；与基准同日同口径配对。
+- **严格可见性 + 历史未验证隔离**：`verified`（`decision_hypothesis` 首次可见不晚于信号日）/
+  `recorded_same_day`（账本同日留痕但可见时刻未证）/ `unverified`（历史，归属或时点不可证）三档
+  **分行存储、永不合并**；主结论只认 verified，另外两档在页面标「隔离参考」。
+- **环境分层**：`regime`（账本情绪周期）× `env`（上证 20 日均线位置+斜率，`index_daily`），各层重算配对增量；
+  指数历史不足 → `unknown` 不猜。
+- **不可成交/未知不许静默丢行**：缺第 n 根、日历跨度超护栏、信号日无 K 线、池内完全没有该标的 K 线
+  （退市/未回补）、账本 `outcome_state='suspended_gap'`（与 `decision_log.stats()` 同口径剔除，note 里报
+  剔除行数）全部计入 `unknown` 且收益为 `None`，**绝不当 0**；涨跌停只从 exec 剔除。
+- **接真实对账链与入口**：迁移 262 `signal_baseline_snapshot`（唯一键 `as_of/signal_kind/cohort/horizon`，
+  幂等 upsert）；交易日 **18:50** 在决策回填(18:35)/假设到期扫描(18:40)之后刷新（leader 注册路径，
+  非交易日跳过）；`GET /api/decisions/signal-baseline`（登录可读）、
+  `POST /api/decisions/signal-baseline/refresh`（管理员）；复盘中心（决策账本页）新增「同池量化对照（增量）」
+  区块（三档切换 + 分层展开 + 区间跨 0 标注）。
+- 证据：`tests/test_signal_baseline.py`（17 项：同日同池配对、次日开盘+成本、**T+1 卖出根严格晚于买入日**、
+  一字涨停/跌停不可成交、缺 K 线/无标的/停牌跨期未知、三档隔离、首次可见晚于信号日不算 verified、样本不足、
+  聚类区间可复现、regime/env 分层、落库幂等、迁移只加表旧读路径可读）；`tests/test_signal_baseline_api.py`
+  （5 项：401、无快照显式、管理员刷新→读、非管理员 403、样本不足 null）；`tests/test_signal_baseline_pg.py`
+  （3 项，隔离 PG：DDL/唯一索引/幂等 upsert/方言计算/旧读路径）；前端
+  `tests/components/signal-baseline.test.tsx`（5 项）+ 既有 5 个决策账本用例补 mock。
+  迁移版本钉子 `test_chat_admin`/`test_premarket_rerun_integrity` 同步到 262。
+
 ### release-v0.11.74（2026-12-13 重发：修 CI shard4 文案回归）
 
 - v0.11.73 门禁在 shard 4/4 变红：`tests/test_tq_ipo_kzz_relation.py` 钉住「取不到该数据 / 不要用其它来源猜测替代」，

@@ -7666,6 +7666,85 @@ END
         )
 
 
+def _m262_signal_baseline_snapshot(conn: Connection) -> None:
+    """同池基准增量快照（2026-12-12, P2a）。
+
+    为什么需要：`decision_log.stats` 只给**裸胜率**，牛熊会把它整体抬高/压低，
+    看不出信号本身有没有 α。本表存「同日 · 同池 · 等权 · 同期」基准配对后的**增量**，
+    由 `src/core/signal_baseline.py` 计算、18:50 刷新，接口只读。
+
+    诚实口径（表结构强制）：
+    - `cohort` 三档（verified / recorded_same_day / unverified）**分行存**，
+      任何读取路径都不可能把未验证历史混进严格可见结论；
+    - 样本不足行照存（`insufficient=1`），但所有指标列为 NULL —— 不存半成品数字；
+    - 涨跌停不可成交、缺 K 线未知、聚类区间分别单列，不折进均值。
+
+    唯一键 `(as_of_date, signal_kind, cohort, horizon)`：同一快照日重跑只更新，不堆行。
+    """
+    if not _has_table(conn, "signal_baseline_snapshot"):
+        pk = "SERIAL PRIMARY KEY" if _dialect_is_pg(conn) else "INTEGER PRIMARY KEY AUTOINCREMENT"
+        conn.execute(
+            text(
+                f"""
+CREATE TABLE signal_baseline_snapshot (
+  id {pk},
+  as_of_date VARCHAR(8) NOT NULL,
+  window_days INTEGER NOT NULL DEFAULT 0,
+  signal_kind VARCHAR(64) NOT NULL,
+  category VARCHAR(32) NOT NULL DEFAULT '',
+  cohort VARCHAR(24) NOT NULL,
+  horizon INTEGER NOT NULL,
+  n_signal INTEGER NOT NULL DEFAULT 0,
+  n_days INTEGER NOT NULL DEFAULT 0,
+  universe_size INTEGER NOT NULL DEFAULT 0,
+  win_rate DOUBLE PRECISION,
+  avg_ret_pct DOUBLE PRECISION,
+  mae_pct DOUBLE PRECISION,
+  baseline_win_rate DOUBLE PRECISION,
+  baseline_avg_ret_pct DOUBLE PRECISION,
+  baseline_mae_pct DOUBLE PRECISION,
+  excess_win_pp DOUBLE PRECISION,
+  excess_ret_pct DOUBLE PRECISION,
+  excess_mae_pp DOUBLE PRECISION,
+  excess_win_ci_low DOUBLE PRECISION,
+  excess_win_ci_high DOUBLE PRECISION,
+  excess_ret_ci_low DOUBLE PRECISION,
+  excess_ret_ci_high DOUBLE PRECISION,
+  gross_n INTEGER NOT NULL DEFAULT 0,
+  gross_win_rate DOUBLE PRECISION,
+  gross_avg_ret_pct DOUBLE PRECISION,
+  gross_baseline_win_rate DOUBLE PRECISION,
+  gross_baseline_avg_ret_pct DOUBLE PRECISION,
+  gross_excess_win_pp DOUBLE PRECISION,
+  gross_excess_ret_pct DOUBLE PRECISION,
+  untradable_entry INTEGER NOT NULL DEFAULT 0,
+  untradable_exit INTEGER NOT NULL DEFAULT 0,
+  unknown_n INTEGER NOT NULL DEFAULT 0,
+  cost_bps DOUBLE PRECISION,
+  insufficient INTEGER NOT NULL DEFAULT 0,
+  baseline_mode VARCHAR(48) NOT NULL DEFAULT '',
+  strata_json TEXT NOT NULL DEFAULT '[]',
+  note TEXT NOT NULL DEFAULT '',
+  algorithm VARCHAR(48) NOT NULL DEFAULT '',
+  computed_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+)
+"""
+            )
+        )
+    conn.execute(
+        text(
+            "CREATE UNIQUE INDEX IF NOT EXISTS ux_signal_baseline_key "
+            "ON signal_baseline_snapshot(as_of_date, signal_kind, cohort, horizon)"
+        )
+    )
+    conn.execute(
+        text(
+            "CREATE INDEX IF NOT EXISTS ix_signal_baseline_asof "
+            "ON signal_baseline_snapshot(as_of_date DESC)"
+        )
+    )
+
+
 def _m260_fact_observation_columns(conn: Connection) -> None:
     """行情/网关观测列（2026-12-12, P0b）。
 
@@ -8311,6 +8390,8 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(259, "pro_redeem_codes", _m259_pro_redeem_codes),
     Migration(260, "fact_observation_columns", _m260_fact_observation_columns),
     Migration(261, "decision_hypothesis_journal", _m261_decision_hypothesis_journal),
+    # 同池基准增量快照(P2a): 同日同池等权配对 + 交易日聚类区间 + 成本/涨跌停口径。
+    Migration(262, "signal_baseline_snapshot", _m262_signal_baseline_snapshot),
 )
 
 

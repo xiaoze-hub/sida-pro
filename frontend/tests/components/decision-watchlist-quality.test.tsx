@@ -14,6 +14,7 @@ const mocks = vi.hoisted(() => ({
   entryOutcomes: vi.fn(),
   hitRate: vi.fn(),
   thresholds: vi.fn(),
+  signalBaseline: vi.fn(),
   watchlistQuality: vi.fn(),
 }))
 
@@ -24,6 +25,7 @@ vi.mock('@sida/api', () => ({
     backtest: (...a: unknown[]) => mocks.backtest(...a),
     entryOutcomes: (...a: unknown[]) => mocks.entryOutcomes(...a),
     thresholds: (...a: unknown[]) => mocks.thresholds(...a),
+    signalBaseline: (...a: unknown[]) => mocks.signalBaseline(...a),
     watchlistQuality: (...a: unknown[]) => mocks.watchlistQuality(...a),
   },
   signalsReviewApi: { hitRate: (...a: unknown[]) => mocks.hitRate(...a) },
@@ -39,6 +41,7 @@ beforeEach(() => {
   mocks.hitRate.mockResolvedValue({ days: 30, by_type: {} })
   mocks.entryOutcomes.mockResolvedValue({ window_days: 30, min_sample: 20, available: true, rows: [], note: '' })
   mocks.thresholds.mockResolvedValue({ items: [], note: '' })
+  mocks.signalBaseline.mockResolvedValue({ available: false, reason: '无快照', items: [] })
 })
 
 afterEach(() => cleanup())

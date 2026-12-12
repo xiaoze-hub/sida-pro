@@ -15,7 +15,7 @@ import logging
 
 from fastapi import APIRouter, Depends, Query
 
-from src.web.api.auth import get_current_user
+from src.web.api.auth import get_current_user, require_admin
 from src.web.api.session_validation import router as research_router
 from src.web.models import User
 
@@ -211,6 +211,45 @@ def decisions_watchlist_signal_quality(
             "error": f"查询失败: {e}",
             "note": "查询失败, 不推算; 请稍后重试。",
         }
+
+
+@router.get("/signal-baseline")
+def decisions_signal_baseline(
+    as_of: str | None = Query(None, description="快照日 YYYYMMDD / YYYY-MM-DD; 空=最新"),
+    _: User = Depends(get_current_user),
+):
+    """同池基准增量(P2a): 现有各信号 vs「同日 · 同池 · 等权 · 同期」基准的配对增量。
+
+    只读 `signal_baseline_snapshot`(迁移 262, 交易日 18:50 刷新), **不在请求里现算**
+    (全市场一遍 K 线扫描不该压在 HTTP 上)。
+
+    三档 cohort 分行返回, 永不合并: `verified` = 严格可见(主结论),
+    `recorded_same_day` = 同日留痕但可见时刻未证, `unverified` = 历史未验证(隔离)。
+    样本不足行 `insufficient=true` 且指标为 null(不给数字)。
+    """
+    from src.core.signal_baseline import load
+    from src.db.session import get_read_engine
+
+    try:
+        return load(get_read_engine(), as_of=as_of)
+    except Exception as e:  # noqa: BLE001 —— 永不 500, 显式失败
+        logger.warning("同池基准快照查询失败: %s", e)
+        return {"available": False, "reason": f"查询失败: {type(e).__name__}", "items": []}
+
+
+@router.post("/signal-baseline/refresh")
+def decisions_signal_baseline_refresh(
+    days: int = Query(180, ge=30, le=730, description="回看窗口(自然日)"),
+    _: User = Depends(require_admin),
+):
+    """手动刷新同池基准快照(管理员; 定时在交易日 18:50)。
+
+    写库动作只有管理员可触发; 计算本身是只读 + 幂等 upsert(同快照日重跑只更新)。
+    """
+    from src.core.signal_baseline import refresh
+    from src.db.session import get_write_engine
+
+    return refresh(get_write_engine(), days=days)
 
 
 @router.get("/premarket")

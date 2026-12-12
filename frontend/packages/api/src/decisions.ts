@@ -252,6 +252,77 @@ export function fetchWatchlistSignalQuality(days = 180, minSample = 30) {
   )
 }
 
+/** 同池基准增量(P2a): 现有信号 vs 同日同池等权基准的配对增量。 */
+export interface SignalBaselineStratum {
+  dimension: 'regime' | 'env'
+  key: string
+  label: string
+  n_rows: number
+  n_days: number
+  /** 该层内的配对增量(pp/%), 样本不足为 null */
+  excess_ret_pct: number | null
+  insufficient: boolean
+}
+
+export interface SignalBaselineCaliber {
+  n?: number
+  win_rate: number | null
+  avg_ret_pct: number | null
+  mae_pct?: number | null
+  baseline_win_rate: number | null
+  baseline_avg_ret_pct: number | null
+  baseline_mae_pct?: number | null
+  excess_win_pp: number | null
+  excess_ret_pct: number | null
+  excess_mae_pp?: number | null
+  excess_win_ci?: [number | null, number | null]
+  excess_ret_ci?: [number | null, number | null]
+  n_days?: number
+}
+
+export interface SignalBaselineItem {
+  signal_kind: string
+  category: string
+  cohort: 'verified' | 'recorded_same_day' | 'unverified' | string
+  cohort_label: string
+  horizon: number
+  n_signal: number
+  n_days: number
+  insufficient: boolean
+  note: string
+  cost_bps: number | null
+  /** 可执行口径: 次日开盘买入 → 第 n 根收盘卖出, 扣成本, 剔除涨跌停不可成交 */
+  exec: SignalBaselineCaliber
+  /** 账本口径: 信号日收盘 → 第 n 根收盘 */
+  gross: SignalBaselineCaliber
+  tradability: { untradable_entry: number; untradable_exit: number; unknown: number }
+  strata: SignalBaselineStratum[]
+}
+
+export interface SignalBaselineResponse {
+  available: boolean
+  reason?: string | null
+  as_of_date?: string
+  window_days?: number | null
+  cost_bps?: number | null
+  baseline_mode?: string
+  universe_size?: number
+  cohorts?: Record<string, number>
+  cohort_labels?: Record<string, string>
+  items: SignalBaselineItem[]
+  note?: string
+}
+
+/** 同池基准增量快照(只读; 交易日 18:50 刷新)。 */
+export function fetchSignalBaseline(asOf?: string) {
+  const q = new URLSearchParams()
+  if (asOf) q.set('as_of', asOf)
+  const qs = q.toString()
+  return fetchAPI<SignalBaselineResponse>(`/decisions/signal-baseline${qs ? '?' + qs : ''}`, {
+    cacheMode: 'reload',
+  })
+}
+
 /** 决策阈值只读快照一项(数智决策 P1-3 可配置化)。 */
 export interface DecisionThresholdItem {
   key: string
@@ -696,6 +767,8 @@ export const decisionsApi = {
   entryOutcomes: (days = 30, minSample = 20) => fetchEntryOutcomes(days, minSample),
   thresholds: () => fetchDecisionThresholds(),
   watchlistQuality: (days = 180, minSample = 30) => fetchWatchlistSignalQuality(days, minSample),
+  /** P2a: 同池基准增量(同日同池等权 + 交易日聚类区间 + 成本/涨跌停口径) */
+  signalBaseline: (asOf?: string) => fetchSignalBaseline(asOf),
   /** 盘前分析账(潜伏表 + 真实信号 + 事后对账) */
   premarket: (days = 5, maxRows = 30) => fetchPremarketLedger(days, maxRows),
   /** P1a: 决策假设(最新态 + 只追加证据) */
