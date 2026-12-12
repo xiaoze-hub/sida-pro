@@ -56,6 +56,8 @@ const ThemeMoodPage = lazyWithRetry(() => import('@/pages/ThemeMood'), 'theme-mo
 // 龙虎榜独立工作区(2026-11-09): 按日看榜 + 选股看买卖席位(archive 只读接口)
 const LhbBoardPage = lazyWithRetry(() => import('@/pages/LhbBoard'), 'lhb-board-page')
 const NationalTeamPage = lazyWithRetry(() => import('@/pages/NationalTeam'), 'national-team-page')
+// 决策时光机(P3b, 2026-12-13): 历史逐日回放, 严格隐藏未来 + 当时可见/回溯修订分标
+const DecisionTimeMachinePage = lazyWithRetry(() => import('@/pages/DecisionTimeMachine'), 'decision-time-machine-page')
 // 国家队 ETF 看板(2026-11-05): 20 只重点宽基 ETF 分钟成交额 + 市场级净申购
 const EtfWatchPage = lazyWithRetry(() => import('@/pages/EtfWatch'), 'etf-watch-page')
 const QuoteEntryPage = lazyWithRetry(() => import('@/pages/QuoteEntry'), 'quote-entry-page')
@@ -717,6 +719,8 @@ function App() {
               <Route path="/caliber-compare" element={<PermGuard perm="view_forecast" myPerms={myPerms}><CaliberComparePage /></PermGuard>} />
               {/* 决策账本(2026-09-18): 登录即可看 —— 后端 /api/decisions/* 也只要求登录 */}
               <Route path="/decision-ledger" element={<WorkbenchDestination><DecisionLedgerPage showResearch={Boolean(myPerms?.has('view_heatmap') && myPerms.has('view_quotes'))} /></WorkbenchDestination>} />
+              {/* P3b 决策时光机：与决策账本同一权限档（view_quotes），深链 ?symbol=&as_of=&task= 可分享 */}
+              <Route path="/time-machine" element={<PermGuard perm="view_quotes" myPerms={myPerms}><DecisionTimeMachinePage /></PermGuard>} />
               <Route path="/theme-mood" element={<PermGuard perm="view_quotes" myPerms={myPerms}><ThemeMoodPage /></PermGuard>} />
               {/* 个股工作台三合一(Task 2, 2026-09-13): 指数/板块详情并入工作台
                   (同路由内切 ?type=index|board); 正文由 Task 7 抽成 IndexBody/BoardBody */}

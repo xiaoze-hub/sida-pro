@@ -86,6 +86,7 @@ const enUS: Messages = {
     darkFundTop: 'Dark Flow TOP',
     caliberCompare: 'Caliber Compare',
     decisionLedger: 'Decision Ledger',
+    timeMachine: 'Decision Time Machine',
     lhb: 'Dragon-Tiger List',
     nationalTeam: 'National Team',
     warReport: 'Capital Report',

@@ -542,6 +542,26 @@ export default function KlineChart(props: {
   initialInterval?: KlineInterval
   /** 初始回看天数; 默认 120 */
   initialDays?: number
+  /**
+   * 回放日（P3b 决策时光机，2026-12-13）。传了就是**历史回放模式**：
+   *
+   * - 主图请求追加 `as_of=YYYY-MM-DD`，后端严格截断到该日收盘（未来一根都不返回）；
+   * - **不再自取任何图层**（summary / 形态 / 威科夫 / 情景 / 趋势线 / 牛熊线 / 图注 /
+   *   缠论 / 主力意图 / 暗池副图）—— 那些接口都是"最新态"，在历史图上画出来就是**未来函数**。
+   *   图层数据必须由父组件用本帧（`/api/time-machine/frame`）的过滤结果通过 props 传入；
+   * - 父组件需要把 `gsSignals / fundFlow / events / supportPressure / activitySeries` 都显式传
+   *   （哪怕是空数组），否则组件会按"父没接管"去自取 summary。
+   *
+   * 不传 = 原来的实时行为，零变化。
+   */
+  asOf?: string
+  /**
+   * 回放记号（P3b）：信号/计划/事件落在**该日 K 线**上的纯文字记号。
+   * 与 `annotationMarkers` 的区别：这些不是 `kline_annotations` 行（没有 annotationId/actionId），
+   * 是回放帧里的证据点；只画在"该日期真有 K 线"的位置，不贴到相邻柱子上。
+   * 未传 = 不画。
+   */
+  replayMarkers?: Array<{ date: string; label: string; tone?: 'up' | 'down' | 'neutral'; source?: string }>
   /** 容器高度; 默认 360 */
   height?: number
   /** L4 事件标注 (阶段二: 接 events 标准化层, marker 标在K线上) */
@@ -815,7 +835,8 @@ export default function KlineChart(props: {
   })
   const [accumulationChipsFetched, setAccumulationChipsFetched] = useState<any>(null)
   useEffect(() => {
-    if (props.mainIntent) {
+    // P3b 回放: 主力意图是"最新态"数据, 历史图上画出来就是未来函数 —— 一律不取。
+    if (props.asOf || props.mainIntent) {
       setIntentFetched(null)
       return
     }
@@ -850,7 +871,7 @@ export default function KlineChart(props: {
       cancelled = true
       window.clearTimeout(timer)
     }
-  }, [props.symbol, props.market, props.mainIntent, indexChart])
+  }, [props.symbol, props.market, props.mainIntent, indexChart, props.asOf])
   const intent = indexChart ? null : (props.mainIntent ?? intentFetched)
   const intentLegend = intentLabelFor(intent)
   const effAccumulationChips = indexChart ? null : (props.mainAccumulationChips ?? accumulationChipsFetched)
@@ -1497,7 +1518,7 @@ export default function KlineChart(props: {
         // 请求层闸门(见 `daySafeInterval` 头注): 任何路径都不出分钟 K 请求 ——
         // 后端无分钟源, 过去把日 K 当分钟序列回传, 前端据此渲染就是错标周期。
         const reqInterval = daySafeInterval(interval)
-        const query = `/klines/${encodeURIComponent(props.symbol)}?market=${encodeURIComponent(props.market)}&days=${days}&interval=${encodeURIComponent(reqInterval)}${props.instrument ? `&instrument=${props.instrument}` : ''}`
+        const query = `/klines/${encodeURIComponent(props.symbol)}?market=${encodeURIComponent(props.market)}&days=${days}&interval=${encodeURIComponent(reqInterval)}${props.instrument ? `&instrument=${props.instrument}` : ''}${props.asOf ? `&as_of=${encodeURIComponent(props.asOf)}` : ''}`
         const res = await fetchAPI<KlinesResponse>(query, forceReload ? { cacheMode: 'reload' } : undefined)
         if (cancelled || gen !== klGenRef.current) return
         const kl = res.klines || []
@@ -1618,7 +1639,7 @@ export default function KlineChart(props: {
     return () => {
       cancelled = true
     }
-  }, [props.symbol, props.market, props.instrument, chanInstrument, indexChart, interval, requestDays, chartReloadNonce])
+  }, [props.symbol, props.market, props.instrument, chanInstrument, indexChart, interval, requestDays, chartReloadNonce, props.asOf])
 
   // ── 图层数据: 按需自取 summary(仅父未接管的分量才发请求) ────────
   useEffect(() => {
@@ -2083,7 +2104,8 @@ export default function KlineChart(props: {
   // 缺输入时后端显式 `available=false` + reasons → 前端**照实展示降级文案**(不编造信号)。
   const [minuteBreakthrough, setMinuteBreakthrough] = useState<MinuteBreakthroughData | null>(null)
   useEffect(() => {
-    if (!props.symbol || props.market !== 'CN' || indexChart) {
+    // P3b 回放: 分时突破/DDE 提示条是"最新态"读数, 历史图上不能出现。
+    if (props.asOf || !props.symbol || props.market !== 'CN' || indexChart) {
       setMinuteBreakthrough(null)
       return
     }
@@ -2097,7 +2119,7 @@ export default function KlineChart(props: {
       cancelled = true
       window.clearTimeout(timer)
     }
-  }, [props.symbol, props.market, indexChart])
+  }, [props.symbol, props.market, indexChart, props.asOf])
 
   // ── 暗盘资金副图自取(2026-10-11 规格 §2) ────────────────────────────────────
   // 懒取数: 仅切到「暗盘资金」档才发请求(不给首屏加债); 父传 props.darkPoolSeries 则以父为准。
@@ -2723,6 +2745,37 @@ export default function KlineChart(props: {
         annotationId: m.annotationId,
         actionId: m.actionId,
       } as unknown as SeriesMarker<Time>)
+    }
+
+    /*
+     * P3b 回放记号（2026-12-13）：信号/计划/事件落在**该日真有 K 线**的柱子上。
+     *
+     * 为什么不用 `annotationMarkers`：那张表要求服务端 `kline_annotations.id` + 确认动作 id，
+     * 而回放帧里的证据点来自不同表（假设/计划/新闻），没有这两个 id —— 硬塞会被清洗层丢弃。
+     * 这里只做定位与配色：日期不在已加载日线里就不画（周末/停牌/区间外），不贴到邻柱。
+     */
+    if (props.asOf && Array.isArray(props.replayMarkers) && props.replayMarkers.length > 0) {
+      const barDays = new Set<number>()
+      for (const b of rawKlinesRef.current) {
+        const k = dayKey(b.time)
+        if (k !== null) barDays.add(k)
+      }
+      const neutral = readChartTheme().neutral
+      for (const m of props.replayMarkers) {
+        if (!m || typeof m.date !== 'string' || !m.label) continue
+        const time = fundBarTime(m.date, '1d') as Time
+        const k = dayKey(time)
+        if (k === null || !barDays.has(k)) continue
+        markers.push({
+          time,
+          position: 'aboveBar' as const,
+          color: m.tone === 'down' ? sc.down : m.tone === 'up' ? sc.up : neutral,
+          shape: 'circle' as const,
+          size: 1,
+          text: m.label.slice(0, 24),
+          replaySource: m.source || '',
+        } as unknown as SeriesMarker<Time>)
+      }
     }
 
     // LWC v5: 时间落在首/末根 K 线之外的 marker 会让 setMarkers 抛 "Value is null"
