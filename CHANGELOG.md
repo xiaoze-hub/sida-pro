@@ -1,5 +1,10 @@
 ## [未发布]
 
+### chore-v0.11.78 发布元数据（2026-12-13）
+
+VERSION/README 徽章同步到 v0.11.78（P3b 决策时光机：历史逐日回放严格隐藏未来、
+当时可见与回溯修订分标、四任务同一时间轴）。
+
 ### feat-决策时光机 P3b：历史逐日回放严格隐藏未来，四任务共用同一时间轴（2026-12-13）
 
 - 新增 `src/core/time_machine.py` + `GET /api/time-machine/{calendar,frame}`（`view_quotes`，
