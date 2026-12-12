@@ -2097,7 +2097,10 @@ async def _tool_get_kzz_terms(db: Session, args: dict, user: User | None = None)
             return (
                 f"可转债域无数据: 通达信客户端未下载转债数据(网关正常, A股行情可用), "
                 f"kzz_info 对 {'/'.join(cands)} 返回 codestr error。\n"
-                f"该域暂不可用, 请勿据此判断个券条款; 需要时先在客户端补下载转债数据。\n"
+                # 保留「取不到该数据 / 不要用其它来源猜测替代」两句: 这是反编造约束,
+                # 不能被更详细的诊断文案顺手删掉(现有用例就在钉它)。
+                f"该域暂不可用, 取不到该数据; 请勿据此判断个券条款, "
+                f"不要用其它来源猜测替代; 需要时先在客户端补下载转债数据。\n"
                 f"{_caliber_missing('通达信客户端无转债数据域(codestr error)')}"
             )
         return f"{_tq_unavailable(last_err)}\n{_caliber_missing('库无转债条款表 / RPC 不可用')}"
