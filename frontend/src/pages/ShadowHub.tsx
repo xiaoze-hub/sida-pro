@@ -1,5 +1,5 @@
 import { Suspense } from 'react'
-import { Activity, Loader2, Shield } from 'lucide-react'
+import { Activity, FlaskConical, Loader2, Shield } from 'lucide-react'
 
 import TabbedPage, { type TabDef } from '@/components/TabbedPage'
 import { lazyWithRetry } from '@/lib/lazy-with-retry'
@@ -14,6 +14,7 @@ import { lazyWithRetry } from '@/lib/lazy-with-retry'
  */
 const ShadowAccountPage = lazyWithRetry(() => import('@/pages/ShadowAccount'), 'shadow-account-page')
 const PaperTradingPage = lazyWithRetry(() => import('@/pages/PaperTrading'), 'paper-trading-page')
+const BehaviorLabPage = lazyWithRetry(() => import('@/pages/BehaviorLab'), 'behavior-lab-page')
 
 const SHADOW_TABS: TabDef[] = [
   {
@@ -35,6 +36,19 @@ const SHADOW_TABS: TabDef[] = [
     render: () => (
       <Suspense fallback={<TabLoading />}>
         <PaperTradingPage />
+      </Suspense>
+    ),
+  },
+  {
+    // P3a 个人行为实验室：交割单逐笔授权 → 行为画像 → 反事实 → 证据化提醒。
+    // 权限档与影子账户一致（manage_shadow），后端 /api/behavior-lab 也挂同一权限点。
+    key: 'behavior',
+    label: '行为实验室',
+    icon: FlaskConical,
+    perm: 'manage_shadow',
+    render: () => (
+      <Suspense fallback={<TabLoading />}>
+        <BehaviorLabPage />
       </Suspense>
     ),
   },

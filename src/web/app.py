@@ -43,6 +43,7 @@ from src.web.api import (
     price_distribution,
     tdx,
     shadow,
+    behavior_lab,
     ths,
     darkflow,
     decision_pioneer,
@@ -218,6 +219,7 @@ _DEMO_ADMIN_PREFIXES = (
     "/api/strategies",
     "/api/users",
     "/api/shadow",
+    "/api/behavior-lab",
     "/api/paper-trading",
     "/api/forecast/predict",
     "/api/upload",
@@ -240,6 +242,7 @@ _ADMIN_PREFIX_PERMISSIONS = {
     "/api/agents": "manage_agents",
     "/api/users": "manage_users",
     "/api/shadow": "manage_shadow",
+    "/api/behavior-lab": "manage_shadow",
     "/api/paper-trading": "manage_paper_trading",
     "/api/forecast/predict": "run_prediction",
     "/api/upload": "upload_files",
@@ -785,6 +788,15 @@ app.include_router(
     shadow.router,
     prefix="/api/shadow",
     tags=["shadow"],
+    dependencies=protected,
+)
+# P3a 个人行为实验室（交割单授权 → 行为画像 → 反事实 → 证据化提醒）。
+# 权限档跟影子账户一致（manage_shadow），并单独出现在管理区前缀表里，
+# 所以来自 /api/shadow 的旧路径与新路径判定口径相同，不存在「新入口漏判」。
+app.include_router(
+    behavior_lab.router,
+    prefix="/api/behavior-lab",
+    tags=["behavior-lab"],
     dependencies=protected,
 )
 app.include_router(
