@@ -1,5 +1,19 @@
 ## [未发布]
 
+### fix-行为实验室授权：用途（scope）参与校验，别的功能的同意不再开通交割单分析（2026-12-13）
+
+- 主线独立复核抓到的越权反例：给 u1 插一条 `scope='shadow_account'` 的未撤销授权后，
+  `POST /api/behavior-lab/imports` 仍返回 200 并解析文件 —— 因为 `active_consent()` 的 SQL
+  只过滤 `user_id` + `revoked_at IS NULL`，**没有把 `scope` 写进条件**，等于把「用户为别的功能
+  点的同意」复用到了交割单（本系统最敏感的数据）。
+- 改为：`active_consent/require_consent` 显式带 `scope`（默认 `behavior_lab`）并写入 SQL；
+  拒绝时若账号确实有其它用途的授权，错误文案如实说明「只找到其它用途的授权，本用途需单独同意」，
+  `/consent` 状态新增 `other_scopes` 供前端解释，**不把「别的同意」说成「已授权」**。
+- 撤销同样只撤销本用途（`WHERE ... AND scope=:scope`），不再顺手撤掉用户为其它功能的授权。
+- 回归：新增 `tests/test_behavior_lab_scope_boundaries.py` 6 条（异用途不放行且不落成交行 /
+  撤销不牵连其它用途 / 请求体 userId 不可冒名 / 跨账号 404 且不落明细 / 垃圾文件不落行 /
+  同文件重复上传不重复计）；既有 54 条保持通过，合计 61 passed。
+
 ### fix-行为实验室：撤销后重传同一文件不再进入「0 行明细」死批次（2026-12-13）
 
 - 真浏览器抓到的反例：批次撤销时逐笔明细被物理删除，但按规定「同用户同文件 sha256 只登记一次」，

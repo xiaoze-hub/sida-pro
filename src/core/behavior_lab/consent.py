@@ -137,8 +137,12 @@ def _get_by_id(engine: Engine, user_id: str, consent_id: int) -> dict[str, Any] 
     return dict(row) if row else None
 
 
-def active_consent(engine: Engine, user_id: Any) -> dict[str, Any] | None:
-    """现行授权（最近一次、且未撤销）；没有返回 None。"""
+def active_consent(engine: Engine, user_id: Any, scope: str = CONSENT_SCOPE) -> dict[str, Any] | None:
+    """现行授权（**指定用途**、最近一次、且未撤销）；没有返回 None。
+
+    用途必须参与校验：交割单授权只能由「交割单分析」这一用途的同意开通，
+    别的功能（如影子账户、AI 训练）的同意不得被本实验室复用。
+    """
     uid = str(user_id or "").strip()
     if not uid or not _has(engine, "trade_journal_consent"):
         return None
@@ -147,18 +151,40 @@ def active_consent(engine: Engine, user_id: Any) -> dict[str, Any] | None:
             text(
                 "SELECT id, user_id, consent_version, scope, consent_text, source, "
                 "       granted_at, revoked_at FROM trade_journal_consent "
-                "WHERE user_id=:uid AND revoked_at IS NULL "
+                "WHERE user_id=:uid AND revoked_at IS NULL AND scope=:scope "
                 "ORDER BY granted_at DESC, id DESC LIMIT 1"
             ),
-            {"uid": uid},
+            {"uid": uid, "scope": str(scope)},
         ).mappings().first()
     return dict(row) if row else None
 
 
-def require_consent(engine: Engine, user_id: Any) -> dict[str, Any]:
-    """取现行授权；没有就抛 :class:`ConsentRequired`（fail-closed）。"""
-    row = active_consent(engine, user_id)
+def other_scopes(engine: Engine, user_id: Any) -> list[str]:
+    """该账号当前有效的、**不属于**本实验室的授权用途（仅用于如实解释「为何还被拒」）。"""
+    uid = str(user_id or "").strip()
+    if not uid or not _has(engine, "trade_journal_consent"):
+        return []
+    with engine.connect() as conn:
+        rows = conn.execute(
+            text(
+                "SELECT DISTINCT scope FROM trade_journal_consent "
+                "WHERE user_id=:uid AND revoked_at IS NULL AND scope<>:scope"
+            ),
+            {"uid": uid, "scope": CONSENT_SCOPE},
+        ).fetchall()
+    return sorted({str(r[0]) for r in rows if r[0]})
+
+
+def require_consent(engine: Engine, user_id: Any, scope: str = CONSENT_SCOPE) -> dict[str, Any]:
+    """取**本用途**现行授权；没有就抛 :class:`ConsentRequired`（fail-closed）。"""
+    row = active_consent(engine, user_id, scope)
     if row is None:
+        extra = other_scopes(engine, user_id)
+        if extra:
+            raise ConsentRequired(
+                "只找到其它用途的授权（" + "、".join(extra) + "），"
+                "交割单分析需要单独同意：请先在「行为实验室」阅读并同意授权条款"
+            )
         raise ConsentRequired("未获得交割单分析授权：请先在「行为实验室」阅读并同意授权条款")
     return row
 
@@ -213,9 +239,9 @@ def revoke_consent(engine: Engine, user_id: Any, *, reason: str = "用户撤销�
         res = conn.execute(
             text(
                 "UPDATE trade_journal_consent SET revoked_at=:now, revoke_reason=:why "
-                "WHERE user_id=:uid AND revoked_at IS NULL"
+                "WHERE user_id=:uid AND revoked_at IS NULL AND scope=:scope"
             ),
-            {"uid": uid, "now": now, "why": (reason or "")[:200]},
+            {"uid": uid, "now": now, "why": (reason or "")[:200], "scope": CONSENT_SCOPE},
         )
         revoked = int(res.rowcount or 0)
 
@@ -253,6 +279,8 @@ def status(engine: Engine, user_id: Any) -> dict[str, Any]:
         "needs_regrant": bool(cur) and cur.get("consent_version") != CONSENT_VERSION,
         "consent_text": CONSENT_TEXT,
         "text_snapshot": (cur or {}).get("consent_text"),
+        # 别的用途的同意不算本实验室授权，但要把事实说清楚（前端可解释「为何还被拒」）
+        "other_scopes": other_scopes(engine, user_id),
         "history": history(engine, user_id),
         "note": "" if cur else "尚未授权：上传交割单会被拒绝（无授权不导入任何真实交割单）",
     }
