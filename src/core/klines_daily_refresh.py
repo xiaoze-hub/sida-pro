@@ -114,17 +114,20 @@ def daily_job(days: int = 10, concurrency: int = 8) -> dict:
 
 def daily_job_with_factors() -> dict:
     """Run the legacy factor snapshot only after the upstream run has committed."""
+    return refresh_factors(daily_job())
+
+
+def refresh_factors(stats: dict) -> dict:
     from src.collectors.factor_daily import collect_once
     from src.db.session import WriteSessionLocal
 
-    stats = daily_job()
     receipt = stats.get("coverage_receipt") or {}
     coverage = {
         "coverage_status": receipt.get("status", "not_attempted"),
         "coverage_valid_count": receipt.get("valid_count"),
         "coverage_expected_count": receipt.get("expected_count"),
     }
-    if not receipt.get("valid_count"):
+    if not receipt.get("valid_count") or receipt.get("status") != "complete":
         reason = stats.get("coverage_skipped") or {
             "empty": "target_bars_empty",
             "universe_empty": "universe_empty",

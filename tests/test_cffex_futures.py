@@ -107,6 +107,12 @@ def maker():
     return sessionmaker(bind=eng)
 
 
+def _full_csv(rows: list[tuple]) -> str:
+    # 补齐合成排名，余下席位多空相等，不改变净仓断言。
+    d, c = rows[0][:2]
+    return _csv(rows + [(d, c, i, 1, 1, 1) for i in range(2, 21)])
+
+
 def test_sync_writes_basis_and_updates_legacy_column(maker, monkeypatch):
     monkeypatch.setattr(
         cf,
@@ -114,14 +120,14 @@ def test_sync_writes_basis_and_updates_legacy_column(maker, monkeypatch):
         lambda syms, day, session_factory=None: {"000016": 3000.0, "000905": 7000.0, "000852": 6200.0},
     )
     csvs = {
-        "IH": _csv([("20261210", "IH2612", 1, 1000, 900, 800)]),
-        "IC": _csv([("20261210", "IC2612", 1, 2000, 1000, 1500)]),
-        "IM": _csv([("20261210", "IM2612", 1, 3000, 44786, 56594)]),
+        "IH": _full_csv([("20261210", "IH2612", 1, 1000, 900, 800)]),
+        "IC": _full_csv([("20261210", "IC2612", 1, 2000, 1000, 1500)]),
+        "IM": _full_csv([("20261210", "IM2612", 1, 3000, 44786, 56594)]),
     }
     out = cf.sync_index_futures(
         date(2026, 12, 10),
         csv_fetcher=lambda p, d: csvs[p],
-        quote_fetcher=lambda c: {"IH": 2990.0, "IC": 6980.0, "IM": 6171.0}[c[:2]],
+        history_fetcher=lambda c: {"2026-12-10": {"IH": 2990.0, "IC": 6980.0, "IM": 6171.0}[c[:2]]},
         session_factory=maker,
     )
     assert out["ok"] is True
@@ -142,7 +148,7 @@ def test_sync_reports_error_when_cffex_missing(maker):
         raise ValueError("中金所未发布")
 
     out = cf.sync_index_futures(
-        date(2026, 12, 10), csv_fetcher=boom, quote_fetcher=lambda c: None, session_factory=maker
+        date(2026, 12, 10), csv_fetcher=boom, session_factory=maker
     )
     assert out["ok"] is False and "中金所无数据" in out["reason"]
     assert set(out["errors"]) == {"IH", "IC", "IM"}
@@ -153,12 +159,12 @@ def test_backfill_joins_three_sources_per_day(maker, monkeypatch):
     from datetime import date as _d
 
     csvs = {
-        ("IH", "2026-12-10"): _csv([("20261210", "IH2612", 1, 900, 900, 800)]),
-        ("IH", "2026-12-11"): _csv([("20261211", "IH2612", 1, 950, 910, 810)]),
-        ("IC", "2026-12-10"): _csv([("20261210", "IC2612", 1, 900, 1000, 1500)]),
-        ("IC", "2026-12-11"): _csv([("20261211", "IC2612", 1, 900, 1010, 1510)]),
-        ("IM", "2026-12-10"): _csv([("20261210", "IM2612", 1, 900, 44786, 56594)]),
-        ("IM", "2026-12-11"): _csv([("20261211", "IM2612", 1, 900, 44786, 56594)]),
+        ("IH", "2026-12-10"): _full_csv([("20261210", "IH2612", 1, 900, 900, 800)]),
+        ("IH", "2026-12-11"): _full_csv([("20261211", "IH2612", 1, 950, 910, 810)]),
+        ("IC", "2026-12-10"): _full_csv([("20261210", "IC2612", 1, 900, 1000, 1500)]),
+        ("IC", "2026-12-11"): _full_csv([("20261211", "IC2612", 1, 900, 1010, 1510)]),
+        ("IM", "2026-12-10"): _full_csv([("20261210", "IM2612", 1, 900, 44786, 56594)]),
+        ("IM", "2026-12-11"): _full_csv([("20261211", "IM2612", 1, 900, 44786, 56594)]),
     }
 
     def fake_csv(product, day):
@@ -189,3 +195,38 @@ def test_backfill_joins_three_sources_per_day(maker, monkeypatch):
         )).fetchall()
     assert [r[1] for r in im] == [-11808, -11808]
     assert im[0][2] == pytest.approx(0.4677, abs=0.001)
+
+def test_delivery_rolls_to_exchange_reopening() -> None:
+    assert cf.days_to_expiry("IH2602", date(2026, 2, 13)) == 11
+    assert cf.main_contract({"IM2612": {"volume": 9}}, date(2026, 12, 21)) is None
+    assert cf.main_contract({"IM2612": {"volume": 1}, "IM2701": {"volume": 9}},
+                            date(2026, 12, 17)) == "IM2612"
+
+
+@pytest.mark.parametrize("bad", ["product", "date", "expired", "missing_rank", "duplicate", "spot", "price"])
+def test_reject_wrong_day_or_incomplete_product(maker, monkeypatch, bad: str) -> None:
+    day = date(2026, 12, 11)
+    def fetch(product: str, target: date) -> str:
+        contract = product + "2612"
+        if product == "IM":
+            if bad == "product":
+                contract = "IH2612"
+            if bad == "date":
+                target = date(2026, 12, 10)
+            if bad == "expired":
+                contract = "IM2611"
+        rows = [(target.strftime("%Y%m%d"), contract, i, 2, 3, 1) for i in range(1, 21)]
+        if product == "IM" and bad == "missing_rank":
+            rows.pop()
+        if product == "IM" and bad == "duplicate":
+            rows[-1] = rows[0]
+        return _csv(rows)
+
+    monkeypatch.setattr(cf, "sina_futures_history", lambda c: {
+        "2026-12-10" if bad == "price" and c.startswith("IM") else day.isoformat(): 900.0})
+    monkeypatch.setattr(cf, "_spot_close_map", lambda syms, *a, **kw: {
+        (s, "2026-12-10" if bad == "spot" and s == "000852" else day.isoformat()): 950.0 for s in syms})
+    out = cf.sync_index_futures(day, csv_fetcher=fetch, session_factory=maker)
+    assert not out["ok"] and "IM" in out["errors"]
+    with maker() as db:
+        assert set(db.scalars(sa.text("SELECT product FROM index_futures_daily"))) == {"IH", "IC"}

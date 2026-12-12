@@ -148,6 +148,28 @@ def _fetch_klines_with_vendor(symbol: str, market: MarketCode, days: int) -> tup
         symbol, market=market.value, days=want, min_count=need)
 
 
+_UPSERT_BAR = text(
+    "INSERT INTO klines (ts, symbol, market, period, source, adjust, "
+    "open, high, low, close, volume, amount, quality_flag) "
+    "VALUES (:ts, :symbol, :market, :period, :source, :adjust, "
+    ":open, :high, :low, :close, :volume, :amount, :quality_flag) "
+    "ON CONFLICT (symbol, market, period, ts, source, adjust) "
+    "DO UPDATE SET open=EXCLUDED.open, high=EXCLUDED.high, "
+    "low=EXCLUDED.low, close=EXCLUDED.close, "
+    "volume=EXCLUDED.volume, amount=EXCLUDED.amount, "
+    "quality_flag=EXCLUDED.quality_flag"
+)
+
+
+def ingest_close_rows(rows: list[dict]) -> None:
+    """仅更新核验过的交易日，不执行深历史换源时的分区清理。"""
+    from src.db.session import engine
+
+    if rows:
+        with engine.begin() as conn:
+            conn.execute(_UPSERT_BAR, rows)
+
+
 async def ingest_symbol(
     db_engine,
     symbol: str,
@@ -247,20 +269,7 @@ async def ingest_symbol(
                 {"s": symbol, "m": market.value, "p": period, "src": source},
             )
             for row in rows:
-                result = conn.execute(
-                    text(
-                        "INSERT INTO klines (ts, symbol, market, period, source, adjust, "
-                        "open, high, low, close, volume, amount, quality_flag) "
-                        "VALUES (:ts, :symbol, :market, :period, :source, :adjust, "
-                        ":open, :high, :low, :close, :volume, :amount, :quality_flag) "
-                        "ON CONFLICT (symbol, market, period, ts, source, adjust) "
-                        "DO UPDATE SET open=EXCLUDED.open, high=EXCLUDED.high, "
-                        "low=EXCLUDED.low, close=EXCLUDED.close, "
-                        "volume=EXCLUDED.volume, amount=EXCLUDED.amount, "
-                        "quality_flag=EXCLUDED.quality_flag"
-                    ),
-                    row,
-                )
+                result = conn.execute(_UPSERT_BAR, row)
                 total += result.rowcount
     if degenerate_skipped:
         logger.debug(

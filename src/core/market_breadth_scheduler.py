@@ -65,10 +65,20 @@ class MarketBreadthScheduler:
         self.scheduler = BackgroundScheduler(timezone=timezone)
 
     def _job(self):
+        """宽度只由收盘对账产出：目标日必须同日、完整、主库读回一致。"""
+        try:
+            from src.core.close_readiness import run_due
+
+            run_due()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[breadth] 收盘对账失败: %s", type(exc).__name__)
+
+    def _history_refresh(self):
+        """显式历史回补入口（手工/运维用）：重算既有序列，不承担目标日就绪判定。"""
         try:
             _sync_in_job()
         except Exception as exc:  # noqa: BLE001
-            logger.warning("[breadth] 同步失败: %s", exc)
+            logger.warning("[breadth] 历史回补失败: %s", type(exc).__name__)
 
     def _startup_backfill(self):
         from src.db.session import SessionLocal
@@ -91,7 +101,25 @@ class MarketBreadthScheduler:
         self.scheduler.add_job(
             self._startup_backfill, "date", run_date=datetime.now(),
             id="market_breadth_boot_backfill", replace_existing=True,
+            max_instances=1, coalesce=True, misfire_grace_time=300,
         )
+        from src.core.close_readiness import run_due
+        from datetime import timezone as _tz, timedelta
+
+        for hour, name in ((8, "close-readiness-market"), (9, "index-futures-daily"),
+                           (10, "klines-fullmarket-daily")):
+            self.scheduler.add_job(
+                run_due, "cron", day_of_week="mon-fri", hour=hour, minute=0 if hour != 9 else 10,
+                timezone="UTC",  # 交易所 16:00/17:10/18:00 CST
+                id=name if name != "klines-fullmarket-daily" else "klines-fullmarket-daily",
+                replace_existing=True, coalesce=True, max_instances=1, misfire_grace_time=300,
+            )
+        for hour in range(11, 23):
+            self.scheduler.add_job(
+                run_due, "cron", day_of_week="mon-fri", hour=hour, minute=0,
+                timezone="UTC", id=f"close-retry-{hour}",
+                replace_existing=True, coalesce=True, max_instances=1, misfire_grace_time=300,
+            )
         self.scheduler.start()
         try:
             from src.core.scheduler_registry import register
@@ -99,7 +127,7 @@ class MarketBreadthScheduler:
             register("market_breadth", self.scheduler)
         except Exception:  # noqa: BLE001 — 注册表缺失不阻断
             pass
-        logger.info("[breadth] 调度器已启动: 每交易日 %02d:%02d", RUN_HOUR, RUN_MINUTE)
+        logger.info("[breadth] 收盘对账已注册: 16:00 存量/日K、17:10 期指、18:00 宽度，UTC 触发至收盘后 6 小时")
 
     def shutdown(self):
         try:
