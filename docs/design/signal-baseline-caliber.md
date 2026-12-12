@@ -1,111 +1,34 @@
-# 同池量化对照口径（P2a）
+# 同池量化对照（P2a，signal_baseline/v2）
 
-- **基线标识**：`origin/main` @ `56f7b65d`（v0.11.74 发布元数据）；本文描述的是在该基线上新增
-  `feat/sida1212-p2a` 之后的实现。
-- **审计/盘点对象（完整路径）**：
-  - `src/core/signal_baseline.py`（计算主体）
-  - `src/core/decision_log.py`（信号账本与回填链，**只读复用**）
-  - `src/core/decision_hypothesis.py` + 迁移 261 两张表（首次可见证据）
-  - `src/web/migrations.py::_m262_signal_baseline_snapshot`（快照表）
-  - `src/web/api/decisions.py`（`/signal-baseline` 两个端点）
-  - `src/bootstrap/leader_services.py`（18:50 刷新注册）
-  - `frontend/src/components/SignalBaselineSection.tsx` + `frontend/packages/api/src/decisions.ts`
-  - `tests/test_signal_baseline.py`、`tests/test_signal_baseline_api.py`、`tests/test_signal_baseline_pg.py`、
-    `frontend/tests/components/signal-baseline.test.tsx`
-- **覆盖范围（审了哪些 / 没审哪些）**：
-  - 覆盖：`decision_log` 中全部 `signal_kind`（分类映射 + 关键词归族 + 未分类兜底）、T+1/3/5、
-    `klines`(CN/1d/qfq) 全市场同池聚合、上证 `index_daily` 20 日均线环境、三档可见性 cohort、
-    成本/涨跌停/T+1/不可成交/未知计数、交易日聚类区间、迁移 262 在隔离 PG 上的 DDL 与幂等 upsert。
-  - **未覆盖**：`signal_snapshots`（`signal_review.py` 的旧对账表）未并入本对照；北交所/新三板与 ST 名称
-    不可得导致的涨停幅度误差只做标注未实测校准；盘中实时信号（未收盘）不参与；不做仓位/收益金额口径
-    （只算收益率）；不做多市场（港美股）基准；不预测方向。
+- 基线：`origin/main@56f7b65d`（v0.11.74）；功能分支 `feat/sida1212-p2a`，计算实现至 `2bbeb033`。
+- 对象：`src/core/signal_baseline.py`、`src/core/signal_pool.py`、`src/core/decision_log.py`、`src/core/decision_hypothesis.py`、`src/core/resonance_scan.py`、`src/core/market_scan.py`、`src/core/demon_factors.py`、`src/web/migrations.py`、`src/bootstrap/leader_services.py`、`src/web/api/decisions.py`、`frontend/packages/api/src/decisions.ts`、`frontend/src/pages/DecisionLedger.tsx`、`frontend/src/components/SignalBaselineSection.tsx`。
+- 范围：系统信号分类、严格首见、交易日对账、冻结名单、聚合快照及决策账本。未覆盖旧 `signal_snapshots`、个人成交、券商执行、历史逐日限价核证、样本外有效性与生产验收。
 
-## 1. 要解决的问题
+## 哪些信号可以比较
 
-`decision_log.stats()` 给的是**裸胜率**（T+n 收益 > 0 的占比）。牛市中「随便买」都赚，熊市中
-「任何信号」都亏 —— 裸胜率把**大盘 β** 混进了信号贡献。要判断信号有没有增量，必须减去
-**同一时间、同一批可交易标的**的无条件收益。
+账本按 `signal_kind` 分类，先查映射，再按关键词，最后归入未分类。分类不代表具备可比样本。现有冻结入口是系统共振 `resonance3`、GS 交叉 `gs_cross`、妖股因子 `demon_pool`。候选集合是该次扫描的实际范围（含增量批次），不等于全市场。其他类型或没有冻结记录的历史信号只展示覆盖和缺口，不从事后存活行情重建名单。
 
-## 2. 四个「同」
+1. `verified` 只认可系统假设和系统首条事件，要求来源、算法、运行、池版本、首见、摘要、信号日数据及账本内容匹配，时间带时区且落在上海当日收盘后、不在未来。仅日期、个人或未知范围、后续修订版不能抬级。这里验证的是系统留痕，不证明供应商历史数据从未修订。
+2. 首见未证但账本同日创建的归 `recorded_same_day`，其余归 `unverified`。两档单列，不产生配对增量。三档不能合并为可信成绩。
+3. **首见通过还不够**。迁移 263 的 `signal_candidate_pool` 只追加，保留同日同类首批候选、入选名单、名额 K、时间与版本。核对名单指纹、批次、时刻、全部入选标的和名额；任一不符或剩余不足 K，整日不可核验。不得以个人池或事后行情补位。
 
-| 维度 | 定义 | 代码落点 |
-|---|---|---|
-| 同日 | 基准只取信号所在交易日，不做「最近 N 日」替代 | `compute()` 逐 `day` 配对 |
-| 同池 | `klines` 中 `market='CN' AND period='1d' AND adjust='qfq'`；同一套过滤：缺第 n 根 K 线 / 日历跨度超护栏 / 涨跌停不可成交 同规则 | `_iter_symbol_bars()` + `_day_outcome()` |
-| 同额 | 每只标的 1 份名义金额（等权）；**每个交易日一票**：先算当日组均值，再对日取等权平均 | `_excess()` / `_pair()` |
-| 同期 | 同一持有期 n ∈ {1,3,5} 个**可用** K 线（不是自然日）；gross 与基准同日同 n；exec 卖出根 `max(n,2)`（T+1） | `_day_outcome()` |
+## 配对与分母
 
-增量 = 信号日均值 − 同日同池基准日均值；配对只保留两侧同日都有值的交易日。
+取行情前，按 `baseline-v2|日期|信号类型|池版本|代码` 的 SHA-256 排序，从未入选成员无放回取 K 只。不同持有期复用同一对照；每只名义金额相同。任一侧缺一只，该日该口径整组不参与，不重抽。`match.planned_slots` 是可核验计划名额，`paired_slots` 是模拟执行两侧均完整的名额。`n_rows` 为原账本行，单侧有行情不等于配对成功。`market_reference` 是行情覆盖范围内的毛收益背景，不参与配对。
 
-## 3. 两种收益口径（永不混算）
+每个交易日分别求两组均值，再求日差的等权平均。收益为百分比，胜率增量用百分点。按交易日有放回重采样（默认 1000 次），给出 95% 区间；不按股票行独立抽样。区间不覆盖重新选择对照的变动，也不消除跨日持有期重叠。默认少于 30 个模拟执行配对名额或 20 个配对日不报增量；不能用毛收益天数替代。情绪周期和上证 20 日均线位置、斜率分别分层，各层独立验样本，指数缺日或不足记未知。
 
-- `gross`：信号日**收盘** → 第 n 根**收盘**。与既有账本 `ret_t1/t3/t5` 同口径，用于对账；
-  已知偏乐观（收盘信号不可能在收盘成交）。
-- `exec`：**次日开盘**买入 → 卖出根 `max(n, 2)` 收盘卖出，扣往返成本；一字涨停买不进 / 一字跌停卖不出剔除。
-  n≥2 时卖出根与 gross 相同；**n=1 时因 A 股 T+1（当日买入不能当日卖出）顺延到买入次一交易日收盘**，
-  所以 n=1 的 exec 与 gross 不是同一根，只能各自与同口径基准比。这是决策相关口径。
+## 日线与模拟执行
 
-成本默认（基点 bp = 0.01%）：单边滑点 5 + 单边佣金 2.5，卖出印花税 5 ⇒ 往返
-`2×5 + 2×2.5 + 5 = 20bp`。过户费（0.001%）量级过小未计。成本可在 `compute(cost_bps=...)` 覆盖，
-写入快照 `cost_bps` 列，页面显示。
+仅用 TQ 前复权 CN 日线，按上海交易日匹配，收盘前不取当日柱。重复、坏柱、零量、缺交易日或跨度超护栏不顺延，不用零收益替代。账本标记缺锚点或停牌跨期的信号单列为未知。
 
-## 4. 不可成交 / 未知
+- `gross`：信号日收盘至第 n 个交易日收盘（n=1、3、5），只用于对账。
+- `exec`：次交易日开盘模拟买入，第 `max(n,2)` 个交易日收盘卖出。T+1 不能当天卖出，故 n=1 与毛收益的退出日不同。默认往返 20bp（滑点 5bp × 2、佣金 2.5bp × 2、卖出印花税 5bp），不含过户费与额外市场冲击。按持有收益观察，卖出信号不等于做空。
+- MAE：入场至退出期间最低价相对入场开盘价的变化率，逐标的计算后按同一配对日口径聚合，不是组合最大回撤。
+- 前复权 OHLC 不能核实历史 ST、除权参考价、涨跌停价或排队成交。开盘等于最高或退出收盘等于最低时，执行记未知；逆向一字另列模拟买不进或卖不出，属于上述未知的子集，不能相加。信号、对照同规则。可模拟不代表实际成交。
 
-- `untradable_entry`：次日一根 `open == high == low` 且 `open ≥ 涨停价 − 0.011`（分位四舍五入容差）。
-- `untradable_exit`：卖出根（`max(n,2)` 根）`open == high == low` 且 `open ≤ 跌停价 + 0.011`。
-- 涨跌停幅度：创业板/科创板 20%、北交所 30%、其余主板 10%（`limit_rules`，显式 `is_st=False`）。
-  **ST 名称不可得 ⇒ 其 5% 封板会被低估为「未涨停」**，页面/返回值已注明，属「未知」而非「已证可成交」。
-- `unknown`（收益全 `None`、**绝不当 0**）包含：池内完全没有该标的 K 线（`no_symbol_bars`）、
-  信号日无 K 线（`no_anchor`）、缺所需第 n 根（`no_exit_bar`）、日历跨度超护栏（`stale`/`span_guard`）、
-  账本 `outcome_state='suspended_gap'`（**与 `decision_log.stats()` 同口径剔除**，并在 `note` 里报剔除行数）。
-  任何一条都不静默丢行。
+## 运行与验证
 
-## 5. 不确定性：按交易日聚类
+迁移 262 `signal_baseline_snapshot` 按日期、种类、可见性档和期限唯一。同日写入在一个事务内切换版本，旧分组失效；读取仅认当前算法。选主后注册上海交易日 18:50 任务，晚于计划回填时间不等于数据已齐。错过宽限期可能跳过；登录用户 `GET /api/decisions/signal-baseline` 只读聚合，页面重读不触发计算。管理员可 `POST /api/decisions/signal-baseline/refresh` 重算。
 
-同一天几十只票共享同一波大盘与题材冲击，**按样本条数算标准误会把 n 虚高几十倍**。因此：
-
-- 先算每个交易日的配对差 Δd = 信号日均值 − 同日池均值；
-- 对 Δd 序列做有放回 bootstrap（默认 1000 次，种子 = `sha256(kind|cohort|horizon|field|as_of)` 前 12 位），
-  取 2.5% / 97.5% 分位为 95% 区间；
-- 配对交易日 < `MIN_DAYS`（20）或信号行 < `MIN_SAMPLE`（30）⇒ 指标与区间一律 `None`，
-  只报样本量与原因。
-
-页面在区间跨 0 时显式标注「跨 0」，不把不显著说成有效。
-
-## 6. 严格可见性与历史隔离（三档，永不合并）
-
-| cohort | 判定 | 用途 |
-|---|---|---|
-| `verified` | `decision_hypothesis.first_seen_at` 可识别且**不晚于信号日**，`first_seen_state ∈ {exact, date_only}` | **唯一主结论** |
-| `recorded_same_day` | 无首次可见证据，但账本 `created_at` 与信号日同天 | 隔离参考（「同日留痕，可见时刻未证」） |
-| `unverified` | 其余（含归属不可证的历史行） | 隔离，不并入任何结论 |
-
-首次可见**晚于**信号日 ⇒ 属事后才看见（前视），一律不算 `verified`。
-三档在 `signal_baseline_snapshot` 里是**不同的行**（唯一键含 `cohort`），任何读取路径都不可能合并。
-
-## 7. 环境分层
-
-- `regime`：账本 `regime` 列（冰点/修复/发酵/高潮/退潮/unknown），逐层重算配对增量；
-- `env`：`index_daily`(code=000001, CN) 收盘 vs 20 日均线 + 20 日均线斜率 ⇒ up/down/range；
-  指数历史不足或缺失 ⇒ `unknown`（不猜）。
-- 分层同样要求该层样本行 ≥ 30 且配对交易日 ≥ 20，否则 `insufficient=true`、增量 `None`。
-
-## 8. 落库与调度
-
-- 表：`signal_baseline_snapshot`（迁移 262），唯一键 `(as_of_date, signal_kind, cohort, horizon)`，
-  `UPDATE → INSERT` 幂等（同快照日重跑只更新，不堆行）。
-- 调度：交易日 **18:50**（`decision-signal-baseline-daily`），在决策回填 18:35 与假设到期扫描 18:40
-  之后，保证当日 K 线与 T+n 回填已就绪；非交易日跳过；`daily_job` 永不抛异常。
-- 手动：`POST /api/decisions/signal-baseline/refresh`（管理员）。
-- 读取：`GET /api/decisions/signal-baseline`（登录用户；只读快照，不现算全市场）。
-
-## 9. 已知边界（不要当成能力）
-
-1. 基准是**等权全池**，不是市值加权/指数基准；指数对比是环境分层，不是基准本身。
-2. `gross` 口径收盘买入不可执行，只用于与既有账本对账。
-3. ST 名称缺失导致其涨停幅度按非 ST 计算（见 §4）。
-4. 停牌跨期用**日历护栏**近似（不是交易日历精确跨度）；超护栏样本记 `stale` 并剔除。
-5. 只算收益率，不算资金曲线、仓位与冲击成本（大资金滑点会高于 5bp 假设）。
-6. 严格可见样本需要 `decision_hypothesis` 有首次证据；历史存量行不会自动变成 `verified`。
-7. `exec` 的 n=1 因 T+1 顺延一根，与 `gross` 的 n=1 不是同一退出根；跨口径直接比较会混入一天行情，
-   页面/接口分别展示，不合并成单一「超额收益」。
+回归：`tests/test_signal_baseline.py`、`tests/test_signal_baseline_api.py`、`tests/test_signal_baseline_pg.py`、`frontend/tests/components/signal-baseline.test.tsx`。PG 用 `SIDA_BASELINE_PRIVATE_PG=1` 启动私有临时实例，另加 `SIDA_BASELINE_TIMESCALE=1` 验 hypertable。事务回退验证新增表撤销且旧账本保留；上线前仍须独立备份和恢复校验，不对生产表做删除式回退。

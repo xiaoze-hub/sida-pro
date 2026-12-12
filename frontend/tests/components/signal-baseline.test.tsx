@@ -32,6 +32,9 @@ function item(over: Record<string, unknown> = {}) {
     cohort: 'recorded_same_day',
     cohort_label: '同日留痕（可见时刻未证）',
     horizon: 1,
+    match: { planned_slots: 42, paired_slots: 40, unverified_days: 1,
+      control_entry: 0, control_exit: 0, control_unknown: 2 },
+    market_reference: { n_days: 26, gross_avg_ret_pct: 0.16 },
     n_signal: 40,
     n_days: 25,
     insufficient: false,
@@ -77,7 +80,7 @@ const BASE = {
   as_of_date: '20261212',
   window_days: 180,
   cost_bps: 20,
-  baseline_mode: 'same_day_same_pool_equal_weight',
+  baseline_mode: 'frozen_pool_equal_slots_v2',
   universe_size: 5579,
   cohorts: { verified: 0, recorded_same_day: 3, unverified: 2 },
   cohort_labels: {
@@ -106,9 +109,21 @@ describe('SignalBaselineSection · 同池量化对照', () => {
     expect(screen.getByRole('tab', { name: /历史未验证（隔离，不并入结论）（2）/ })).toBeTruthy()
   })
 
-  it('切到同日留痕后显示增量 / 区间 / 不可成交计数，并原样透传后端值', async () => {
+  it('隔离档即使载荷混入数字也不显示严格增量', async () => {
     render(<SignalBaselineSection />)
-    fireEvent.click(await screen.findByRole('tab', { name: /同日留痕（可见时刻未证）（3）/ }))
+    fireEvent.click(await screen.findByRole('tab', { name: /同日留痕/ }))
+    fireEvent.click(await screen.findByRole('button', { name: /展开 resonance3/ }))
+    expect(screen.queryByText('+1.25%')).toBeNull()
+    expect(screen.queryByText(/1.60%/)).toBeNull()
+    expect(screen.getByText(/信号 -- vs 基准 --/)).toBeTruthy()
+    expect(screen.getByText(/市场参考.*0.16%/)).toBeTruthy()
+  })
+
+  it('可核验样本显示增量、区间、冻结名额和对照缺失', async () => {
+    mocks.signalBaseline.mockResolvedValue({ ...BASE, items: [item({ cohort: 'verified' })] })
+    render(<SignalBaselineSection />)
+    expect(await screen.findByText(/配对名额 40\/42/)).toBeTruthy()
+    expect(screen.getByText(/对照未知 2/)).toBeTruthy()
     await waitFor(() => expect(screen.getByText('resonance3')).toBeTruthy())
     expect(screen.getByText('+1.25%')).toBeTruthy() // 收益增量（后端 1.25%）
     expect(screen.getByText('+7.00pp')).toBeTruthy() // 胜率增量
@@ -122,6 +137,7 @@ describe('SignalBaselineSection · 同池量化对照', () => {
       ...BASE,
       items: [
         item({
+          cohort: 'verified',
           exec: {
             ...item().exec,
             excess_ret_ci: [-0.3, 1.9],
@@ -130,7 +146,6 @@ describe('SignalBaselineSection · 同池量化对照', () => {
       ],
     })
     render(<SignalBaselineSection />)
-    fireEvent.click(await screen.findByRole('tab', { name: /同日留痕/ }))
     await waitFor(() => expect(screen.getByText(/跨 0/)).toBeTruthy())
   })
 
@@ -179,5 +194,14 @@ describe('SignalBaselineSection · 同池量化对照', () => {
     render(<SignalBaselineSection />)
     await waitFor(() => expect(screen.getByText(/暂无快照/)).toBeTruthy())
     expect(screen.getByText(/不补造/)).toBeTruthy()
+  })
+
+  it('重读失败保留旧快照并标明状态', async () => {
+    mocks.signalBaseline.mockResolvedValueOnce(BASE).mockRejectedValueOnce(new Error('offline'))
+    render(<SignalBaselineSection />)
+    fireEvent.click(await screen.findByRole('button', { name: /重读快照/ }))
+    expect(await screen.findByText(/更新失败.*保留/)).toBeTruthy()
+    expect(screen.getByText(/20261212/)).toBeTruthy()
+    expect(screen.getByRole('tab', { name: /严格可见/ })).toBeTruthy()
   })
 })

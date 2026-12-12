@@ -281,6 +281,17 @@ export interface SignalBaselineCaliber {
 }
 
 export interface SignalBaselineItem {
+  category_label?: string
+  n_rows?: number
+  match?: {
+    planned_slots: number
+    paired_slots: number
+    unverified_days: number
+    control_unknown: number
+    control_entry: number
+    control_exit: number
+  }
+  market_reference?: { n_days: number; gross_avg_ret_pct: number | null }
   signal_kind: string
   category: string
   cohort: 'verified' | 'recorded_same_day' | 'unverified' | string
