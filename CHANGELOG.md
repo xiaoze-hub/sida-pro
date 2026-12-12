@@ -1,5 +1,23 @@
 ## [未发布]
 
+### fix-调度器选主缺口：standby 周期重抢租约并在 leader 退出后真正接手（2026-12-12）
+
+- 真实缺陷（12-11 两个 cron 静默跳过的根因）：`scheduler_leader.try_acquire` 只在进程启动后
+  40s 内抢一次租约，抢不到就让位；`startup.py` 里 `if _leader_ok:` 的整块注册（调度器、价格提醒、
+  模拟盘、宽度、期指、微信 BOT 等 1370 行）根本不执行，且 standby **没有任何重抢线程** ——
+  leader 进程退出后 Redis 键 30s 过期也没人接手，整个调度体系停摆且没有任何失败回执。
+- 把这块拆成 `src/bootstrap/leader_services.py::start_leader_services()`（可重入：同进程只注册
+  一次，重复调用直接返回，避免重复建调度器/重复注册 job/重复起微信 BOT），由
+  `scheduler_leader.attach_services()` 注入；抢到租约（启动时或 standby 重抢）都会调用它。
+- `scheduler_leader` 新增 standby 周期重抢（30s + 0~6s jitter，Redis 故障指数退避至 120s）、
+  状态机 `init/leader/standby/failed/won_but_unregistered`；抢到租约但服务注册失败 →
+  状态 `won_but_unregistered` + **主动释放租约**（宁可没人跑也不占着锁 fail-open），
+  续期线程同时退出，不许偷偷抢回。
+- 常驻项与租约项分离：`rt._kline_oneoff_loop`、WS Hub/pubsub、收盘看门狗、种子/认证留在
+  lifespan（每个 worker 都该有；WS 推送是按进程投递，多 worker 各装一份不会重复推送）。
+  租约项清单见 `docs/scheduler_leader_lease_scope.md`。
+- 接手时延上界 `TTL 30s + 30s + 6s = 66s`；实测假时钟 35.3s、真 PG+APScheduler 2.12s。
+
 ### release-v0.11.69（2026-12-12 行情事实就绪 · 发布门禁）
 
 - P0 阶段整体发布：交易所时区收盘对账（12-11 日K/宽度/期指失约根因与自动恢复）、
