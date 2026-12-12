@@ -196,7 +196,7 @@ def backfill_incremental(symbols: list[str], names: dict[str, str] | None = None
     }
 
 
-def recompute_factors(symbols: list[str] | None = None) -> dict:
+def recompute_factors(symbols: list[str] | None = None, *, system_batch: bool = False) -> dict:
     """因子重算并落库(存档)。symbols=None → 全市场有事件的股票。
 
     单次批量拉取近一年事件分组重算, 每股一条 upsert(最新快照口径)。
@@ -243,6 +243,7 @@ def recompute_factors(symbols: list[str] | None = None) -> dict:
     updated = 0
     factor_date = datetime.now(_CST).strftime("%Y%m%d")
     ledger_candidates: list[dict] = []
+    persisted = False
     db = SessionLocal()
     try:
         for sym, events in targets.items():
@@ -299,6 +300,7 @@ def recompute_factors(symbols: list[str] | None = None) -> dict:
                 logger.warning("因子写库 %s 失败: %s", sym, e)
                 db.rollback()
         db.commit()
+        persisted = True
     except Exception as e:  # noqa: BLE001
         logger.warning("因子落库整体失败: %s", e)
         db.rollback()
@@ -306,11 +308,13 @@ def recompute_factors(symbols: list[str] | None = None) -> dict:
         db.close()
     # 决策账本留痕(signal_kind=demon_pool): 入池(非普通)的妖股因子写账本, 供命中率统计;
     # 失败只 warn, 不影响因子落库主流程。
-    logged = _log_demon_signals(ledger_candidates)
+    # 仅系统成功增量批次；手工指定票、补历史事件、写库不齐不能反推旧池。
+    universe = list(targets) if system_batch and persisted and updated == len(targets) else None
+    logged = _log_demon_signals(ledger_candidates, universe=universe)
     return {"factor_date": factor_date, "updated": updated, "logged": logged}
 
 
-def _log_demon_signals(candidates: list[dict]) -> int:
+def _log_demon_signals(candidates: list[dict], *, universe: list[str] | None = None) -> int:
     """把"入池"妖股因子写决策账本(signal_kind=demon_pool)。
 
     每条必须带 `price_at_signal`(最新涨停事件收盘价) —— 拿不到价的**不写该条**(不硬填 0)。
@@ -329,7 +333,8 @@ def _log_demon_signals(candidates: list[dict]) -> int:
                     "symbol": c.get("symbol"),
                     "trade_date": day,
                     "price": float(price),
-                    "context": {"grade": c.get("grade"), "total": c.get("total")},
+                    "context": {"grade": c.get("grade"), "total": c.get("total"),
+                                "bar_date": day, "scan_complete": universe is not None},
                 }
             )
         except Exception as exc:  # noqa: BLE001 —— 单条异常不拖垮
@@ -338,6 +343,10 @@ def _log_demon_signals(candidates: list[dict]) -> int:
         return 0
     from src.core.decision_log import record_many_safe
 
+    if universe and len(rows) == len(candidates):
+        from src.core.signal_pool import freeze_batch
+
+        freeze_batch("demon_pool", universe, rows)
     n = record_many_safe(rows, source="demon_factors")
     if n:
         logger.info("决策账本: 妖股因子入池 %s 条已留痕", n)
@@ -355,7 +364,10 @@ def update_pipeline(symbols: list[str] | None = None) -> dict:
         syms = symbols or list(names.keys())
         inc = backfill_incremental(syms, names)
         touched = inc.get("touched") or []
-        rec = recompute_factors(touched if touched else None if symbols is None else symbols)
+        if symbols is None and touched and inc.get("ok") is True and inc.get("failed") == 0:
+            rec = recompute_factors(touched, system_batch=True)
+        else:
+            rec = recompute_factors(touched or symbols)
         inc_ok = bool(inc.get("ok", True))
         out = {"incremental": inc, "factors": rec, "ok": inc_ok}
         if inc_ok:

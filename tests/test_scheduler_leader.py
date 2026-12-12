@@ -3,7 +3,18 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pytest
+
 from src.core import scheduler_leader as sl
+
+
+@pytest.fixture(autouse=True)
+def _isolate_leader_state():
+    """进程级隔离: 前面的用例跑过真 lifespan 后会残留 attach_services 的回调/事件循环,
+    不清就会让本文件的 try_acquire 走 stale hook → 恒 won_but_unregistered(实测全量第 579 个文件起 10 连红)。"""
+    sl.reset_for_tests()
+    yield
+    sl.reset_for_tests()
 
 
 class FakeRedis:

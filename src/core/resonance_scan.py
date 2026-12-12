@@ -431,7 +431,14 @@ def scan(limit: int | None = None, *, trade_date: str | None = None, on_progress
             for r in rows
             if r.get("resonance")
         ]
-        n_logged = record_many(get_write_engine(), payload, source="resonance_scan")
+        engine = get_write_engine()
+        if complete and not limit and payload and all(
+            str(item["context"]["bar_date"]).replace("-", "") == day for item in payload
+        ):
+            from src.core.signal_pool import freeze_batch
+
+            freeze_batch("resonance3", pool, payload, engine=engine, run_id=run_id)
+        n_logged = record_many(engine, payload, source="resonance_scan")
         if payload:
             logger.info("决策日志: 三指标共振 %s/%s 只已留痕", n_logged, len(payload))
     except Exception as e:  # noqa: BLE001

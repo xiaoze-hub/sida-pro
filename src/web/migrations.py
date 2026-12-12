@@ -7666,6 +7666,116 @@ END
         )
 
 
+def _m262_signal_baseline_snapshot(conn: Connection) -> None:
+    """同池基准增量快照（2026-12-12, P2a）。
+
+    为什么需要：`decision_log.stats` 只给**裸胜率**，牛熊会把它整体抬高/压低，
+    看不出信号本身有没有 α。本表存「同日 · 同池 · 等权 · 同期」基准配对后的**增量**，
+    由 `src/core/signal_baseline.py` 计算、18:50 刷新，接口只读。
+
+    诚实口径（表结构强制）：
+    - `cohort` 三档（verified / recorded_same_day / unverified）**分行存**，
+      任何读取路径都不可能把未验证历史混进严格可见结论；
+    - 样本不足行照存（`insufficient=1`），但所有指标列为 NULL —— 不存半成品数字；
+    - 涨跌停不可成交、缺 K 线未知、聚类区间分别单列，不折进均值。
+
+    唯一键 `(as_of_date, signal_kind, cohort, horizon)`：同一快照日重跑只更新，不堆行。
+    """
+    if not _has_table(conn, "signal_baseline_snapshot"):
+        pk = "SERIAL PRIMARY KEY" if _dialect_is_pg(conn) else "INTEGER PRIMARY KEY AUTOINCREMENT"
+        conn.execute(
+            text(
+                f"""
+CREATE TABLE signal_baseline_snapshot (
+  id {pk},
+  as_of_date VARCHAR(8) NOT NULL,
+  window_days INTEGER NOT NULL DEFAULT 0,
+  signal_kind VARCHAR(64) NOT NULL,
+  category VARCHAR(32) NOT NULL DEFAULT '',
+  cohort VARCHAR(24) NOT NULL,
+  horizon INTEGER NOT NULL,
+  n_signal INTEGER NOT NULL DEFAULT 0,
+  n_days INTEGER NOT NULL DEFAULT 0,
+  universe_size INTEGER NOT NULL DEFAULT 0,
+  win_rate DOUBLE PRECISION,
+  avg_ret_pct DOUBLE PRECISION,
+  mae_pct DOUBLE PRECISION,
+  baseline_win_rate DOUBLE PRECISION,
+  baseline_avg_ret_pct DOUBLE PRECISION,
+  baseline_mae_pct DOUBLE PRECISION,
+  excess_win_pp DOUBLE PRECISION,
+  excess_ret_pct DOUBLE PRECISION,
+  excess_mae_pp DOUBLE PRECISION,
+  excess_win_ci_low DOUBLE PRECISION,
+  excess_win_ci_high DOUBLE PRECISION,
+  excess_ret_ci_low DOUBLE PRECISION,
+  excess_ret_ci_high DOUBLE PRECISION,
+  gross_n INTEGER NOT NULL DEFAULT 0,
+  gross_win_rate DOUBLE PRECISION,
+  gross_avg_ret_pct DOUBLE PRECISION,
+  gross_baseline_win_rate DOUBLE PRECISION,
+  gross_baseline_avg_ret_pct DOUBLE PRECISION,
+  gross_excess_win_pp DOUBLE PRECISION,
+  gross_excess_ret_pct DOUBLE PRECISION,
+  untradable_entry INTEGER NOT NULL DEFAULT 0,
+  untradable_exit INTEGER NOT NULL DEFAULT 0,
+  unknown_n INTEGER NOT NULL DEFAULT 0,
+  cost_bps DOUBLE PRECISION,
+  insufficient INTEGER NOT NULL DEFAULT 0,
+  baseline_mode VARCHAR(48) NOT NULL DEFAULT '',
+  strata_json TEXT NOT NULL DEFAULT '[]',
+  note TEXT NOT NULL DEFAULT '',
+  algorithm VARCHAR(48) NOT NULL DEFAULT '',
+  computed_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+)
+"""
+            )
+        )
+    conn.execute(
+        text(
+            "CREATE UNIQUE INDEX IF NOT EXISTS ux_signal_baseline_key "
+            "ON signal_baseline_snapshot(as_of_date, signal_kind, cohort, horizon)"
+        )
+    )
+    conn.execute(
+        text(
+            "CREATE INDEX IF NOT EXISTS ix_signal_baseline_asof "
+            "ON signal_baseline_snapshot(as_of_date DESC)"
+        )
+    )
+
+
+def _m263_signal_candidate_pool(conn: Connection) -> None:
+    """P2a：按系统生产批次冻结名单及已选名额。历史账本不反推、不回填。"""
+    conn.execute(text("""
+        CREATE TABLE IF NOT EXISTS signal_candidate_pool (
+            trade_date VARCHAR(8) NOT NULL, signal_kind TEXT NOT NULL,
+            run_id TEXT NOT NULL, source TEXT NOT NULL, algorithm TEXT NOT NULL,
+            frozen_at TEXT NOT NULL, pool_version TEXT NOT NULL,
+            candidates_json TEXT NOT NULL, picks_json TEXT NOT NULL,
+            slots INTEGER NOT NULL CHECK (slots > 0),
+            PRIMARY KEY(trade_date, signal_kind), UNIQUE(run_id, signal_kind)
+        )
+    """))
+    _add_column_if_missing(conn, "signal_baseline_snapshot", "detail_json",
+                           "ALTER TABLE signal_baseline_snapshot ADD COLUMN detail_json TEXT")
+    if _dialect_is_pg(conn):
+        conn.execute(text("""
+            CREATE OR REPLACE FUNCTION signal_pool_immutable() RETURNS trigger AS $$
+            BEGIN
+              RAISE EXCEPTION 'signal_candidate_pool is append-only';
+            END;
+            $$ LANGUAGE plpgsql
+        """))
+        conn.execute(text("DROP TRIGGER IF EXISTS trg_pool_immutable ON signal_candidate_pool"))
+        conn.execute(text("CREATE TRIGGER trg_pool_immutable BEFORE UPDATE OR DELETE OR TRUNCATE "
+                          "ON signal_candidate_pool FOR EACH STATEMENT EXECUTE FUNCTION signal_pool_immutable()"))
+    else:
+        for op in ("UPDATE", "DELETE"):
+            conn.execute(text(f"CREATE TRIGGER IF NOT EXISTS trg_pool_{op} BEFORE {op} "
+                              "ON signal_candidate_pool BEGIN SELECT RAISE(ABORT, 'append-only'); END"))
+
+
 def _m260_fact_observation_columns(conn: Connection) -> None:
     """行情/网关观测列（2026-12-12, P0b）。
 
@@ -8311,6 +8421,9 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(259, "pro_redeem_codes", _m259_pro_redeem_codes),
     Migration(260, "fact_observation_columns", _m260_fact_observation_columns),
     Migration(261, "decision_hypothesis_journal", _m261_decision_hypothesis_journal),
+    # 同池基准增量快照(P2a): 同日同池等权配对 + 交易日聚类区间 + 成本/涨跌停口径。
+    Migration(262, "signal_baseline_snapshot", _m262_signal_baseline_snapshot),
+    Migration(263, "signal_candidate_pool", _m263_signal_candidate_pool),
 )
 
 

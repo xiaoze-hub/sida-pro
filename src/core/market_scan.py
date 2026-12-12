@@ -189,7 +189,8 @@ def _compact_date(value) -> Optional[str]:
     return s or None
 
 
-def _log_gs_signals(metrics: Sequence[dict], trade_date: Optional[str] = None) -> int:
+def _log_gs_signals(metrics: Sequence[dict], trade_date: Optional[str] = None, *,
+                    universe: Sequence[str] | None = None) -> int:
     """把最近一次 GS 交叉(G 买 / S 卖)写决策账本(signal_kind=gs_cross)。
 
     每条必须带**信号时点**收盘价(`gs_cross_price`) —— 拿不到价的**不写该条**(不硬填 0)。
@@ -219,6 +220,8 @@ def _log_gs_signals(metrics: Sequence[dict], trade_date: Optional[str] = None) -
                     "trade_date": str(day).replace("-", ""),
                     "price": float(price),
                     "context": {
+                        "bar_date": _compact_date(m.get("close_date")),
+                        "scan_complete": universe is not None and bool(m.get("gs_cross_date")),
                         "side": side,
                         "status": m.get("gs_cross_status") or "已确认",
                         "gs_state": m.get("gs_state"),
@@ -231,6 +234,11 @@ def _log_gs_signals(metrics: Sequence[dict], trade_date: Optional[str] = None) -
         return 0
     from src.core.decision_log import record_many_safe
 
+    if universe and all(r["context"]["scan_complete"] and r["context"]["bar_date"] == trade_date
+                        for r in rows if r["trade_date"] == trade_date):
+        from src.core.signal_pool import freeze_batch
+
+        freeze_batch("gs_cross", universe, rows)
     n = record_many_safe(rows, source="market_scan_gs")
     if n:
         logger.info("决策账本: GS 买卖点 %s 条已留痕", n)
@@ -451,6 +459,7 @@ def scan(
           "zljc": {...} | None,    # ZLJC 主力进出(明盘参考)
         }
     """
+    public_scan = symbols is None and bars_days == DEFAULT_BARS_DAYS
     if symbols is None:
         symbols = _default_cn_universe()
     else:
@@ -519,7 +528,10 @@ def scan(
 
     # 决策账本覆盖(2026-10-10 P1-1): 把今日新出 GS 买卖点同步留痕(signal_kind=gs_cross),
     # 使 GS 信号命中率可统计; 失败只 warn, 不影响扫描返回。
-    logged = _log_gs_signals(metrics, trade_date=datetime.now().strftime("%Y%m%d"))
+    from src.core.signal_pool import now_cst
+
+    logged = _log_gs_signals(metrics, trade_date=now_cst()[:10].replace("-", ""),
+                             universe=symbols if public_scan and not skipped else None)
 
     return {
         "generated_at": datetime.now().isoformat(timespec="seconds"),

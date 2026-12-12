@@ -61,13 +61,29 @@ class _FakeSched:
 
 @pytest.fixture(autouse=True)
 def _reset_leader_state():
-    sl._acquired = False
-    sl._state = "init"
+    sl.reset_for_tests()
     scheduler_registry.clear()
     yield
-    sl._acquired = False
-    sl._state = "init"
+    sl.reset_for_tests()
     scheduler_registry.clear()
+
+
+def test_reset_for_tests_clears_leaked_lifespan_hook():
+    """真 lifespan 跑过之后会残留 attach_services 回调与已关闭的事件循环(生产只在退出时);
+
+    测试必须能自己清干净, 否则后续选主用例拿到 stale hook, 抢到租约也恒判未注册。
+    """
+    import asyncio
+
+    sl._start_hook = lambda: False
+    _loop = asyncio.new_event_loop()
+    _loop.close()
+    sl._loop = _loop
+    sl._registered = True
+    sl._lease_abandoned = True
+    sl.reset_for_tests()
+    assert sl.leader_state_detail()["has_start_hook"] is False
+    assert sl.leader_state() == "init"
 
 
 # ── try_acquire 选主 ──────────────────────────────────────────────
