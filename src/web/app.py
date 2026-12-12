@@ -44,6 +44,7 @@ from src.web.api import (
     tdx,
     shadow,
     behavior_lab,
+    time_machine,
     ths,
     darkflow,
     decision_pioneer,
@@ -797,6 +798,14 @@ app.include_router(
     behavior_lab.router,
     prefix="/api/behavior-lab",
     tags=["behavior-lab"],
+    dependencies=protected,
+)
+# P3b 决策时光机（历史逐日回放：行情/资金/事件/信号/计划/AI/持仓同帧，严格隐藏未来）。
+# 纯读；个人层（计划/持仓/观察池/交割单/个人假设）按 JWT 主体隔离。
+app.include_router(
+    time_machine.router,
+    prefix="/api/time-machine",
+    tags=["time-machine"],
     dependencies=protected,
 )
 app.include_router(

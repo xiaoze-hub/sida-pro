@@ -85,6 +85,7 @@ const zhCN = {
     darkFundTop: '暗盘资金',
     caliberCompare: '口径对照',
     decisionLedger: '决策账本',
+    timeMachine: '决策时光机',
     lhb: '龙虎榜',
     nationalTeam: '国家队动向',
     warReport: '主力战报',

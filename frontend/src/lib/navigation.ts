@@ -115,6 +115,8 @@ export const NAV_ITEMS: readonly NavItem[] = [
   // 决策域: 决策账本 + 口径对照 + 因子有效性(证据链, 不是账户视图)
   { to: '/caliber-compare', labelKey: 'nav.caliberCompare', icon: Activity, group: 'decision', mobile: 'more', perm: 'view_forecast', keywords: ['口径', 'L2', '暗盘'] },
   { to: '/decision-ledger', labelKey: 'nav.decisionLedger', icon: ClipboardList, group: 'decision', mobile: 'more', perm: 'view_quotes', keywords: ['决策', '账本'] },
+  // 决策时光机(P3b): 历史逐日回放 —— 严格隐藏未来, 当时可见与回溯修订分标, 四任务共用同一条时间轴。
+  { to: '/time-machine', labelKey: 'nav.timeMachine', icon: Clock, group: 'decision', mobile: 'more', perm: 'view_quotes', keywords: ['时光机', '回放', '复盘', '历史', '当时可见'] },
   { to: '/factor-ic', labelKey: 'nav.factorIC', icon: FlaskConical, group: 'decision', mobile: 'more', perm: 'view_quotes', keywords: ['因子', 'IC'] },
   // 龙虎榜(2026-11-09): 独立工作区 —— 按日看榜 + 选股看买卖席位, 属资金证据域。
   { to: '/lhb', labelKey: 'nav.lhb', icon: List, group: 'decision', mobile: 'more', perm: 'view_quotes', keywords: ['龙虎榜', '席位', '营业部', '游资'] },
