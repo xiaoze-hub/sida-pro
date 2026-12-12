@@ -103,23 +103,42 @@ def sample_dde_once(
     markets=None,
     batch_size=None,
     sample_ts: str | None = None,
+    progress=None,
 ) -> dict:
     """落一次全市场 DDE 采样 → 序列表。返回摘要(失败不抛, 以 ok=False 表达)。
 
     db 缺省自开 SessionLocal(供 cron); 测试可注入。
+    `progress`: (done, total, market) → 供作业框架写心跳(挂死的扫描才会被区分出来)。
     """
     from src.core.dark_fund_scan import DEFAULT_BATCH, DEFAULT_MARKETS, scan_dde_universe
 
     markets = markets or DEFAULT_MARKETS
     batch_size = batch_size or DEFAULT_BATCH
 
-    uni = scan_dde_universe(markets=tuple(markets), batch_size=batch_size, l2=l2)
+    uni = scan_dde_universe(markets=tuple(markets), batch_size=batch_size, l2=l2,
+                            progress=progress)
     rows = uni.get("rows") or []
     if not rows:
+        # 空扫描要把**诊断**带出来: 全市场 N 只 / M 批 → 空批 X / 异常批 Y / 最后一条错误。
+        # 旧文案「数据源不可用或未登录」把「并发会话被顶掉」「真无数据」「抛异常」混成一句,
+        # 运维只能靠猜(2026-12-12 复盘: 26 条同类失败, 无从定位)。
+        reason = "DDE 全市场扫描返回空"
+        if uni.get("universe"):
+            reason += (f"(全市场 {uni['universe']} 只 / {uni.get('batches', 0)} 批: "
+                       f"空批 {uni.get('empty_batches', 0)}, "
+                       f"异常批 {uni.get('failed_batches', 0)})")
+        else:
+            reason += "(全市场码表为空: thsdk 未登录或代码表接口异常)"
+        if uni.get("last_error"):
+            reason += f"; 最后错误: {uni['last_error']}"
         return {
             "ok": False,
-            "reason": "DDE 全市场扫描返回空(数据源不可用或未登录)",
+            "reason": reason,
             "universe": uni.get("universe", 0),
+            "batches": uni.get("batches", 0),
+            "empty_batches": uni.get("empty_batches", 0),
+            "failed_batches": uni.get("failed_batches", 0),
+            "last_error": uni.get("last_error") or None,
         }
 
     n = _now_cst(now)
@@ -197,8 +216,20 @@ def run_dde_sample_job(*, now: datetime | None = None, l2=None) -> dict:
     """盘中 cron 入口: 采样 + 落库, 走作业框架诚实性(ok=False → failed)。
 
     - 非交易时段: 显式无数据, **不建作业行**(避免节假日/盘外污染 app_jobs);
-    - 交易时段: 建 `dde_intraday_sample` 作业 → `jobs.finish` 按返回体诚实落终态
-      (数据源全空/异常 → failed, 不假装成功)。
+    - 交易时段: 建 `dde_intraday_sample` 作业 → `jobs.start()` 立刻置 running
+      (语义诚实: 行一建就开工了, 不是「排队」), → 每批写心跳 → `jobs.finish` 按返回体
+      诚实落终态(数据源全空/异常 → failed, 不假装成功)。
+
+    2026-12-12 复盘(3 条「pending 超过 15 分钟无进度更新(未开工), 判定为卡死」):
+    - 调度**没有**漏跑: 三条行都由 cron 在准点(12-08 13:56 / 12-09 10:11、10:26)
+      建出来, 且同窗口其它任务(theme_mood 10:10/10:20/10:30、auction_wudao 10:35)
+      全部 succeeded ⇒ 进程活着, 是**这一次扫描在调用里挂死**, 不是调度没开工;
+    - 「单飞锁未释放」是现象不是原因: 锁就是这行 active 记录本身, 挂死后它一直
+      active, 后续 15 分钟的同频次采样全被 `create()` 判 in_flight 跳过
+      (实测样本缺口 12-08 13:51→14:16、12-09 10:06→10:46), 直到 reap 收尸。
+    ⇒ 三处修: ①`jobs.start()` 让状态从 pending→running, 区分「没开工」和「跑到一半死」;
+      ②每批心跳让「慢」与「挂」可区分; ③本类任务卡死窗口从 900s 收到 300s,
+      挂死最多丢 5 分钟样本(而不是 15+5)。
     """
     ok, reason = _session_ok(now)
     if not ok:
@@ -208,15 +239,30 @@ def run_dde_sample_job(*, now: datetime | None = None, l2=None) -> dict:
             "note": "非交易时段, DDE 大单采样显式无数据(不落任何行)",
         }
 
-    from src.core.jobs import jobs
+    from src.core.jobs import STALL_SECONDS, jobs
 
-    job_id, is_new = jobs.create(JOB_KIND, JOB_LABEL)
+    # 一轮全市场扫描实测 20~40s; 300s 已是 7 倍余量。默认 900s 会让一次挂死吞掉
+    # 后续 3 个采样点(5 分钟/次), 这是 12-09 上午丢 40 分钟样本的直接原因。
+    stall = min(STALL_SECONDS, 300)
+    job_id, is_new = jobs.create(JOB_KIND, JOB_LABEL, stall_seconds=stall)
     if not is_new:
+        row = jobs.get(job_id) or {}
+        logger.warning(
+            "[DDE采样] 跳过本轮: 同类作业 %s 仍 active(status=%s, 已 %s 秒无推进); "
+            "若该作业其实已挂死, 超过 %ss 会被回收",
+            job_id, row.get("status"), row.get("updated_at"), stall,
+        )
         return {"ok": True, "skipped": "in_flight", "job_id": job_id,
-                "note": "上一轮采样仍在跑, 跳过本轮"}
+                "note": "上一轮采样仍在跑(或已挂死待回收), 跳过本轮"}
+
+    jobs.start(job_id, "扫描全市场 DDE")
+    reporter = jobs.progress_reporter(job_id, min_interval_sec=15.0)
+
+    def _on_progress(done: int, total: int, market: str) -> None:
+        reporter(done / max(1, total), f"DDE {done}/{max(1, total)} 批({market})")
 
     try:
-        out = sample_dde_once(now=now, l2=l2)
+        out = sample_dde_once(now=now, l2=l2, progress=_on_progress)
     except Exception as e:  # noqa: BLE001
         jobs.fail(job_id, str(e))
         logger.exception("DDE 采样作业异常: %s", e)

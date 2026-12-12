@@ -1,5 +1,49 @@
 ## [未发布]
 
+### fix-四类长期静默采集失败：科创板成交量单位、恒等式判据、thsdk 并发会话、可转债域缺失（2026-12-12）
+
+生产只读审计（app_jobs 近 14 天）发现四类「接口 200 / 服务健康，但数据或校验没通过」的长期失败，
+本次逐类给证据并按真实链路修：
+
+- **科创板成交量被 ×100（indicator_calibration 每天判红的真因）**：腾讯
+  `qt.gtimg.cn` 对科创板（688/689）的 `parts[6]` 实测**已是股**，而
+  `_to_shares()` 对 CN 无条件 ×100 → 688008 量被放大 100 倍（tencent 3,196,009,400
+  vs 东财 31,960,100 / TQ 31,960,000），量价恒等式 dev≈99%、跨源量偏差 196%~291%，
+  于是「恒等式违规 1 / 跨源不一致 1 处」天天红。改为按标的判板（688/689 不乘 100），
+  同批实测 6/6 科创板比值为 1、10/10 非科创板仍为 100。新增 `tests/test_tencent_volume_unit.py`
+  用当天**原始报文**做 fixture。
+- **恒等式判据不再用 close 冒充 VWAP**：原判据 `|amt/vol − close|/close ≤ 5%` 把
+  合法波动（300476/603823/002552/600378 实测 5.4%~8.9%，且两源彼此一致）当成单位错误。
+  改为「VWAP 必须落在当日 [low, high] 内（0.5% 舍入余量），缺区间才退回 close 口径」，
+  并记录 `identity_basis`/`vwap`/`range`。单位错误（VWAP≈close/100，必在区间外）照样抓得住。
+  报告与失败原因新增 `source_availability`（东财当前 1/20 可用，此前完全看不出来）。
+- **thsdk 并发会话把 DDE 全市场扫描打成「返回空」**：同账户双会话实测 A 线程 8/8 批成功、
+  B 线程 8/8 批全空（SDK `tcp read head error ... use of closed network connection`），
+  空 DataFrame **不抛异常** → 26 条失败文案「数据源不可用或未登录」。
+  新增 `data_source/thsdk_query_lock.py`（`DATA_DIR` 上的跨进程 flock，45s 有界等待，
+  超时抛 `ThsQueryBusy`），`THSDKL2._query` 全程串行；扫描遇空批次重试一次，仍空则把
+  `universe/batches/empty_batches/failed_batches/last_error` 写进失败原因。
+- **「pending 超 15 分钟判卡死」是扫描挂死 + 单飞锁被占，不是调度漏跑**：
+  三条卡死行都由 cron 准点建行（12-08 13:56 / 12-09 10:11、10:26），同窗口
+  theme_mood 10:10/10:20/10:30、auction_wudao 10:35 全部 succeeded（进程活着），
+  但行一建就再没被写过 → 调用挂死；挂死期间该行一直 active，后续采样全被判 in_flight
+  跳过（样本缺口 12-08 13:51→14:16、12-09 10:06→10:46 共 40 分钟）。
+  DDE 采样/情绪自算改 `jobs.start()` 置 running、每批心跳、按类卡死窗口
+  （DDE 300s / 自算 600s，默认 900s），跳轮时写警告日志。
+- **可转债域在通达信客户端上不存在（0 成功 / 9 失败）**：同一批请求里 A 股码表 5,586 只正常，
+  而 `get_stock_list(list_type=32)` → 0 只、`get_pricevol(113050.SH/128136.SZ)` → `Value=null`、
+  `get_kzz_info(113050.SH)` → `ErrorId=2: codestr error`。新增 `cb_radar.diagnose_domain()`
+  逐条探证据，作业落**新终态 `unavailable`**（≠ failed：责任方是数据源开通，重试无意义），
+  API 返回 `unavailable`+`evidence`，AI 的 `get_kzz_terms` 在 `codestr error` 时明说
+  「可转债域无数据（客户端未下载）」，不再说成「TQ 不可用」。
+- **情绪自算取全A码表零重试**：`[Errno 104] Connection reset by peer` 是 TdxW 对突发连接的
+  已知行为（每条请求间隔 + 3 次退避可 100% 成功），`fetch_universe` 原为单次调用 →
+  一次 reset 丢一天序列（12-01/12-08）。补 3 次指数退避重试。
+- 仍缺且**补不回来**的两天（如实记账）：`market_sentiment_daily` 缺 12-08（自算挂死+次日自愈被
+  reset 打断）与 12-10（当日仅 6 条作业、15:00 后无任何任务记录，worker 整天未工作）；
+  快照型接口（get_zdt_data/get_pricevol）只能算最近已收盘交易日，历史断点无法回补，
+  且在 `indicator_calibration` 侧东财报价源当前整体不可用（`Server disconnected`）。
+
 ### release-v0.11.69（2026-12-12 行情事实就绪 · 发布门禁）
 
 - P0 阶段整体发布：交易所时区收盘对账（12-11 日K/宽度/期指失约根因与自动恢复）、

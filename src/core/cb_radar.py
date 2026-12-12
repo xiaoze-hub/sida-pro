@@ -503,7 +503,13 @@ def build_radar(*, limit: int = DEFAULT_LIMIT, now: datetime | None = None) -> d
         return _degraded("转债代码表不可用（TQ get_stock_list list_type=32 失败）", meta, e)
 
     if not universe:
-        return _degraded("通达信未返回可转债列表（客户端未下载转债数据或网关不可用）", meta)
+        # 空码表不等于「网关坏了」: 逐条探契约给证据(可转债域是否存在于客户端),
+        # 否则面板只能永远显示一句「未返回可转债列表」, 运维既不能修也不知该找谁。
+        diag = diagnose_domain()
+        note = "通达信未返回可转债列表（客户端未下载转债数据或网关不可用）"
+        if diag.get("reason"):
+            note = f"{note}；{diag['reason']}"
+        return _degraded(note, meta, diag=diag)
 
     bond_quotes = _batch_quotes(universe)
     if not bond_quotes:
@@ -788,12 +794,17 @@ def run_cb_daily_job(limit: int = MAX_LIMIT, now: datetime | None = None) -> dic
     job_id, is_new = jobs.create(JOB_KIND, JOB_LABEL)
     if not is_new:
         return {"ok": True, "skipped": "in_flight", "job_id": job_id}
+    jobs.start(job_id, "抓转债码表+条款+行情")
     try:
         payload = build_radar(limit=min(int(limit or MAX_LIMIT), MAX_LIMIT), now=now)
         if not payload.get("available"):
             out = {
                 "ok": False,
+                # 可转债域在客户端上不存在 → 落 `unavailable` 终态(不是 failed):
+                # 0/9 成功的错, 责任方是「客户端没下载转债数据」, 不是这段代码。
+                "unavailable": bool(payload.get("unavailable")),
                 "reason": payload.get("note") or "转债雷达不可用",
+                "evidence": payload.get("evidence"),
                 "job_id": job_id,
                 "rows": 0,
             }
@@ -819,12 +830,80 @@ def run_cb_daily_job(limit: int = MAX_LIMIT, now: datetime | None = None) -> dic
     return out
 
 
-def _degraded(note: str, meta: dict, err: Exception | None = None) -> dict:
+def diagnose_domain() -> dict:
+    """可转债域可用性诊断: **逐条探三个契约**, 给证据而不是一句「无数据」。
+
+    生产实测(2026-12-12 20:0x, 与 A 股同一批请求):
+      · `get_stock_list(market="5", list_type=32)` → 0 只(同刻 list_type=1 → 5,586 只)
+      · `get_pricevol(["113050.SH", "128136.SZ"])`          → Value=null
+      · `get_kzz_info("113050.SH")`                         → ErrorId=2: codestr error
+    ⇒ 网关在线、账户已登录(A 股域全部正常), 缺的是**通达信客户端的转债数据**
+      (客户端「盘后数据下载/债券分类」没下过) —— 这类缺失不是重试能解的, 必须显式
+      标 `unavailable`, 不许再以「失败」或「成功 0 行」混过去。
+
+    返回: {"available": bool, "reason": str, "evidence": {...}}
+    """
+    from marketdata.vendors.tq import kzz_info, pricevol, stock_list
+
+    ev: dict = {"a_share_list": None, "bond_list": None, "bond_quotes": None, "kzz_info": None}
+    try:
+        ev["a_share_list"] = len(stock_list(market="5", list_type=1) or [])
+    except Exception as e:  # noqa: BLE001 - 诊断本身不许抛
+        ev["a_share_list"] = f"{type(e).__name__}: {e}"
+    try:
+        ev["bond_list"] = len(stock_list(market="5", list_type=32) or [])
+    except Exception as e:  # noqa: BLE001
+        ev["bond_list"] = f"{type(e).__name__}: {e}"
+
+    probe_codes = ["113050.SH", "128136.SZ"]
+    try:
+        got = pricevol(probe_codes) or {}
+        ev["bond_quotes"] = len(got)
+    except Exception as e:  # noqa: BLE001
+        ev["bond_quotes"] = f"{type(e).__name__}: {e}"
+    try:
+        kzz_info("113050.SH")
+        ev["kzz_info"] = "ok"
+    except Exception as e:  # noqa: BLE001
+        ev["kzz_info"] = f"{type(e).__name__}: {str(e)[:120]}"
+
+    gateway_ok = isinstance(ev["a_share_list"], int) and ev["a_share_list"] > 0
+    bond_missing = (
+        ev["bond_list"] in (0, "0")
+        and ev["bond_quotes"] in (0, "0")
+        and str(ev["kzz_info"]).startswith(("RuntimeError", "ValueError", "Exception"))
+    )
+    if gateway_ok and bond_missing:
+        return {
+            "available": False,
+            "unavailable": True,
+            "reason": (
+                "可转债域在通达信 TQ 上不存在: 网关在线且已登录"
+                f"(A股码表 {ev['a_share_list']} 只), 但 转债码表 list_type=32 返回 "
+                f"{ev['bond_list']} 只、转债批量行情返回 {ev['bond_quotes']} 条、"
+                f"kzz_info 报 {ev['kzz_info']} —— 客户端未下载转债数据, 重试不会好转"
+            ),
+            "evidence": ev,
+        }
+    if not gateway_ok:
+        return {
+            "available": False,
+            "unavailable": False,  # 网关整体不可用 → 这是故障, 不是「域不存在」
+            "reason": f"通达信 TQ 网关不可用(A股码表探测: {ev['a_share_list']})",
+            "evidence": ev,
+        }
+    return {"available": True, "unavailable": False, "reason": "", "evidence": ev}
+
+
+def _degraded(note: str, meta: dict, err: Exception | None = None,
+              diag: dict | None = None) -> dict:
     from src.core.trade_phase import as_of_iso
 
     return {
         # 没有任何可评估数据时**不给数据日**(避免"无数据却标了一个日期")
         "available": False,
+        "unavailable": bool((diag or {}).get("unavailable")),
+        "evidence": (diag or {}).get("evidence"),
         "data_date": None,
         "is_live": False,
         "is_today": False,

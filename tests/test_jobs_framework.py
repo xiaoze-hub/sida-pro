@@ -182,3 +182,42 @@ def test_fresh_pending_still_reused(store):
     again, is_new = store.create("theme_mood_scan")
     assert is_new is False and again == jid
     assert store.get(jid)["status"] == "pending"
+
+
+# ── 2026-12-12: unavailable 终态 + 按类卡死窗口 ─────────────────────────────
+
+def test_finish_marks_unavailable_for_missing_domain(store):
+    """数据域不存在 → unavailable(责任方是数据源开通), 不能混进 failed。"""
+    jid, _ = store.create("cb_daily")
+    ok = store.finish(jid, {"ok": False, "unavailable": True,
+                            "reason": "可转债域在通达信 TQ 上不存在"})
+    row = store.get(jid)
+    assert ok is False and row["status"] == "unavailable"
+    assert "可转债域" in row["error"]
+    assert row["finished_at"] is not None
+    assert "unavailable" in J.TERMINAL   # 终态集合里, 不再被当成活跃任务复用
+
+
+def test_finish_plain_failure_still_failed(store):
+    jid, _ = store.create("cb_daily")
+    store.finish(jid, {"ok": False, "reason": "落库失败: timeout"})
+    assert store.get(jid)["status"] == "failed"
+
+
+def test_per_kind_stall_override_reaps_earlier(store):
+    """高频采样可传更短卡死窗口: 6 分钟前挂死的行不该再挡后续采样。"""
+    from datetime import datetime, timedelta
+
+    import src.db.session as dbs
+
+    jid, _ = store.create("dde_intraday_sample")
+    stale = (datetime.now() - timedelta(minutes=6)).strftime("%Y-%m-%d %H:%M:%S")
+    with dbs.engine.begin() as conn:
+        conn.execute(text("UPDATE app_jobs SET updated_at = :t WHERE id = :i"), {"t": stale, "i": jid})
+    # 默认 900s 窗口下它仍算「在跑」
+    new_id, is_new = store.create("dde_intraday_sample")
+    assert is_new is False and new_id == jid
+    # 传 300s → 判卡死并起新一轮
+    new_id2, is_new2 = store.create("dde_intraday_sample", stall_seconds=300)
+    assert is_new2 is True and new_id2 != jid
+    assert store.get(jid)["status"] == "failed"
