@@ -31,6 +31,10 @@ router.include_router(_hypothesis_router)
 from src.web.api.chart_decision import router as _chart_router  # noqa: E402
 
 router.include_router(_chart_router)
+# P2b(2026-12-13): 信号治理（参数版本/样本外/影子/漂移/生命周期审批），同 /api/decisions 前缀。
+from src.web.api.signal_governance import router as _governance_router  # noqa: E402
+
+router.include_router(_governance_router)
 
 
 @router.get("/stats")

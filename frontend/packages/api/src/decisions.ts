@@ -769,6 +769,143 @@ export function kindLabel(kind: string): string {
   return SIGNAL_KIND_LABEL[kind] ?? kind
 }
 
+/** P2b 信号治理: 参数版本(只追加, 冻结后库级不可改)。 */
+export interface SignalParamVersion {
+  signal_kind: string
+  version: number
+  params_hash: string
+  status: string
+  frozen_at: string
+  frozen_by: string
+  note: string
+  params_json?: string
+}
+
+/** P2b 治理观测一行(样本外/漂移/影子/AI 对照共用)。 */
+export interface SignalGovernanceMetric {
+  metric_kind: 'oos' | 'drift' | 'ai_control' | 'shadow' | string
+  as_of_date: string
+  signal_kind: string
+  horizon: number
+  arm: string
+  param_version_id: number | null
+  window_start: string | null
+  window_end: string | null
+  n_days: number
+  n_slots: number
+  n_control_slots: number
+  value_pct: number | null
+  control_pct: number | null
+  delta_pct: number | null
+  ci: [number | null, number | null]
+  win_rate: number | null
+  control_win_rate: number | null
+  verdict: string
+  pit_ok: boolean | number
+  insufficient: boolean | number
+  detail: Record<string, unknown>
+}
+
+export interface SignalLifecycleState {
+  subject_key: string
+  state: string
+  since: string
+  updated_at: string
+  updated_by: string
+  note: string
+}
+
+export interface SignalLifecycleProposal {
+  proposal_id: number
+  subject_key: string
+  from_state: string
+  to_state: string
+  reason: string
+  actor_id: string
+  actor_role: string
+  created_at: string
+  status: 'pending' | 'approved' | 'rejected' | string
+  decided_by: string | null
+  decided_at: string | null
+  decision_reason: string | null
+}
+
+export interface SignalLifecycleEvent {
+  id: number
+  subject_key: string
+  event_type: 'propose' | 'approve' | 'reject' | 'seed' | string
+  from_state: string | null
+  to_state: string | null
+  proposal_id: number | null
+  reason: string
+  actor_id: string
+  actor_role: string
+  created_at: string
+}
+
+export interface SignalGovernanceResponse {
+  available: boolean
+  reason?: string | null
+  as_of_date?: string | null
+  params: SignalParamVersion[]
+  oos: SignalGovernanceMetric[]
+  drift: SignalGovernanceMetric[]
+  ai_control: SignalGovernanceMetric[]
+  shadow: SignalGovernanceMetric[]
+  lifecycle: {
+    states: SignalLifecycleState[]
+    proposals: SignalLifecycleProposal[]
+    events: SignalLifecycleEvent[]
+  }
+  state_labels?: Record<string, string>
+  note?: string
+}
+
+export function fetchSignalGovernance(asOf?: string) {
+  const q = new URLSearchParams()
+  if (asOf) q.set('as_of', asOf)
+  const qs = q.toString()
+  return fetchAPI<SignalGovernanceResponse>(`/decisions/signal-governance${qs ? '?' + qs : ''}`, {
+    cacheMode: 'reload',
+  })
+}
+
+export function refreshSignalGovernance(days = 180) {
+  return fetchAPI<Record<string, unknown>>(`/decisions/signal-governance/refresh?days=${days}`, {
+    method: 'POST',
+  })
+}
+
+export function freezeSignalParamVersion(payload: {
+  signal_kind: string
+  params?: Record<string, unknown>
+  note?: string
+}) {
+  return fetchAPI<SignalParamVersion>('/decisions/signal-governance/param-versions', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+export function proposeSignalTransition(payload: {
+  subject_key: string
+  to_state: string
+  reason: string
+  evidence?: Record<string, unknown>
+}) {
+  return fetchAPI<{ proposal_id: number; subject_key: string; from_state: string; to_state: string; status: string }>(
+    '/decisions/signal-governance/proposals',
+    { method: 'POST', body: JSON.stringify(payload) },
+  )
+}
+
+export function decideSignalTransition(proposalId: number, approve: boolean, reason = '') {
+  return fetchAPI<Record<string, unknown>>(
+    `/decisions/signal-governance/proposals/${proposalId}/${approve ? 'approve' : 'reject'}`,
+    { method: 'POST', body: JSON.stringify({ reason }) },
+  )
+}
+
 /** 对象式导出(与本包既有风格一致: `xxxApi.get(...)`) */
 export const decisionsApi = {
   stats: (days = 180, minSample = 30) => fetchDecisionStats(days, minSample),
@@ -780,6 +917,13 @@ export const decisionsApi = {
   watchlistQuality: (days = 180, minSample = 30) => fetchWatchlistSignalQuality(days, minSample),
   /** P2a: 同池基准增量(同日同池等权 + 交易日聚类区间 + 成本/涨跌停口径) */
   signalBaseline: (asOf?: string) => fetchSignalBaseline(asOf),
+  /** P2b: 信号治理(参数版本/样本外/漂移/影子/AI 对照/生命周期) */
+  signalGovernance: (asOf?: string) => fetchSignalGovernance(asOf),
+  refreshSignalGovernance: (days = 180) => refreshSignalGovernance(days),
+  freezeSignalParamVersion,
+  proposeSignalTransition,
+  approveSignalTransition: (id: number, reason = '') => decideSignalTransition(id, true, reason),
+  rejectSignalTransition: (id: number, reason = '') => decideSignalTransition(id, false, reason),
   /** 盘前分析账(潜伏表 + 真实信号 + 事后对账) */
   premarket: (days = 5, maxRows = 30) => fetchPremarketLedger(days, maxRows),
   /** P1a: 决策假设(最新态 + 只追加证据) */

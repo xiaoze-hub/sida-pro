@@ -519,6 +519,34 @@ def _excess(
     return _pair(deltas, seed=seed, reps=reps)
 
 
+def _daily_pairs(
+    sig_daily: dict[str, dict[str, Any]],
+    pool_daily: dict[str, dict[str, Any]],
+    rows_by_day: dict[str, list[dict[str, Any]]],
+) -> list[dict[str, Any]]:
+    """逐交易日配对差（P2b 时间切分用）。只保留两侧同日都有值的日子。"""
+    out: list[dict[str, Any]] = []
+    for day in sorted(sig_daily):
+        sv = sig_daily[day] or {}
+        pv = pool_daily.get(day) or {}
+        ex_diff = (round(float(sv["exec_ret"]) - float(pv["exec_ret"]), 6)
+                   if sv.get("exec_ret") is not None and pv.get("exec_ret") is not None else None)
+        gr_diff = (round(float(sv["gross_ret"]) - float(pv["gross_ret"]), 6)
+                   if sv.get("gross_ret") is not None and pv.get("gross_ret") is not None else None)
+        win_diff = (round(float(sv["exec_win"]) - float(pv["exec_win"]), 6)
+                    if sv.get("exec_win") is not None and pv.get("exec_win") is not None else None)
+        out.append({
+            "day": day,
+            "slots": len(rows_by_day.get(day, [])),
+            "exec_sig": sv.get("exec_ret"),
+            "exec_pool": pv.get("exec_ret"),
+            "exec_diff": ex_diff,
+            "gross_diff": gr_diff,
+            "win_diff": win_diff,
+        })
+    return out
+
+
 def _basket(rows: list[dict[str, Any]]) -> dict[str, float | None]:
     """名额不能缩水。任意一格缺失，本日该口径整篮不可算。"""
     out = {}
@@ -566,8 +594,13 @@ def compute(
     bootstrap_reps: int = BOOTSTRAP_REPS,
     cost_bps: float | None = None,
     kinds: Iterable[str] | None = None,
+    include_daily: bool = False,
 ) -> dict[str, Any]:
-    """计算同池基准增量（只读 + 纯算）。"""
+    """计算同池基准增量（只读 + 纯算）。
+
+    ``include_daily=True`` 时每个 verified 条目额外带 ``daily``（逐交易日配对差），
+    仅供 P2b 滚动样本外/漂移监测做时间切分，**不落 262 表**（列不存在）。
+    """
     today = _compact(_today_cst())
     as_of_c = today if as_of is None else norm_day_compact(as_of)
     if not as_of_c or as_of_c > today:
@@ -789,6 +822,10 @@ def compute(
                             ),
                         },
                         "strata": strata,
+                        "daily": (
+                            _daily_pairs(sig_daily, pool_for_h, rows_by_day)
+                            if include_daily and cohort == "verified" else []
+                        ),
                     }
                 )
 
@@ -1141,7 +1178,14 @@ def daily_job(*, days: int = 180) -> dict[str, Any]:
         return {"ok": False, "reason": f"交易日历不可用: {exc!r}"[:200]}
     from src.db.session import get_write_engine
 
-    return refresh(get_write_engine(), days=days)
+    # P2b: 一次全市场扫描同时写 P2a 快照 + 参数版本 + 样本外/漂移/影子/AI 对照。
+    try:
+        from src.core.signal_governance import governance_refresh
+
+        return governance_refresh(get_write_engine(), days=days)
+    except Exception as exc:  # noqa: BLE001 —— 治理失败仍要保住既有 P2a 快照
+        logger.warning("治理刷新失败, 回退只刷同池基准: %r", exc)
+        return refresh(get_write_engine(), days=days)
 
 
 def register_cron(scheduler: Any) -> bool:
