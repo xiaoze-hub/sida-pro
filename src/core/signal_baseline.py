@@ -254,7 +254,7 @@ def _load_signals(
     has_state = _has_outcome_state_column(engine)
     has_regime = _has_regime_column(engine)
     cols = [
-        "id", "signal_kind", "symbol", "trade_date", "price_at_signal",
+        "id", "signal_kind", "symbol", "trade_date", "price_at_signal", "context_json", "source",
         "ret_t1", "ret_t3", "ret_t5", "hit_t1", "hit_t3", "hit_t5", "created_at",
     ]
     cols.append("outcome_state" if has_state else "NULL AS outcome_state")
@@ -290,6 +290,9 @@ def _load_signals(
                 "day_iso": _iso(day_c),
                 "regime": (str(m.get("regime")).strip() if m.get("regime") else "unknown"),
                 "created_at": m.get("created_at"),
+                "source": m.get("source"),
+                "context_json": m.get("context_json"),
+                "price": m.get("price_at_signal"),
                 # 账本已判定「停牌跨期」的行：与 stats() 同口径剔除，不混进均值
                 "outcome_state": str(m.get("outcome_state") or ""),
             }
@@ -297,56 +300,73 @@ def _load_signals(
     return out, bad_day
 
 
-def _load_first_seen(
-    engine: Engine, since_c: str, until_c: str
-) -> dict[tuple[str, str, str], dict[str, Any]]:
-    """首次可见证据（`decision_hypothesis`）: (kind, symbol, compact_day) → 最早 first_seen。
-
-    表缺失/未迁移 → {}（全部落到「历史未验证」隔离档，不假装已证可见）。
-    同一键多 scope 时优先 `system`，再按 first_seen_at 最早。
-    """
+def _instant(value: Any) -> datetime | None:
     try:
-        with engine.connect() as conn:
-            rows = conn.execute(
-                text(
-                    "SELECT signal_kind, symbol, trade_date, scope, first_seen_at, first_seen_state "
-                    "FROM decision_hypothesis "
-                    "WHERE replace(trade_date, '-', '') >= :since "
-                    "AND replace(trade_date, '-', '') <= :until"
-                ),
-                {"since": since_c, "until": until_c},
-            ).fetchall()
-    except Exception as exc:  # noqa: BLE001 —— 表缺失/老库 → 无可见证据
-        logger.debug("首次可见证据不可用: %r", exc)
+        stamp = datetime.fromisoformat(str(value))
+        return stamp.astimezone(_CST) if stamp.tzinfo else None
+    except (ValueError, OverflowError):
+        return None
+
+
+# 只有接通真实生产者、且能校验数据日期的定义才允许升级。
+_PRODUCERS = {"resonance3": ("resonance_scan", "resonance_scan.v1")}
+
+
+def _load_first_seen(engine: Engine, since_c: str, until_c: str) -> dict[int, dict[str, Any]]:
+    """只读系统信号的不可变首条定义；修订后的最新态不能借用首版时刻。"""
+    from sqlalchemy import inspect
+
+    if not inspect(engine).has_table("decision_evidence_event"):
         return {}
-    best: dict[tuple[str, str, str], dict[str, Any]] = {}
-    for kind, symbol, trade_date, scope, first_seen_at, state in rows:
-        key = (str(kind), str(symbol).strip(), _compact(trade_date))
-        item = {
-            "first_seen_at": str(first_seen_at)[:10] if first_seen_at else None,
-            "first_seen_state": str(state or "unknown"),
-            "scope": str(scope or "unknown"),
-        }
-        cur = best.get(key)
-        if cur is None:
-            best[key] = item
-            continue
-        cur_sys = cur["scope"] == "system"
-        new_sys = item["scope"] == "system"
-        if new_sys and not cur_sys:
-            best[key] = item
-        elif new_sys == cur_sys and (item["first_seen_at"] or "9999") < (cur["first_seen_at"] or "9999"):
-            best[key] = item
-    return best
+    with engine.connect() as conn:
+        rows = conn.execute(text("""
+            SELECT h.decision_log_id, h.signal_kind, h.symbol, h.trade_date,
+                   e.source, e.algorithm, e.run_id, e.pool_version, e.visible_at,
+                   e.snapshot_json, e.snapshot_hash, e.hypothesis_key
+            FROM decision_hypothesis h JOIN decision_evidence_event e ON e.hypothesis_id=h.id
+            WHERE h.scope='system' AND e.scope='system' AND h.origin='signal'
+              AND e.seq=1 AND e.event_type='first_seen' AND e.actor='pipeline:record_signal'
+              AND h.hypothesis_key=e.hypothesis_key AND e.as_of=h.trade_date
+              AND h.first_seen_state='exact' AND e.visible_state='exact'
+              AND h.first_seen_at=e.visible_at AND e.binding_state='complete'
+              AND h.run_id=e.run_id AND h.algorithm=e.algorithm AND h.pool_version=e.pool_version
+              AND h.trade_date BETWEEN :start AND :end AND h.decision_log_id IS NOT NULL
+              AND NOT EXISTS (SELECT 1 FROM decision_evidence_event v
+                              WHERE v.hypothesis_id=h.id AND v.event_type='revised')
+        """), {"start": since_c, "end": until_c}).mappings()
+        return {row["decision_log_id"]: dict(row) for row in rows}
 
 
-def _cohort_of(sig: dict[str, Any], first_seen: dict[tuple[str, str, str], dict[str, Any]]) -> str:
-    """可见性分档（严格 → 同日留痕 → 未验证）；不确定一律往低档放，不抬高证据。"""
-    fs = first_seen.get((sig["signal_kind"], sig["symbol"], sig["day_c"]))
-    if fs and fs.get("first_seen_at") and fs.get("first_seen_state") in ("exact", "date_only"):
-        seen_day = _compact(fs["first_seen_at"])
-        if seen_day and seen_day <= sig["day_c"]:
-            return "verified"
+def _matches_first(sig: dict[str, Any], ev: dict[str, Any]) -> bool:
+    kind, symbol, day = sig["signal_kind"], sig["symbol"], sig["day_c"]
+    seen = _instant(ev["visible_at"])
+    if not seen or seen.date().isoformat() != sig["day_iso"] or seen > datetime.now(_CST):
+        return False
+    try:
+        snap = json.loads(ev["snapshot_json"])
+        ctx = json.loads(sig["context_json"])
+    except (TypeError, ValueError):
+        return False
+    return (
+        (kind, symbol, day) == (ev["signal_kind"], ev["symbol"], ev["trade_date"])
+        and ev["hypothesis_key"] == f"{kind}|{symbol}|{day}"
+        and _PRODUCERS.get(kind) == (ev["source"], ev["algorithm"])
+        and sig["source"] == ev["source"] and bool(str(ev["run_id"] or "").strip())
+        and len(ev["pool_version"] or "") == 64
+        and hashlib.sha256(ev["snapshot_json"].encode()).hexdigest() == ev["snapshot_hash"]
+        and isinstance(ctx, dict) and ctx.get("scan_complete") is True
+        and str(ctx.get("bar_date")) in (day, sig["day_iso"])
+        and isinstance(snap, dict) and snap.get("context") == ctx
+        and snap.get("price_at_signal") == sig["price"]
+        and (snap.get("regime") or "unknown") == sig["regime"]
+        and all(snap.get(k) == ev[k] for k in ("signal_kind", "symbol", "trade_date", "source"))
+    )
+
+
+def _cohort_of(sig: dict[str, Any], first_seen: dict[int, dict[str, Any]]) -> str:
+    ev = first_seen.get(sig["id"])
+    if ev and _matches_first(sig, ev):
+        return "verified"
     created = sig.get("created_at")
     if created is not None:
         created_day = _compact(str(created)[:10])

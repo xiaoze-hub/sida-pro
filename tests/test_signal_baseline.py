@@ -16,6 +16,7 @@
 """
 from __future__ import annotations
 
+import pytest
 import sqlalchemy as sa
 
 from src.core import signal_baseline as sb
@@ -118,13 +119,24 @@ def _seed_signal(
             )
 
 
-def _seed_first_seen(eng, *, symbol="600000", day="20261103", kind="resonance3", seen="2026-11-03"):
+def _seed_first_seen(eng, *, symbol="600000", day="20261103", kind="resonance3",
+                     seen="2026-11-03", pool=("600000.SH", "300001.SZ"), regime=None,
+                     stamp=None, run_id=None):
+    from src.core.decision_hypothesis import observe_signal, pool_fingerprint
+
+    ctx = {"bar_date": day, "scan_complete": True}
+    import json
     with eng.begin() as conn:
-        conn.exec_driver_sql(
-            "INSERT INTO decision_hypothesis (hypothesis_key, scope, origin, signal_kind, symbol, "
-            "trade_date, status, first_seen_at, first_seen_state) "
-            "VALUES (?, 'system', 'signal', ?, ?, ?, 'open', ?, 'exact')",
-            (f"{kind}|{symbol}|{day}", kind, symbol, day, f"{seen}T16:20:00+08:00"),
+        log_id = conn.exec_driver_sql(
+            "UPDATE decision_log SET source='resonance_scan', context_json=? "
+            "WHERE signal_kind=? AND symbol=? AND trade_date=? RETURNING id",
+            (json.dumps(ctx), kind, symbol, day),
+        ).scalar_one()
+        observe_signal(
+            eng, connection=conn, decision_log_id=log_id, signal_kind=kind, symbol=symbol,
+            trade_date=day, source="resonance_scan", context=ctx, price=None, regime=regime,
+            visible_at=stamp or f"{seen}T16:20:00+08:00", algorithm="resonance_scan.v1",
+            run_id=run_id or "run-" + day, pool_version=pool_fingerprint(pool),
         )
 
 
@@ -382,3 +394,26 @@ def test_category_mapping_covers_known_and_falls_back():
     assert sb.categorize("bdqk_confirm")[0] == "mnemonic"
     assert sb.categorize("something_new")[0] == "other"
     assert sb.categorize("dark_cluster")[0] == "dark_flow", "未登记但可按关键词归族"
+
+@pytest.mark.parametrize("change", [
+    "scope='user:u2'", "scope='unknown'", "origin='ai'", "run_id='different'",
+    "algorithm='unknown'", "first_seen_state='date_only'",
+    "first_seen_at='2026-11-03T16:20:00'", "first_seen_at='2026-11-03T16:20:00Z'",
+])
+def test_public_stats_reject_wrong_evidence(tmp_path, change: str) -> None:
+    eng = _engine(tmp_path)
+    _seed_signal(eng)
+    _seed_first_seen(eng)
+    with eng.begin() as conn:
+        conn.exec_driver_sql("UPDATE decision_hypothesis SET " + change)
+    data = sb.compute(eng, days=60, horizons=[1], as_of="2026-11-10", min_sample=1, min_days=1)
+    assert data["cohorts"]["verified"] == 0
+
+
+def test_later_source_or_context_cannot_reuse_first_seen(tmp_path) -> None:
+    eng = _engine(tmp_path)
+    _seed_signal(eng)
+    _seed_first_seen(eng)
+    with eng.begin() as conn:
+        conn.exec_driver_sql("UPDATE decision_log SET source='other', context_json='{\"v\":2}'")
+    assert sb.compute(eng, days=60, as_of="2026-11-10")["cohorts"]["verified"] == 0
