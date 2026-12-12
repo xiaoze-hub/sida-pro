@@ -1,5 +1,15 @@
 ## [未发布]
 
+### fix-前端全量 Vitest 分片与类型/UI/构建接入发布硬门禁（2026-12-12）
+
+- `.github/workflows/build-push-acr.yml` 新增 `frontend-vitest` 四片矩阵（`--shard=i/4`、
+  `--passWithNoTests=false`、`--allowOnly=false`，独立步骤用 jq 校验真实通过数 > 0 且等于总数，
+  空集/全跳过/失败均硬红）；新增 `frontend-gate` 作业跑 `tsc -b` + `tsc -p tsconfig.tests.json` +
+  `check_ui_rules.mjs`/`test_ui_design_rules.mjs` + `pnpm build`；`coverage-ratchet` 同时
+  `needs` 这两组前端作业，绕过测试或类型/构建直接推 tag 会被拦。
+- 新增 `tests/test_vitest_gate.py`（3 例）钉住契约：无 `if`/`continue-on-error` 绕过、
+  安装与测试命令逐字校验、前端类型/UI/构建不得缺项。
+
 ### fix-收盘回执存采集后指纹，避免每日重采全市场（2026-12-12）
 
 - `close_readiness._locked` 原先在采集**前**算内容指纹并写进 `app_jobs` 回执，导致下一次运行必然判

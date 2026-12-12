@@ -1,6 +1,6 @@
 name: build-push-acr
 
-# 门禁流水线: tag 推送 / PR / 手动 触发 → 只跑门禁(gates + 4 片 pytest + 覆盖率棘轮 + 前端)
+# 门禁流水线: tag 推送 / PR / 手动 → gates + 4 片 pytest + 4 片 Vitest + 前端类型/UI/构建 → 覆盖率棘轮
 #
 # ⚠️ 2026-09-30: 本工作流**不再负责构建/推送镜像**。
 #    原因: 美区 GitHub Actions runner 走 `pushing layers` 一步耗时 3761.7s(62.7min)
@@ -10,7 +10,7 @@ name: build-push-acr
 # ⚠️ 质量底线不变("门禁全绿才推镜像"): 原设计靠 `build.needs: coverage-ratchet` 强制——门禁红则 build skipped。
 #    现在这条约束由**发版脚本**承担: ~/.hermes/scripts/sida_release.sh <版本> 会先等本工作流
 #    对该 tag 的运行**全绿**(gh run watch + 校 conclusion), 未绿**硬拒绝**构建与部署, 不许绕过。
-#    因此本工作流只保留门禁作业; 门禁(含 4 片 + 棘轮 + 前端)一个都没少。
+#    若恢复生产构建作业，必须依赖 coverage-ratchet，不得绕过任一矩阵。
 on:
   push:
     tags:
@@ -22,11 +22,11 @@ on:
       - main
 
 jobs:
-  # P2-27 (2026-09-05 28号审计): 生产镜像构建前门禁 — tsc/pytest 任一红灯, 坏 tag 推不上生产
+  # 生产镜像构建前门禁：静态检查与前后端测试分片并行。
   # 2026-09-08 审计修复: 原 `pytest | tail -3` 管道退出码取 tail, 全红照样绿;
   # `pip install || true` 依赖装不上也继续 — 门禁形同虚设。
   # 2026-09-29: 后端 pytest 从本作业拆出为 4 片矩阵并行(见 backend-pytest) + 覆盖率汇总作业
-  # (coverage-ratchet), 本作业只留快门禁(语法/部署 stub/gitleaks/三个静态检查/前端),
+  # (coverage-ratchet), 本作业只留快门禁(语法/部署 stub/gitleaks/后端静态检查),
   # 与分片作业**并行**跑, 门禁总时长 23min → ~9min。用例集合/过滤条件/棘轮口径均不变。
   gates:
     runs-on: ubuntu-latest
@@ -83,6 +83,79 @@ jobs:
           python3 scripts/check_is_pg_scope.py
           # 2026-10-22: 数据域目录门禁 —— 域引用了不存在的表就红（防止目录与代码漂移）
           python3 scripts/gen_data_catalog.py --check
+
+  frontend-vitest:
+    name: Frontend Vitest shard ${{ matrix.shard }}/4
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    defaults:
+      run:
+        working-directory: frontend
+    env:
+      SHARD: ${{ matrix.shard }}
+      # 海外 runner 不走项目 .npmrc 中的国内镜像；pnpm 11 使用 PNPM_CONFIG_*。
+      PNPM_CONFIG_REGISTRY: https://registry.npmjs.org/
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Setup Node
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: '24'
+      - name: Install locked workspace dependencies (packageManager via Corepack)
+        run: corepack pnpm install --frozen-lockfile
+      - name: Run full Vitest suite (native sharding)
+        run: >-
+          corepack pnpm exec vitest run --shard="$SHARD/4"
+          --passWithNoTests=false --allowOnly=false --reporter=default
+          --reporter=json --outputFile.json="$RUNNER_TEMP/vitest.json"
+      - name: Reject empty or skipped Vitest runs
+        # Vitest 即使全部用例 skipped 也可能返回 0；在独立步骤检查真实通过数。
+        run: |
+          jq -e '.success == true and (.numPassedTests | type == "number")
+            and .numPassedTests > 0 and .numPassedTests == .numTotalTests' "$RUNNER_TEMP/vitest.json"
+
+  frontend-gate:
+    # 类型 / UI 规则 / 生产构建与 Vitest 分片互为独立作业：测试全绿不能替代类型与打包，
+    # 因为 `vite build` 会做生产环境专用变换（tree-shake、资源指纹）且 tsc 能抓到 vitest 不覆盖的路径。
+    name: Frontend typecheck / UI rules / production build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: frontend
+    env:
+      PNPM_CONFIG_REGISTRY: https://registry.npmjs.org/
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Setup Node
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: '24'
+      - name: Install locked workspace dependencies (packageManager via Corepack)
+        run: corepack pnpm install --frozen-lockfile
+      - name: Typecheck app and test sources
+        run: |
+          set -euo pipefail
+          corepack pnpm exec tsc -b
+          corepack pnpm exec tsc -p tsconfig.tests.json
+      - name: UI design rules (check_ui_rules + design rule tests)
+        run: |
+          set -euo pipefail
+          node ../scripts/check_ui_rules.mjs
+          node --test ../scripts/test_ui_design_rules.mjs
+      - name: Production build (product media + vite build)
+        run: corepack pnpm build
+
   backend-pytest:
     name: Backend pytest shard ${{ matrix.shard }}/4
     runs-on: ubuntu-latest
@@ -173,12 +246,11 @@ jobs:
   # 2026-10-27: PDF 导出测试已移出本工作流 → `.github/workflows/pdf-gate.yml`。
   # 原因：它需要 apt 装 pango/cairo/中文字体，实测耗时 14s~1130s 无规律，
   # 留在门禁里等于给每次发版加一个不可预测的尾巴（三次卡住发版）。
-  # 现在本工作流的门禁 = gates + 4 片 pytest + coverage ratchet，时长稳定 ~6.7 分钟；
   # PDF 的真实渲染校验在独立工作流里跑，红/绿照样可见，但**不再阻塞发版**。
 
   coverage-ratchet:
     name: Backend coverage ratchet (combine 4 shards)
-    needs: [gates, backend-pytest]
+    needs: [gates, backend-pytest, frontend-vitest, frontend-gate]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
