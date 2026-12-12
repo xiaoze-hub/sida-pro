@@ -69,7 +69,7 @@ Prometheus 组件指标 `sida_health_component_status{component="scheduler_leade
 - 租约 `SET NX EX 30`，续期 10s；standby 每 30s + 0~6s jitter 重抢（Redis 故障时退避到 120s）。
 - 上界：`TTL 30s + 30s + 6s = 66s`（`TAKEOVER_SLA_SECONDS`，`/health` 直接回显该值）。
   实测（假时钟，见 `test_standby_takes_over_within_sla`）：35.3s；真 PG + 真 APScheduler
-  （TTL 缩到 2s，见 `test_scheduler_leader_takeover_pg.py`）：2.12s。
+  （TTL 缩到 2s，见 `test_scheduler_leader_takeover_pg.py`）：2.16s。
 - 为什么不会重复推送：
   1. `SET NX` 不可能两个进程同时成功 → 同一时刻只有一个 leader；
   2. 抢到租约后必须**注册成功**才算 leader，注册失败立即释放租约（`won_but_unregistered`），

@@ -18,7 +18,7 @@
   但 pytest 同进程共享主线程上下文，上游 `harness/trace.set_recipe` 会把 `task` 留到下一个用例，
   于是 `task is None` 变成"看执行顺序"（本轮新增测试文件改变了 CI 分片，把这两个文件分到同一片才暴露）。
   断言强度不变，只在用例开头显式清空。
-- 文档 `docs/scheduler_leader_lease_scope.md`：逐项列出随租约启停 / 常驻组件、状态机与
+- 文档 `docs/scheduler_leader_lease_scope.md`（含第二次真 PG 运行的接手时延 2.16s）：逐项列出随租约启停 / 常驻组件、状态机与
   健康面口径、接手时延上界、切换不重复推送的四条依据、排障环境变量。
 
 ### fix-选主状态如实上报：standby 不再报 ok，新增 won_but_unregistered（2026-12-12）
