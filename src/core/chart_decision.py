@@ -60,6 +60,7 @@ def _daily(conn: Connection, symbol: str, day: date) -> dict[str, float] | None:
 
 
 def review(engine: Engine, *, key: bytes, uid: Any, symbol: str, digest: str, bars: list[dict],
+           source: str = "unknown",
            proof: str | None = None, choice: str | None = None, revision: int | None = None) -> dict[str, Any]:
     scope = journal.user_scope(uid)
     now = datetime.fromisoformat(journal.now_cst())
@@ -85,7 +86,7 @@ def review(engine: Engine, *, key: bytes, uid: Any, symbol: str, digest: str, ba
         current = latest if latest and latest["trade_date"] == day.strftime("%Y%m%d") else None
         version = current["revision"] if current else 0
         snapshot = {"digest": digest, "symbol": symbol, "date": day.isoformat(), "level": prices["high"],
-                    "deadline": deadline.isoformat(), "prices": prices, "source": "pg_klines_hypertable",
+                    "deadline": deadline.isoformat(), "prices": prices, "source": source,
                     "adjust": "qfq", "receipt": batch, "rule": ALGO}
         expected = proof_of(key, uid, symbol, digest, batch)
         if choice is not None:

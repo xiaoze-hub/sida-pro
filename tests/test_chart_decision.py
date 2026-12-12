@@ -144,3 +144,12 @@ def test_explain_reads_evidence_before_any_model(chart, monkeypatch):
     with pytest.raises(HTTPException) as caught:
         asyncio.run(api_mod.explain(body, SimpleNamespace(id=1, role="owner", username="t")))
     assert caught.value.status_code == 409
+
+
+def test_missing_source_is_recorded_not_invented(chart) -> None:
+    eng, post, raw, user = chart
+    raw.pop("source", None)
+    attach_snapshot_digest(raw)
+    body = post("evidence", digest=raw["chan_snapshot"]["digest"])
+    assert body.status_code == 200, body.text
+    assert body.json()["source"] == "unknown"
