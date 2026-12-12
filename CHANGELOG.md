@@ -1,5 +1,17 @@
 ## [未发布]
 
+### feat-行情事实可用性纯判定契约与网关业务有效性埋点（2026-12-12）
+
+- 新增 `src/core/market_readiness_contract.py`：按用途显式列出必要行情依赖，逐项核验目标交易日、
+  来源口径、采集/首次可见时间、覆盖分子分母、修订号与披露状态；只有 `decision_allowed` 才放行决策，
+  数据缺失、源故障与披露延迟分开表达（缺失/不完整/未知/披露延迟/过期/可用六态）。
+- 网关 `POST /api/skills/{name}/run` 不再把 HTTP 200 当「有数据」：新增
+  `data_status`（ok/no_data/upstream_timeout/parse_failed/forbidden/unknown）、`data_status_label`、
+  `data_effective`、`data_status_evidence` 与响应头 `X-Skill-Data-Status`；执行前拒权/配额只记日志不写用量行，
+  缓存命中沿用写入时状态。
+- LLM 归因受控词表（task/reason/recipe）在 `ai_client` 落库前写 `llm_usage_attribution` 日志，
+  零 token 调用也留痕，路由后可绑定场景任务。
+
 ### fix-收盘日K/宽度/期指失约与自动恢复（2026-12-12）
 
 - 生产 12-11 日K 全缺、宽度与期指停在 12-10：原容器 15:58–18:31 子进程反复退出，错过 16:00/17:10 两个 CST 定时；18:40 宽度任务又用旧目标日报成功。改为交易所时区的收盘对账（16:00 日K+宽度、17:10 期指，UTC 触发，之后每小时有界重试），每次尝试落 `app_jobs`，成功须同交易日主库内容指纹回验一致。

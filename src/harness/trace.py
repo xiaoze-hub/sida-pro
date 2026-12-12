@@ -323,7 +323,19 @@ def set_recipe(trace: CopilotTrace | None, recipe_id: str | None) -> None:
     单列成模块函数而不是只留方法: 调用点(chat.py)在路由之后手里是
     `trace | None`, 这里统一吞掉 None 与写失败 —— 轨迹是旁路, 不能因为
     「记配方」把用户的问题搞挂。
+
+    2026-12-12 (P0b 埋点): 同一处把「本轮任务」绑到 LLM 归因上下文
+    (`llm_context.task = recipe:<id>`, reason=route), 于是本次请求内后续所有
+    LLM 调用都在 `llm_usage_attribution` 日志里带得出"为了哪个配方花的 token"。
+    没配方(trace 为 None 或 recipe_id 空)时回落 task=chat —— 不编造任务。
+    请求级 contextvar 随任务结束销毁, 因此不 unbind(与 bind_chat 用法一致)。
     """
+    try:
+        from src.core.llm_context import bind_task
+
+        bind_task(task=(f"recipe:{recipe_id}" if recipe_id else "chat"), reason="route")
+    except Exception as e:  # noqa: BLE001 - 归因是旁路
+        logger.debug("[trace] LLM 任务归因绑定失败(忽略): %s: %s", type(e).__name__, e)
     if trace is None:
         return
     try:

@@ -255,12 +255,10 @@ class AIClient:
     def _log_usage_sync(self, scene: str | None, model_name: str,
                         usage, latency_ms: int, ctx: dict | None = None) -> None:
         try:
-            from src.db.models import LLMUsage
-            from src.db.session import SessionLocal
+            from src.core.llm_attribution import build_record, to_log_line
+
             prompt_tokens = getattr(usage, "prompt_tokens", 0) or 0
             completion_tokens = getattr(usage, "completion_tokens", 0) or 0
-            if prompt_tokens == 0 and completion_tokens == 0:
-                return  # 无用量信息不记
             # 2026-10-20 P3: 归因到用户与轨迹（ctx 由调用线程取出后传入，见 _log_usage 注释）
             _ctx = ctx or {}
             if not _ctx:
@@ -270,6 +268,27 @@ class AIClient:
                     _ctx = _llm_ctx()
                 except Exception:  # noqa: BLE001
                     _ctx = {}
+            # 2026-12-12 (P0b 埋点): 场景/任务/调用原因一起记, 且**先于**"无用量就返回"
+            # 这一步 —— 上游没回 usage(空补全/被截断)的调用也要在归因日志里露面,
+            # 否则成本看板只会看到"成功了的那部分", 沉默的花费没人知道。
+            record = build_record(
+                scene=scene or _ctx.get("scene") or self.scene,
+                model_name=model_name or self.model,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                latency_ms=latency_ms,
+                user_id=_ctx.get("user_id"),
+                run_id=_ctx.get("run_id"),
+                task=_ctx.get("task"),
+                reason=_ctx.get("reason"),
+                persisted=bool(prompt_tokens or completion_tokens),
+            )
+            logger.info("llm_usage_attribution %s", to_log_line(record))
+            if prompt_tokens == 0 and completion_tokens == 0:
+                return  # 无用量信息不落库
+            from src.db.models import LLMUsage
+            from src.db.session import SessionLocal
+
             db = SessionLocal()
             try:
                 db.add(LLMUsage(

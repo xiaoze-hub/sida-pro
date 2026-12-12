@@ -29,12 +29,13 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
-from fastapi import APIRouter, Body, Depends, Header, HTTPException, Query, Request
+from fastapi import APIRouter, Body, Depends, Header, HTTPException, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from src.agents.chat.registry import CHAT_TOOL_REGISTRY
+from src.core import skill_data_quality as sdq
 from src.core.client_ip import UNKNOWN_IP, normalize_client_ip
 from src.core.db_safe import safe_rollback
 from src.core.skill_labels import is_known_label, label_for
@@ -661,15 +662,22 @@ def _parse_fundamentals(text: str) -> dict | None:
 
 
 def _structured_payload(result: str, skill: str, caliber: str, risk: str,
-                        duration_ms: int) -> dict:
-    """结构化数据载荷(html 内嵌与 json 模式共用)。"""
-    return {
+                        duration_ms: int, quality: Any = None) -> dict:
+    """结构化数据载荷(html 内嵌与 json 模式共用)。
+
+    2026-12-12 (P0b 埋点): `quality` 非空时**追加**业务有效性字段 —— 老字段一个不动,
+    程序化消费方(html 内嵌 JSON / format=json)才能区分"200 且有数据"与"200 但空结果"。
+    """
+    payload = {
         "skill": skill,
         "result": result,
         "caliber": caliber,
         "risk": risk,
         "duration_ms": duration_ms,
     }
+    if quality is not None:
+        payload.update(quality.as_fields())
+    return payload
 
 
 def _render_json(payload: dict) -> str:
@@ -1934,6 +1942,102 @@ def _check_call_tier(name: str, ident: _CallIdentity) -> None:
         )
 
 
+# ── 业务有效性埋点(2026-12-12, P0b) ─────────────────────────────────
+#: 响应头: 与响应体 `data_status` 同值, 便于日志/网关/客户端不解析 body 也能判。
+#: 只新增头, 不改任何既有头/状态码。
+_SKILL_STATUS_HEADER = "X-Skill-Data-Status"
+
+
+def _set_status_header(response: Any, quality: Any) -> None:
+    """把业务状态写到真实 HTTP 响应头。
+
+    直接调用 `run_skill(...)` 的单测没有 Response 对象(response=None), 这里静默跳过;
+    写头失败也绝不影响响应体。
+    """
+    try:
+        if response is not None and getattr(response, "headers", None) is not None:
+            response.headers[_SKILL_STATUS_HEADER] = quality.status
+    except Exception as e:  # noqa: BLE001
+        logger.debug("响应头写入失败(忽略): %r", e)
+
+
+def _log_effectiveness(
+    *,
+    skill: str,
+    quality: Any,
+    channel: str,
+    api_key_id: int,
+    user_id: str | None,
+    http_status: int,
+    duration_ms: int,
+    cached: bool = False,
+) -> None:
+    """把「技术成功 vs 业务有效」写成单行结构化日志。
+
+    为什么不落库: `skill_usage` 没有业务状态列, 本卡不改 schema(迁移方案交 P0b 统一编号)。
+    在此之前日志是唯一出口 —— 因此字段必须自解释: 谁/哪条通道/哪次调用/什么状态/证据。
+    记录失败绝不阻塞请求。
+    """
+    try:
+        payload = {
+            "event": "skill_run_effectiveness",
+            "skill": skill,
+            "channel": channel or "unknown",
+            "api_key_id": int(api_key_id or 0),
+            "user_id": user_id,
+            "http_status": int(http_status),
+            "technical_ok": bool(quality.technical_ok),
+            "data_status": quality.status,
+            "data_status_label": quality.label,
+            "data_effective": bool(quality.effective),
+            "data_status_evidence": quality.evidence,
+            "cached": bool(cached),
+            "duration_ms": int(duration_ms),
+        }
+        # 级别口径: 技术失败(没跑通)与需关注的业务态 → WARNING;
+        # `no_data` 是正常业务态(盘中很多榜单本来就没数据) → INFO, 不刷告警。
+        needs_attention = (not quality.technical_ok) or quality.status in sdq.ATTENTION_STATUSES
+        level = logging.WARNING if needs_attention else logging.INFO
+        logger.log(
+            level,
+            "skill_run_effectiveness %s",
+            json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str),
+        )
+    except Exception as e:  # noqa: BLE001 —— 埋点失败不能把请求打挂
+        logger.debug("skill_run_effectiveness 记录失败(忽略): %r", e)
+
+
+def _raise_with_status(
+    exc: HTTPException,
+    quality: Any,
+    *,
+    skill: str,
+    channel: str,
+    api_key_id: int,
+    user_id: str | None,
+) -> None:
+    """执行前被拒(401/402/403/429/404)的统一埋点: 记日志 + 在异常上挂状态头。
+
+    不写 `skill_usage` 行 —— 被拒的调用不该吃掉用户配额(行为与改动前一致)。
+    调用方随后 `raise`(保留原状态码/detail/既有头, 如 X-Pro-Required)。
+    """
+    _log_effectiveness(
+        skill=skill,
+        quality=quality,
+        channel=channel,
+        api_key_id=api_key_id,
+        user_id=user_id,
+        http_status=int(getattr(exc, "status_code", 0) or 0),
+        duration_ms=0,
+    )
+    try:
+        headers = dict(getattr(exc, "headers", None) or {})
+        headers.setdefault(_SKILL_STATUS_HEADER, quality.status)
+        exc.headers = headers
+    except Exception as e:  # noqa: BLE001
+        logger.debug("拒绝响应挂状态头失败(忽略): %r", e)
+
+
 # ── 请求/响应模型 ────────────────────────────────────────────────────
 
 class KeyRegisterRequest(BaseModel):
@@ -1968,6 +2072,14 @@ class SkillRunResponse(BaseModel):
     risk: str
     duration_ms: int
     format: str = "html"
+    # 2026-12-12 (P0b 埋点, 只新增字段): 业务有效性。
+    # HTTP 200 = 请求走通(technical_ok) —— **不再**代表"拿到了有效数据";
+    # 唯一判据是 `data_effective`(= data_status == "ok")。旧客户端忽略这四个字段即可,
+    # 老字段(skill/result/caliber/risk/duration_ms/format)语义与顺序都没变。
+    data_status: str = sdq.STATUS_UNKNOWN
+    data_status_label: str = sdq.LABELS[sdq.STATUS_UNKNOWN]
+    data_effective: bool = False
+    data_status_evidence: str = ""
 
 
 # ── 路由 ────────────────────────────────────────────────────────────
@@ -2052,19 +2164,52 @@ async def run_skill(
     body: SkillRunRequest,
     request: Request,
     db: Session = Depends(get_db),
+    # 必须排在 db 之后并带默认值: 既有单测是按位置 `run_skill(name, body, req, db)` 直接调用的,
+    # 插到前面会静默把 db 传进 response(2026-12-12 实测踩到)。FastAPI 按注解注入 Response。
+    response: Response = None,  # type: ignore[assignment]
 ) -> SkillRunResponse:
     """执行开放 skill。三通道: API Key / JWT(web) / 游客。
 
     只返回 handler 输出字符串 + 口径 + 风险提示。
+
+    2026-12-12 (P0b 埋点): 返回值**新增** `data_status` / `data_status_label` /
+    `data_effective` / `data_status_evidence` 四个字段, 并在响应头
+    `X-Skill-Data-Status` 暴露同一状态。HTTP 200 只代表请求走通, 是否拿到有效数据
+    一律看 `data_effective` —— 老字段与 HTTP 成功结构不变。
     """
     x_api_key = _header_str(request, "X-API-Key")
     authorization = _header_str(request, "Authorization")
-    ident = _resolve_call_identity(x_api_key, authorization, request, db)
+    try:
+        ident = _resolve_call_identity(x_api_key, authorization, request, db)
+    except HTTPException as e:
+        # 凭证缺失/游客额度用尽: 此时还没有 ident, 只能按"完全无凭证 = 游客"标 channel。
+        _raise_with_status(
+            e,
+            sdq.classify_rejection(e.status_code, getattr(e, "detail", None)),
+            skill=name,
+            channel=("guest" if not (x_api_key or authorization) else "unknown"),
+            api_key_id=0,
+            user_id=None,
+        )
+        raise
 
-    _check_call_tier(name, ident)
-    # 游客 IP 限流已在 _resolve_call_identity 完成; api/web 走令牌桶+日配额
-    if ident.channel != "guest":
-        _check_rate_limit(ident.rate_key, ident.daily_limit, tier=ident.tier)
+    try:
+        _check_call_tier(name, ident)
+        # 游客 IP 限流已在 _resolve_call_identity 完成; api/web 走令牌桶+日配额
+        if ident.channel != "guest":
+            _check_rate_limit(ident.rate_key, ident.daily_limit, tier=ident.tier)
+    except HTTPException as e:
+        # 权限/档位/配额在执行前就被拒: **不写 skill_usage**(被拒的调用不该吃配额),
+        # 只留结构化日志 + 响应头, 让"拒了多少次/拒给谁"可查。
+        _raise_with_status(
+            e,
+            sdq.classify_rejection(e.status_code, getattr(e, "detail", None)),
+            skill=name,
+            channel=ident.channel,
+            api_key_id=ident.api_key_id,
+            user_id=ident.user_id,
+        )
+        raise
 
     tool = CHAT_TOOL_REGISTRY.get(name)
     if tool is None:
@@ -2084,34 +2229,59 @@ async def run_skill(
             db, ident.api_key_id, name, 200, 0,
             channel=ident.channel, user_id=ident.user_id, client_ip=ip,
         )
+        # 业务状态沿用写入时存下的判定(旧条目无该字段 → unknown, 不重新猜)
+        cached_quality = sdq.quality_from_cached(cached)
+        _log_effectiveness(
+            skill=name, quality=cached_quality, channel=ident.channel,
+            api_key_id=ident.api_key_id, user_id=ident.user_id,
+            http_status=200, duration_ms=0, cached=True,
+        )
+        _set_status_header(response, cached_quality)
         if ident.key_row is not None:
             ident.key_row.last_used_at = db_now_naive()
             db.commit()
         return SkillRunResponse(**cached)
 
     t0 = time.monotonic()
-    status_code = 200
     try:
         # 开放 skill 均为行情/市场数据类, 不传 user(个人数据类已被 BLOCKED)
         result = await tool.handler(db, body.args or {}, None)
         if not isinstance(result, str):
             result = str(result)
+        # 2026-12-12: 先判定业务有效性(必须在合规追加提示之前, 用 handler 的原始输出)
+        quality = sdq.classify_result(result, technical_ok=True)
         # Phase 3.1: 投顾红线词扫描
         result, red_hits = _compliance_wrap(result)
         duration_ms = int((time.monotonic() - t0) * 1000)
     except Exception as e:  # noqa: BLE001
-        status_code = 500
         duration_ms = int((time.monotonic() - t0) * 1000)
+        quality = sdq.classify_exception(e, technical_ok=False)
         _log_usage(
-            db, ident.api_key_id, name, status_code, duration_ms,
+            db, ident.api_key_id, name, 500, duration_ms,
             channel=ident.channel, user_id=ident.user_id, client_ip=ip,
         )
-        raise HTTPException(500, f"skill 执行失败: {e!r}")
+        _log_effectiveness(
+            skill=name, quality=quality, channel=ident.channel,
+            api_key_id=ident.api_key_id, user_id=ident.user_id,
+            http_status=500, duration_ms=duration_ms, cached=False,
+        )
+        # 500 保持原语义(不改对外错误码), 但把"是超时还是解析炸了"放进响应头与日志。
+        raise HTTPException(
+            500,
+            f"skill 执行失败: {e!r}",
+            headers={_SKILL_STATUS_HEADER: quality.status},
+        )
 
     _log_usage(
-        db, ident.api_key_id, name, status_code, duration_ms,
+        db, ident.api_key_id, name, 200, duration_ms,
         channel=ident.channel, user_id=ident.user_id, client_ip=ip,
     )
+    _log_effectiveness(
+        skill=name, quality=quality, channel=ident.channel,
+        api_key_id=ident.api_key_id, user_id=ident.user_id,
+        http_status=200, duration_ms=duration_ms, cached=False,
+    )
+    _set_status_header(response, quality)
     if ident.key_row is not None:
         ident.key_row.last_used_at = db_now_naive()
         db.commit()
@@ -2126,7 +2296,7 @@ async def run_skill(
     if fmt not in ("html", "json"):
         fmt = "html"
 
-    payload = _structured_payload(result, name, tool.caliber, risk, duration_ms)
+    payload = _structured_payload(result, name, tool.caliber, risk, duration_ms, quality=quality)
     if fmt == "json":
         rendered = _render_json(payload)
     elif name == "get_stock_report":
@@ -2141,6 +2311,7 @@ async def run_skill(
         risk=risk,
         duration_ms=duration_ms,
         format=fmt,
+        **quality.as_fields(),
     )
     # 缓存 3 分钟: key 含 skill+args+format(不同格式不可互相命中)
     _hot_cache_set(cache_key, resp.model_dump())
