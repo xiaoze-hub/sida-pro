@@ -76,6 +76,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import text
 from sqlalchemy.engine import Engine
 
+from src.core.decision_hypothesis import norm_day_compact
 from src.core.signal_pool import PRODUCERS, controls, instant
 
 logger = logging.getLogger(__name__)
@@ -100,14 +101,15 @@ BASELINE_MODE = "frozen_pool_equal_slots_v2"
 SIGNAL_CATEGORY: dict[str, tuple[str, str]] = {
     "gs_cross": ("trend", "趋势/技术交叉"),
     "resonance3": ("resonance", "多指标共振"),
-    "demon_pool": ("dark_flow", "暗盘资金池"),
+    "demon_pool": ("demon_factor", "妖股因子入池"),
     "bdqk_confirm": ("mnemonic", "内外盘口诀·确认"),
     "bdqk_suppress": ("mnemonic", "内外盘口诀·压制"),
 }
 CATEGORY_RULES: tuple[tuple[tuple[str, ...], tuple[str, str]], ...] = (
     (("resonance",), ("resonance", "多指标共振")),
     (("gs_", "macd", "trend"), ("trend", "趋势/技术交叉")),
-    (("demon", "dark"), ("dark_flow", "暗盘资金池")),
+    (("demon",), ("demon_factor", "妖股因子入池")),
+    (("dark",), ("dark_flow", "暗盘资金池")),
     (("bdqk", "mnemonic"), ("mnemonic", "内外盘口诀")),
     (("auction",), ("auction", "集合竞价")),
     (("limit", "seal", "board"), ("limit_up", "涨停/封板")),
@@ -258,7 +260,7 @@ def _load_signals(
     bad_day = 0
     for r in rows:
         m = dict(r._mapping)
-        day_c = _compact(m.get("trade_date"))
+        day_c = norm_day_compact(m.get("trade_date"))
         if not day_c:
             bad_day += 1  # 无法识别信号日 → 无法配对（显式计数，不猜）
             continue
@@ -309,7 +311,7 @@ def _load_first_seen(engine: Engine, since_c: str, until_c: str) -> dict[int, di
 def _matches_first(sig: dict[str, Any], ev: dict[str, Any]) -> bool:
     kind, symbol, day = sig["signal_kind"], sig["symbol"], sig["day_c"]
     seen = instant(ev["visible_at"])
-    if not seen or seen.date().isoformat() != sig["day_iso"] or seen > datetime.now(_CST):
+    if not seen or seen.hour < 15 or seen.date().isoformat() != sig["day_iso"] or seen > datetime.now(_CST):
         return False
     try:
         snap = json.loads(ev["snapshot_json"])
@@ -364,14 +366,16 @@ def _load_market_env(engine: Engine, since_iso: str, until_iso: str) -> dict[str
     except Exception as exc:  # noqa: BLE001
         logger.debug("大盘环境不可用(index_daily): %r", exc)
         return {}
-    series = [(_compact(d), float(c)) for d, c in rows if c]
+    series = [(norm_day_compact(d), float(c)) for d, c in rows if c and norm_day_compact(d)]
     # 键统一用 ISO 日期：信号侧 day 是 ISO（YYYY-MM-DD），账本 compact 日期不能直接查
     out: dict[str, str] = {}
     for i, (day, close) in enumerate(series):
         iso = _iso(day)
         if not iso:
             continue
-        if i < 24:
+        if (i < 24 or any(_next_session(_iso(series[j][0])) != _iso(series[j + 1][0])
+                          for j in range(i - 24, i))
+                or any(not math.isfinite(c) or c <= 0 for _, c in series[i - 24:i + 1])):
             out[iso] = "unknown"
             continue
         ma20 = statistics.fmean([c for _, c in series[i - 19 : i + 1]])
@@ -610,7 +614,10 @@ def compute(
     kinds: Iterable[str] | None = None,
 ) -> dict[str, Any]:
     """计算同池基准增量（只读 + 纯算）。"""
-    as_of_c = _compact(as_of) or _compact(_today_cst())
+    today = _compact(_today_cst())
+    as_of_c = today if as_of is None else norm_day_compact(as_of)
+    if not as_of_c or as_of_c > today:
+        return {"available": False, "reason": "快照日无效或晚于上海今天", "items": []}
     until_iso = _iso(as_of_c)
     if not until_iso:
         return {"available": False, "reason": "无法确定 as_of 日期", "items": []}
@@ -1046,7 +1053,9 @@ def refresh(engine: Engine, **kwargs: Any) -> dict[str, Any]:
 
 def load(engine: Engine, *, as_of: str | None = None) -> dict[str, Any]:
     """读最新（或指定日）快照，组装 API/页面载荷。表缺失/无快照 → available=False + reason。"""
-    as_of_c = _compact(as_of)
+    as_of_c = norm_day_compact(as_of)
+    if as_of is not None and (not as_of_c or as_of_c > _compact(_today_cst())):
+        return {"available": False, "reason": "快照日无效或晚于上海今天", "items": []}
     try:
         with engine.connect() as conn:
             if not as_of_c:
@@ -1091,6 +1100,7 @@ def load(engine: Engine, *, as_of: str | None = None) -> dict[str, Any]:
             {
                 "signal_kind": m["signal_kind"],
                 "category": m.get("category") or "",
+                "category_label": categorize(m["signal_kind"])[1],
                 "cohort": m["cohort"],
                 "cohort_label": COHORT_LABELS.get(m["cohort"], m["cohort"]),
                 "horizon": int(m["horizon"]),
@@ -1189,6 +1199,7 @@ def register_cron(scheduler: Any) -> bool:
             daily_job,
             "cron",
             day_of_week="mon-fri",
+            timezone=_CST,
             hour=18,
             minute=50,
             id="decision-signal-baseline-daily",

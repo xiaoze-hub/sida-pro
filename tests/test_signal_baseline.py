@@ -86,11 +86,15 @@ def _engine(tmp_path):
                     "INSERT INTO klines VALUES (?, 'CN', '1d', 'qfq', 'tq', 1, ?, ?, ?, ?, ?, 1000)",
                     (sym, f"{day} 00:00:00", o, h, low, c),
                 )
-        # 上证指数：前 30 天缓慢上行 + 当日，让 env 有 up 档（不足 25 根的日期会是 unknown）
-        for i in range(30):
+        # 上证前置 30 个真实交易日，避免周末、缺整月的假序列。
+        from src.core.trading_calendar import prev_trading_day
+        from datetime import date
+        cursor = date.fromisoformat(DAYS[0])
+        for i in reversed(range(30)):
+            cursor = prev_trading_day(cursor)
             conn.exec_driver_sql(
                 "INSERT INTO index_daily VALUES (?, '000001', 'CN', ?)",
-                (f"2026-09-{i + 1:02d}", 3000.0 + i * 10.0),
+                (cursor.isoformat(), 3000.0 + i * 10.0),
             )
         for day in DAYS:
             conn.exec_driver_sql(
@@ -413,7 +417,7 @@ def test_migration_262_is_additive_and_idempotent(tmp_path):
 def test_category_mapping_covers_known_and_falls_back():
     assert sb.categorize("resonance3")[0] == "resonance"
     assert sb.categorize("gs_cross")[0] == "trend"
-    assert sb.categorize("demon_pool")[0] == "dark_flow"
+    assert sb.categorize("demon_pool") == ("demon_factor", "妖股因子入池")
     assert sb.categorize("bdqk_confirm")[0] == "mnemonic"
     assert sb.categorize("something_new")[0] == "other"
     assert sb.categorize("dark_cluster")[0] == "dark_flow", "未登记但可按关键词归族"
@@ -454,6 +458,7 @@ def test_later_source_or_context_cannot_reuse_first_seen(tmp_path) -> None:
 def test_bad_or_missing_session_never_skips_to_next_bar(tmp_path, sql: str) -> None:
     eng = _engine(tmp_path)
     _seed_signal(eng)
+    _match(eng)
     with eng.begin() as conn:
         conn.exec_driver_sql(sql)
     it = sb.compute(eng, days=60, horizons=[1], as_of="2026-11-10", min_sample=1, min_days=1)["items"][0]
@@ -503,3 +508,71 @@ def test_fixed_two_slots_all_or_none(tmp_path) -> None:
         conn.exec_driver_sql("DELETE FROM klines WHERE symbol='600001'")
     it = sb.compute(eng, **opts)["items"][0]
     assert it["match"]["paired_slots"] == 0 and it["n_days"] == 0
+
+@pytest.mark.parametrize("private,source_day,matched", [
+    (False, "20261103", True), (True, "20261103", False), (False, None, False),
+    (False, "20261102", False),
+])
+def test_gs_freezes_public_current_scan_only(tmp_path, monkeypatch, private: bool,
+                                            source_day: str | None, matched: bool) -> None:
+    from src.core import market_scan, signal_pool
+    from src.db import session
+
+    eng = _engine(tmp_path)
+    monkeypatch.setattr(session, "get_write_engine", lambda: eng)
+    monkeypatch.setattr(signal_pool, "now_cst", lambda: "2026-11-03T16:40:00+08:00")
+    pool = ["600000", "300001"]
+    monkeypatch.setattr(market_scan, "_default_cn_universe", lambda: pool)
+    monkeypatch.setattr(market_scan, "_per_stock_metrics", lambda code, *_: dict(
+        symbol=code, close_date="20261103", new_g=False, dark_net=None, activity=None,
+        gs_cross_side="G" if code == pool[0] else None, gs_cross_status="待确认",
+        gs_cross_price=10.2, gs_cross_date=source_day,
+    ))
+    market_scan.scan(symbols=pool if private else None, with_zljc=False)
+    data = sb.compute(eng, days=60, horizons=[1], as_of="2026-11-10", min_sample=1, min_days=1)
+    assert any(it["n_days"] == 1 for it in data["items"]) is matched
+    with eng.connect() as conn:
+        assert conn.scalar(sa.text("SELECT COUNT(*) FROM signal_candidate_pool")) == int(matched)
+
+
+def test_demon_only_current_event_can_bind_to_factor_batch(tmp_path, monkeypatch) -> None:
+    from src.core import demon_factors, signal_pool
+    from src.db import session
+
+    eng = _engine(tmp_path)
+    monkeypatch.setattr(session, "get_write_engine", lambda: eng)
+    monkeypatch.setattr(signal_pool, "now_cst", lambda: "2026-11-03T16:40:00+08:00")
+    batch = [dict(symbol="600000", trade_date="20261103", grade="活跃", price=10.2),
+             dict(symbol="300001", trade_date="20261102", grade="活跃", price=20.0)]
+    assert demon_factors._log_demon_signals(batch, universe=["600000", "300001"]) == 2
+    out = sb.compute(eng, days=60, horizons=[1], as_of="2026-11-10", min_sample=1, min_days=1)
+    assert out["cohorts"]["verified"] == 1
+    assert sum(i["match"]["paired_slots"] for i in out["items"]) == 1
+
+
+def test_invalid_asof_does_not_default_to_latest(tmp_path) -> None:
+    eng = _engine(tmp_path)
+    _seed_signal(eng)
+    assert sb.refresh(eng, days=60, as_of="2026-11-10")["ok"]
+    for day in ("bad", "20261110invalid", "2026-02-30", "20991231"):
+        assert not sb.load(eng, as_of=day)["available"]
+        assert not sb.compute(eng, as_of=day)["available"]
+
+
+def test_market_env_missing_session_is_unknown(tmp_path) -> None:
+    eng = _engine(tmp_path)
+    with eng.begin() as conn:
+        conn.exec_driver_sql("DELETE FROM index_daily WHERE trade_date='2026-11-02'")
+    assert sb._load_market_env(eng, "2026-10-01", "2026-11-03")["2026-11-03"] == "unknown"
+
+
+@pytest.mark.parametrize("stamp", ["2026-11-03T10:00:00+08:00", "2026-11-03T16:20:00"])
+def test_close_batch_requires_real_after_close_instant(tmp_path, monkeypatch, stamp: str) -> None:
+    from src.core import signal_pool
+
+    eng = _engine(tmp_path)
+    monkeypatch.setattr(signal_pool, "now_cst", lambda: stamp)
+    rows = [dict(signal_kind="resonance3", trade_date="20261103", symbol="600000")]
+    assert not signal_pool.freeze_batch("resonance3", list(BARS), rows, engine=eng)
+    with eng.connect() as conn:
+        assert not conn.scalar(sa.text("SELECT COUNT(*) FROM signal_candidate_pool"))

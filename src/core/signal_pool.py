@@ -49,7 +49,10 @@ def freeze_batch(kind: str, candidates: Sequence[str], rows: list[dict[str, Any]
     """在生产者完成筛选后、账本写入前冻结当日该类首批。冲突不替换、不借用老版本。"""
     try:
         stamp = now_cst()
-        day = stamp[:10].replace("-", "")
+        frozen = instant(stamp)
+        if not frozen or frozen.hour < 15 or frozen > datetime.now(_CST):
+            return False
+        day = frozen.strftime("%Y%m%d")
         selected = [r for r in rows if r["signal_kind"] == kind
                     and str(r["trade_date"]).replace("-", "") == day]
         codes = sorted(candidates)
@@ -106,7 +109,8 @@ def controls(engine: Engine, signals: list[dict[str, Any]], events: dict[int, di
             if not members or picks != sorted(s["symbol"] for s in group):
                 continue
             frozen = instant(row["frozen_at"])
-            if not frozen or frozen.strftime("%Y%m%d") != day or pool_fingerprint(codes) != row["pool_version"]:
+            if (not frozen or frozen.hour < 15 or frozen.strftime("%Y%m%d") != day
+                    or pool_fingerprint(codes) != row["pool_version"]):
                 continue
             bound = [events[s["id"]] for s in group]
             if any(instant(e["visible_at"]) != frozen or any(
