@@ -1,5 +1,10 @@
 ## [未发布]
 
+### feat-OpenCode Go 订阅通道适配（2026-12-12）
+
+- 模型服务地址填 `https://opencode.ai/inference/go/openai/v1`，模型 ID 使用 `deepseek-v4.1-flash` 等 Go 支持的名称。
+- AIClient 为 Go 请求自动携带 `x-opencode-session`，每个客户端独立生成 UUID；兼容旧版 `/zen/go/v1`，不重写普通余额端点。
+
 ### fix-前端 23 条既有 vitest 失败（三个根因，2026-12-12）
 
 一次全量 `vitest run` 从 23 failed → **397 files / 3427 tests 全绿**。三个根因：
