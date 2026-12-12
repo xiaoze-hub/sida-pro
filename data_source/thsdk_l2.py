@@ -328,8 +328,23 @@ class THSDKL2:
         return config
 
     def _query(self, func_name: str, *args, **kwargs):
+        """thsdk 查询入口: **先拿跨进程串行锁**, 再进限频/重试/熔断。
+
+        2026-12-12: 同一账户并发两个 THS 会话时, 后到会话的每条查询都被上游断开,
+        SDK 返回**空 DataFrame 且不抛异常**(实测 8/8 全空, 见
+        `data_source/thsdk_query_lock.py` 的复现记录) —— 曾把 DDE 全市场扫描变成
+        「返回空」。锁拿不到 → 抛 `ThsQueryBusy`, 调用方必须显式报「数据源忙」。
         """
-        thsdk 通用查询包装器(带限频/重试/熔断)
+        from data_source.thsdk_query_lock import thsdk_query_lock
+
+        self._check_circuit()
+        with thsdk_query_lock(f"thsdk.{func_name}"):
+            self._rate_limit()
+            return self._query_locked(func_name, *args, **kwargs)
+
+    def _query_locked(self, func_name: str, *args, **kwargs):
+        """
+        thsdk 通用查询包装器(带限频/重试/熔断), **必须**在 `thsdk_query_lock` 内调用。
 
         重要:thsdk 必须用 `with THS() as ths: ...` 模式,
         长连接对象在 with 外调用会返回空数据。
@@ -339,8 +354,6 @@ class THSDKL2:
         - 重试:失败最多重试 3 次,指数退避
         - 熔断:60s 内失败 10 次自动熔断
         """
-        self._check_circuit()
-        self._rate_limit()
         config = self._build_config()
 
         last_err = None

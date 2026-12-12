@@ -12,7 +12,9 @@ interface Job {
   id: string
   kind: string
   label: string
-  status: 'pending' | 'running' | 'succeeded' | 'failed' | 'cancelled'
+  // unavailable = 数据域在当前账号/客户端上不存在(如通达信未下载转债数据):
+  // 与 failed 分开显示 —— 重试无意义, 该去找数据源开通而不是查这段代码
+  status: 'pending' | 'running' | 'succeeded' | 'failed' | 'cancelled' | 'unavailable'
   progress: number
   stage: string
   message: string
@@ -28,10 +30,12 @@ const STATUS_STYLE: Record<Job['status'], string> = {
   succeeded: 'text-emerald-600 dark:text-emerald-400',
   failed: 'text-red-600 dark:text-red-400',
   cancelled: 'text-amber-600 dark:text-amber-400',
+  unavailable: 'text-sky-700 dark:text-sky-400',
 }
 
 const STATUS_LABEL: Record<Job['status'], string> = {
-  pending: '排队中', running: '进行中', succeeded: '成功', failed: '失败', cancelled: '已取消',
+  pending: '排队中', running: '进行中', succeeded: '成功', failed: '失败',
+  cancelled: '已取消', unavailable: '该域无数据',
 }
 
 function elapsed(job: Job): string {

@@ -47,6 +47,20 @@ _CST = ZoneInfo("Asia/Shanghai")
 DEFAULT_CROSS_TOL_PCT = 2.0
 SOURCES = ("tencent", "eastmoney", "tq")
 
+# 恒等式判据: **VWAP 必须落在当日 [最低, 最高] 区间内**(含 0.5% 舍入余量)。
+#
+# 2026-12-12 生产复盘: 旧判据 |amt/vol − close|/close ≤ 5% 把两类完全不同的现象
+# 混为一谈 ——
+#   (a) 真单位错误: 688008(科创板) 被腾讯 ×100 → dev=99%, VWAP 只有 close 的 1%, 必然
+#       落在区间外;
+#   (b) 合法波动: 300476/603823/002552/600378 这类当天振幅大的标的, VWAP 天然低于
+#       收盘价 5.4%~8.9%(实测), 两源**彼此一致**却被判红 —— 不是数据问题, 是判据用
+#       close 冒充 VWAP。
+# 数学上 VWAP ∈ [low, high] 是恒真约束(全天成交价都在区间内), 任何单位错误(×2/×100/
+# ×10000)都会把 VWAP 推出区间 ⇒ 新判据**既更严**(抓单位错不放松)又**不再误杀**波动。
+# 区间字段缺失(某些源/停牌)时退回旧 close 口径, 并显式标注 basis。
+ID_RANGE_SLACK_PCT = 0.5
+
 
 @dataclass
 class Observation:
@@ -56,7 +70,15 @@ class Observation:
     price: float | None = None
     volume_shares: float | None = None
     amount: float | None = None
+    low: float | None = None    # 当日最低价(恒等式区间判据用; 缺失退回 close 口径)
+    high: float | None = None   # 当日最高价
     error: str | None = None  # 采集失败/无数据的显式原因(单源缺失时非空)
+
+    def vwap(self) -> float | None:
+        """成交均价 = 成交额 / 成交量(股)。缺字段返回 None(不猜)。"""
+        if not self.volume_shares or not self.amount:
+            return None
+        return float(self.amount) / float(self.volume_shares)
 
     def usable(self) -> bool:
         return (
@@ -107,6 +129,33 @@ def _cross_tol_pct() -> float:
     return DEFAULT_CROSS_TOL_PCT
 
 
+def identity_verdict(o: "Observation", tol_pct: float) -> tuple[str, float | None, str]:
+    """单源量价恒等式判定 → (status, dev_vs_close_pct, basis)。
+
+    判据优先级:
+      1) `vwap ∈ [low, high]`(含 `ID_RANGE_SLACK_PCT` 舍入余量) → ok, basis=`vwap_in_range`;
+         VWAP 出区间 → identity_violation, basis=`vwap_out_of_range`;
+      2) 缺 low/high → 退回旧口径 `|vwap − close|/close ≤ tol`, basis=`close_dev`。
+
+    返回的 dev 始终按 **close** 计算(便于与历史报告对比), 但**判定**用 basis 指定的口径 ——
+    这样"当天振幅大导致 VWAP 偏离收盘价"不会被当成单位错误, 而真正的单位错误
+    (×100 → VWAP≈close/100, 必在区间外)依然抓得住。
+    """
+    from src.core.unit_check import unit_deviation
+
+    dev = unit_deviation(volume=o.volume_shares, close=o.price, amount=o.amount)
+    vwap = o.vwap()
+    low, high = o.low, o.high
+    if vwap is not None and low and high and low > 0 and high >= low:
+        slack = ID_RANGE_SLACK_PCT / 100.0
+        if low * (1 - slack) <= vwap <= high * (1 + slack):
+            return "ok", dev, "vwap_in_range"
+        return "identity_violation", dev, "vwap_out_of_range"
+    if dev is not None and dev > tol_pct:
+        return "identity_violation", dev, "close_dev"
+    return "ok", dev, "close_dev"
+
+
 def calibrate_observations(
     symbol: str,
     observations: Sequence[Observation],
@@ -128,21 +177,29 @@ def calibrate_observations(
     usable: list[Observation] = []
     for o in observations or []:
         if o.usable():
-            dev = unit_deviation(volume=o.volume_shares, close=o.price, amount=o.amount)
+            status, dev, basis = identity_verdict(o, itol)
+            vwap = o.vwap()
             v.sources[o.source] = {
                 "price": o.price, "volume_shares": o.volume_shares, "amount": o.amount,
+                "vwap": None if vwap is None else round(vwap, 4),
+                "low": o.low, "high": o.high,
                 "identity_dev_pct": None if dev is None else round(dev, 4),
-                "status": "identity_violation" if (dev is not None and dev > itol) else "ok",
+                "identity_basis": basis,
+                "status": status,
             }
             usable.append(o)
-            if dev is not None and dev > itol:
+            if status == "identity_violation":
                 v.identity_violations.append(
-                    {"kind": "identity", "source": o.source, "dev_pct": round(dev, 4),
-                     "tol_pct": itol}
+                    {"kind": "identity", "source": o.source,
+                     "dev_pct": None if dev is None else round(dev, 4),
+                     "tol_pct": itol, "basis": basis,
+                     "vwap": None if vwap is None else round(vwap, 4),
+                     "range": [o.low, o.high]}
                 )
         else:
             v.sources[o.source] = {"price": o.price, "volume_shares": o.volume_shares,
                                    "amount": o.amount, "identity_dev_pct": None,
+                                   "identity_basis": None,
                                    "status": "missing", "error": o.error}
             if o.error:
                 v.missing.append(o.source)
@@ -185,7 +242,8 @@ def _obs_tencent(symbol: str) -> Observation | None:
         return None
     # 2026-11-01：Quote.volume 已统一为股（厂商层折好），这里不再 ×100
     vol_shares = q.volume if isinstance(q.volume, (int, float)) else None
-    return Observation("tencent", price=q.current_price, volume_shares=vol_shares, amount=q.turnover)
+    return Observation("tencent", price=q.current_price, volume_shares=vol_shares,
+                       amount=q.turnover, low=q.low_price, high=q.high_price)
 
 
 def _obs_eastmoney(symbol: str) -> Observation | None:
@@ -199,7 +257,8 @@ def _obs_eastmoney(symbol: str) -> Observation | None:
     if q.current_price is None:
         return None
     vol_shares = q.volume if isinstance(q.volume, (int, float)) else None  # 已是股
-    return Observation("eastmoney", price=q.current_price, volume_shares=vol_shares, amount=q.turnover)
+    return Observation("eastmoney", price=q.current_price, volume_shares=vol_shares,
+                       amount=q.turnover, low=q.low_price, high=q.high_price)
 
 
 def _obs_tq(symbol: str) -> Observation | None:
@@ -213,7 +272,8 @@ def _obs_tq(symbol: str) -> Observation | None:
     if q.current_price is None:
         return None
     vol_shares = q.volume if isinstance(q.volume, (int, float)) else None  # 已是股
-    return Observation("tq", price=q.current_price, volume_shares=vol_shares, amount=q.turnover)
+    return Observation("tq", price=q.current_price, volume_shares=vol_shares,
+                       amount=q.turnover, low=q.low_price, high=q.high_price)
 
 
 _SOURCE_FETCHERS: dict[str, Callable[[str], Observation | None]] = {
@@ -357,6 +417,14 @@ def run_indicator_calibration(
     elif systemic_missing:
         reason = "系统性单源缺失: " + ", ".join(f"{s}({c})" for s, c in systemic_missing.items())
 
+    # 源可用率进入失败原因: 只看「恒等式违规 N 处」会漏掉「某源整段取不到」这种根因
+    # (2026-12-12 实测: 东财 1/20 可用、当天仍报恒等式违规 → 运维看不出是源塌了)。
+    availability = {
+        s: f"{max(0, len(pool) - missing_by_source.get(s, 0))}/{len(pool)}" for s in SOURCES
+    }
+    if reason and any(missing_by_source.get(s, 0) for s in SOURCES):
+        reason += " | 源可用 " + ", ".join(f"{s} {availability[s]}" for s in SOURCES)
+
     report(0.98, "落报告")
     verdict = {
         "ok": ok,
@@ -369,6 +437,7 @@ def run_indicator_calibration(
         "degraded_single_source": degraded_symbols,
         "no_data_symbols": no_data_symbols,
         "missing_by_source": missing_by_source,
+        "source_availability": availability,
         "systemic_missing": systemic_missing,
         "identity_violations": identity_violations,
         "cross_mismatches": cross_mismatches,

@@ -269,3 +269,65 @@ def test_daily_job_exception_marks_failed(monkeypatch):
     store = _FakeStore()
     r = daily_job(1, store=store)
     assert r["ok"] is False and any(c[0] == "fail" for c in store.calls)
+
+
+# ── 恒等式判据: VWAP ∈ [low, high](2026-12-12 修) ──────────────────────────
+#
+# 生产现场(每次跑都红): 688008 恒等式 dev≈99%(腾讯科创板量被 ×100), 同时
+# 300476/603823/002552/600378 这类大振幅标的 dev 5.4~8.9% 但两源一致。
+# 新判据把这两类分开: 前者 VWAP 出区间 → 仍判违规; 后者 VWAP 在区间内 → 放过。
+
+def _obs_range(src, *, price, vwap_price, low, high, vol=1_000_000.0):
+    """按 VWAP 构造观测: amount = vwap_price × vol(价格单位元)。"""
+    return Observation(src, price=price, volume_shares=vol, amount=vwap_price * vol,
+                       low=low, high=high)
+
+
+def test_volatile_close_below_range_is_not_violation():
+    # 300476 实测: 收 127.50, 当日 [120.51, 129.00], VWAP 123.61 → 与 close 差 3.0%
+    v = calibrate_observations(
+        "300476",
+        [_obs_range("tencent", price=127.5, vwap_price=123.61, low=120.51, high=129.0),
+         _obs_range("tq", price=127.5, vwap_price=123.612, low=120.51, high=129.0)],
+    )
+    assert v.identity_violations == [] and v.status == "ok"
+    assert v.sources["tencent"]["identity_basis"] == "vwap_in_range"
+    assert v.sources["tencent"]["identity_dev_pct"] > 2.0  # 仍如实记录 close 偏差
+
+
+def test_unit_error_outside_range_is_still_violation():
+    # 688008 事故复现: 腾讯量被 ×100 → VWAP = 1.41, 区间 [139.15, 144.00] 之外
+    bad = Observation("tencent", price=143.69, volume_shares=3_196_009_400.0,
+                      amount=4_521_673_757.0, low=139.15, high=144.0)
+    good = Observation("tq", price=143.69, volume_shares=31_960_000.0,
+                       amount=4_521_673_800.0, low=139.15, high=144.0)
+    v = calibrate_observations("688008", [bad, good])
+    assert [x["source"] for x in v.identity_violations] == ["tencent"]
+    assert v.identity_violations[0]["basis"] == "vwap_out_of_range"
+    assert v.identity_violations[0]["range"] == [139.15, 144.0]
+    assert v.sources["tq"]["status"] == "ok"
+
+
+def test_missing_range_falls_back_to_close_dev():
+    v = calibrate_observations("600519", [_obs("tencent"), _obs("tq")])
+    assert v.sources["tencent"]["identity_basis"] == "close_dev"
+    v2 = calibrate_observations("600519", [_obs("tq", vol_shares=10_000)])
+    assert v2.sources["tq"]["identity_basis"] == "close_dev"
+    assert v2.identity_violations
+
+
+def test_report_exposes_source_availability(tmp_path, monkeypatch):
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+
+    def collector(symbol):
+        return [
+            _obs("tencent"),
+            Observation("eastmoney", error="Server disconnected without sending a response."),
+            _obs("tq"),
+        ]
+
+    rep = run_indicator_calibration(2, collector=collector)
+    assert rep["source_availability"]["tencent"] == "2/2"
+    assert rep["source_availability"]["eastmoney"] == "0/2"
+    # 失败原因必须带出「哪个源整段取不到」, 不能只说恒等式违规
+    assert "eastmoney 0/2" in (rep.get("reason") or "")

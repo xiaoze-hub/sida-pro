@@ -388,14 +388,42 @@ def _trading_days_between(start: str, end: str) -> list[str]:
 
 # ── 数据源(默认实现; 全部可注入以便离线单测) ────────────────────────────────
 
+def _tq_rpc_retry(fn, *, attempts: int = 3, backoff_s: float = 1.2, label: str = "TQ"):
+    """TQ 调用带退避重试(突发连接会被 TdxW reset: `[Errno 104] Connection reset by peer`)。
+
+    实证(TQ 能力盘点 2026-09-23): 连发多个请求时 TdxW 会 reset 连接, 约 2s 后恢复;
+    每条请求间 sleep + 最多 3 次退避重试后 100% 成功。生产 12-01/12-08 两次
+    `sentiment_freshness` 失败正文就是 `取全A码表失败: [Errno 104] Connection reset
+    by peer` —— 单次调用、零重试 ⇒ 一次 reset 就让当天情绪序列整段缺失。
+    """
+    import time as _time
+
+    last: Exception | None = None
+    for i in range(max(1, attempts)):
+        try:
+            return fn()
+        except Exception as e:  # noqa: BLE001 - 由调用方决定最终语义
+            last = e
+            if i + 1 >= attempts:
+                break
+            logger.warning("%s 第 %d/%d 次失败(%s), %.1fs 后重试",
+                           label, i + 1, attempts, str(e)[:80], backoff_s * (2 ** i))
+            _time.sleep(backoff_s * (2 ** i))
+    raise last if last is not None else RuntimeError(f"{label} 未执行")
+
+
 def fetch_universe() -> tuple[list[str], dict[str, str]]:
     """全A TQ 码 + 名称表。→ ([TQ码], {TQ码: 名称, 裸码: 名称})。
 
-    `get_stock_list` 单次调用(0.1s 级, 与涨停池主源同源), 不会压垮客户端。
+    `get_stock_list` 单次调用(0.1s 级, 与涨停池主源同源), 不会压垮客户端;
+    但**必须**带退避重试: 突发连接被 reset 是 TQ 的已知行为, 零重试会让整段自算失败。
     """
     import marketdata.vendors.tq as tqmod
 
-    v = tqmod.tq_rpc("get_stock_list", {"market": "5", "list_type": 1}, timeout=15.0)
+    v = _tq_rpc_retry(
+        lambda: tqmod.tq_rpc("get_stock_list", {"market": "5", "list_type": 1}, timeout=15.0),
+        attempts=3, backoff_s=1.2, label="自算情绪 取全A码表",
+    )
     items = v if isinstance(v, list) else []
     codes: list[str] = []
     names: dict[str, str] = {}
@@ -814,13 +842,21 @@ def selfcalc_for_date(
 # ── cron 入口 ─────────────────────────────────────────────────────────────
 
 def run_selfcalc_job(now: datetime | None = None, *, db=None, **providers) -> dict:
-    """cron 入口(每交易日盘后): 自算并落库; 走作业框架诚实性(ok=False → failed)。"""
-    from src.core.jobs import jobs
+    """cron 入口(每交易日盘后): 自算并落库; 走作业框架诚实性(ok=False → failed)。
 
-    job_id, is_new = jobs.create(JOB_KIND, JOB_LABEL)
+    2026-12-12: 补 `jobs.start()` + 本类卡死窗口(900→600s)。12-08 15:45 那条
+    「pending 超过 15 分钟无进度更新(未开工), 判定为卡死」与 DDE 采样同因:
+    行建出来就再没被写过 —— 不是调度没开工, 是自算在调用里挂住后一直 active,
+    把当天唯一一次自算机会耗掉, 连带第二天 16:20 的 freshness 也只能报缺。
+    """
+    from src.core.jobs import STALL_SECONDS, jobs
+
+    job_id, is_new = jobs.create(JOB_KIND, JOB_LABEL, stall_seconds=min(STALL_SECONDS, 600))
     if not is_new:
+        logger.warning("[自算情绪] 跳过本轮: 同类作业 %s 仍 active", job_id)
         return {"ok": True, "skipped": "in_flight", "job_id": job_id,
-                "note": "上一轮自算仍在跑, 跳过本轮"}
+                "note": "上一轮自算仍在跑(或已挂死待回收), 跳过本轮"}
+    jobs.start(job_id, "全 A 快照+价量自算")
     try:
         out = selfcalc_for_date(None, db=db, now=now, **providers)
     except Exception as e:  # noqa: BLE001

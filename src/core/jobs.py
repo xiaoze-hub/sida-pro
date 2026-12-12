@@ -23,7 +23,10 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 ACTIVE = ("pending", "running")
-TERMINAL = ("succeeded", "failed", "cancelled")
+# unavailable = 「数据域在当前账号/客户端上不存在」——不是本次运行的偶发失败, 重试也不会好。
+# 必须与 failed 分开: 否则同一个终态里混着「过一会儿再跑会好」和「再跑一万次也一样」,
+# 面板/巡检无法据此判断该修采集还是该修数据源开通 (2026-12-12 可转债域事故)。
+TERMINAL = ("succeeded", "failed", "cancelled", "unavailable")
 STALL_SECONDS = 900          # 15 分钟无进度更新 → 判卡死(回填/扫描单步都远快于此)
 KEEP_RECENT = 40             # 列表默认回看的近期任务数
 
@@ -97,8 +100,14 @@ class JobStore:
         with engine.begin() as conn:
             conn.execute(text(_UPSERT), row)
 
-    def create(self, kind: str, label: str = "", *, single_flight: bool = True) -> tuple[str, bool]:
-        """建任务; 同类已有活跃任务时**复用其 id**(返回 is_new=False)。"""
+    def create(self, kind: str, label: str = "", *, single_flight: bool = True,
+               stall_seconds: int | None = None) -> tuple[str, bool]:
+        """建任务; 同类已有活跃任务时**复用其 id**(返回 is_new=False)。
+
+        `stall_seconds`: 本类任务的卡死窗口覆盖值。高频采样(5 分钟一轮的 DDE 采样)用
+        默认 900s 太宽 —— 一轮扫描挂死会把后续 15 分钟的采样全部「单飞复用」掉
+        (2026-12-09 实测 10:06→10:46 整整 40 分钟无样本)。调用方可传更短的窗口。
+        """
         with self._lock:
             self.reap_stale()
             if single_flight:
@@ -106,7 +115,8 @@ class JobStore:
                 if found:
                     row = found[0]
                     age = _age_seconds(row.get("updated_at"))
-                    if age is not None and age > STALL_SECONDS:
+                    limit = STALL_SECONDS if stall_seconds is None else int(stall_seconds)
+                    if age is not None and age > limit:
                         # reap 因时钟漂移/updated_at 异常漏收时的兜底:
                         # 绝不再把「早就该死」的活跃行当成「正在跑」而静默复用。
                         self.fail(row["id"], "复用前发现活跃行已超时未推进, 判定为卡死")
@@ -156,16 +166,33 @@ class JobStore:
     def fail(self, job_id: str, error: str) -> None:
         self.update(job_id, status="failed", error=str(error)[:1000], finished_at=_now())
 
+    def unavailable(self, job_id: str, reason: str) -> None:
+        """终态「数据域不可用」: 上游没有这个数据域, 重试无意义。
+
+        与 failed 的区别是**责任方不同** —— failed 该查采集代码, unavailable 该查
+        数据源开通/客户端下载。二者都必须带证据文本(reason), 不许只写「无数据」。
+        """
+        msg = str(reason)[:1000]
+        self.update(job_id, status="unavailable", error=msg, message=msg[:500],
+                    finished_at=_now())
+
     def finish(self, job_id: str, out: Any, *, context: str = "") -> bool:
         """按任务返回体诚实落终态: `result_failure(out)` 非空 → failed(带原因), 否则 succeeded。
 
         P0-1(2026-10-08): 作业 runner 的结束逻辑统一走这里, 别再各处 `jobs.succeed(...)`
         一把梭 —— 返回体说 `ok=False` 就必须显式失败。`context` 前缀(如 "共振扫描: ")
-        便于作业面板区分来源。返回 True=记为成功, False=记为失败。
+        便于作业面板区分来源。返回 True=记为成功, False=记为失败/不可用。
+
+        2026-12-12: 返回体带 `unavailable=True`(数据域在客户端上不存在)时落
+        `unavailable` 而不是 `failed` —— 可转债域 0/9 成功、错误文案三年不变却一直
+        显示成「失败」, 没人知道那不是 bug 而是客户端没下载这类数据。
         """
         reason = result_failure(out)
         if reason is not None:
             msg = f"{context}{reason}"
+            if isinstance(out, dict) and out.get("unavailable") is True:
+                self.unavailable(job_id, msg)
+                return False
             # message 与 error 都给上: 作业面板列表看 message, 详情/前端报错看 error。
             self.update(job_id, status="failed", error=msg[:1000], message=msg[:500],
                         finished_at=_now())

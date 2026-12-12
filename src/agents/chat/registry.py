@@ -2090,6 +2090,16 @@ async def _tool_get_kzz_terms(db: Session, args: dict, user: User | None = None)
     if last_err:
         # 全部候选都失败才是真失败 —— 只在这里打一条, 日志与最终结论一致。
         logger.warning("chat TQ 工具 kzz_info 全部候选失败(%s): %s", "/".join(cands), last_err)
+        # 「codestr error」= 客户端没有这个转债域的数据(2026-12-12 生产实测:
+        # A 股码表 5,586 只正常, 而 113050.SH / 128136.SZ 全部报 codestr error)。
+        # 这是数据域缺失, 不能说成「RPC 不可用/网络故障」—— 用户会去查网。
+        if "codestr error" in last_err.lower():
+            return (
+                f"可转债域无数据: 通达信客户端未下载转债数据(网关正常, A股行情可用), "
+                f"kzz_info 对 {'/'.join(cands)} 返回 codestr error。\n"
+                f"该域暂不可用, 请勿据此判断个券条款; 需要时先在客户端补下载转债数据。\n"
+                f"{_caliber_missing('通达信客户端无转债数据域(codestr error)')}"
+            )
         return f"{_tq_unavailable(last_err)}\n{_caliber_missing('库无转债条款表 / RPC 不可用')}"
     return (f"通达信里查不到可转债 {raw}(试过 {'/'.join(cands)}) —— 代码是否正确或已退市?\n"
             f"{_caliber_rpc(called_at)}")

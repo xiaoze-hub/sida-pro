@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import logging
 from datetime import datetime
-from typing import Optional
+from typing import Callable, Optional
 
 from src.core.caliber import DIRECTION_THS
 
@@ -100,6 +100,11 @@ def scan_dark_fund_top(
         "universe": uni["universe"],
         "computed": uni["computed"],
         "top": rows[:top_n],
+        # 诊断字段(2026-12-12): 空/异常批次要能被页面和巡检看到, 否则「返回空」无从判断
+        "batches": uni.get("batches"),
+        "empty_batches": uni.get("empty_batches"),
+        "failed_batches": uni.get("failed_batches"),
+        "last_error": uni.get("last_error") or None,
         # P1: 返回值带 caliber(B3/3.4), 下游不得据此做主力意图/方向性判定
         "caliber": "ths",
         "direction_semantics": DIRECTION_THS,
@@ -110,15 +115,28 @@ def scan_dde_universe(
     markets: tuple[str, ...] = DEFAULT_MARKETS,
     batch_size: int = DEFAULT_BATCH,
     l2=None,
+    *,
+    progress: "Callable[[int, int, str], None] | None" = None,
+    empty_retry: int = 1,
 ) -> dict:
     """全市场 thsdk DDE 主力净流入扫描 → **归一化行**(不排序/不截断)。
 
     供 `scan_dark_fund_top`(TOP 榜)与 `war_report`(TOP+BOTTOM 主力动向)复用。
     返回:
       {"generated_at": iso, "universe": 全市场代码数, "computed": 成功拿到资金流的股票数,
-       "rows": [归一化行(字段同 scan_dark_fund_top 的 top 项)]}
+       "rows": [归一化行(字段同 scan_dark_fund_top 的 top 项)],
+       "batches": 批次数, "empty_batches": 空返回批次数, "failed_batches": 异常批次数,
+       "last_error": 最后一条批错误(诊断用)}
     行已过滤 int32 溢出哨兵; 金额单位 万元。
+
+    `empty_retry`(2026-12-12): 空返回**不等于没有数据**。实测同一账户并发两个 THS
+    会话时, 后到会话每条查询都返回空 DataFrame(不抛异常, SDK 日志里有
+    `tcp read head error...`) —— 生产上表现为整轮扫描「返回空」。拿到空时补一次
+    重试(0.5s 后新开会话), 并把空/异常批次如实计数, 供调用方判断是真无数据还是
+    数据源故障, 不再一句「返回空(未登录)」糊过去。
     """
+    import time as _time
+
     if l2 is None:
         from data_source.thsdk_l2 import THSDKL2
 
@@ -128,18 +146,46 @@ def scan_dde_universe(
     universe = sum(len(v) for v in by_market.values())
 
     all_rows: list[dict] = []
+    total_batches = sum(
+        max(0, (len(by_market.get(m, [])) + batch_size - 1) // batch_size) for m in markets
+    )
+    done = 0
+    empty_batches = 0
+    failed_batches = 0
+    last_error = ""
     for mkt in markets:
         codes = by_market.get(mkt, [])
         for i in range(0, len(codes), batch_size):
             batch = codes[i : i + batch_size]
             if not batch:
                 continue
-            try:
-                dde = l2.get_dde_flow(",".join(batch), market=mkt, detail=False)
+            rows = None
+            err = ""
+            for attempt in range(max(0, int(empty_retry)) + 1):
+                try:
+                    dde = l2.get_dde_flow(",".join(batch), market=mkt, detail=False)
+                except Exception as e:  # noqa: BLE001 - 单批失败不拖垮整轮
+                    err = f"{type(e).__name__}: {str(e)[:80]}"
+                    break
                 if dde is not None and len(dde):
-                    all_rows.extend(dde.to_dict("records"))
-            except Exception as e:  # noqa: BLE001
-                logger.warning("[暗盘TOP] %s 第%d批失败: %s", mkt, i // batch_size, str(e)[:80])
+                    rows = dde.to_dict("records")
+                    break
+                if attempt < int(empty_retry):
+                    _time.sleep(0.5)  # 空返回多半是会话被并发顶掉 → 换一次会话重试
+            done += 1
+            if rows:
+                all_rows.extend(rows)
+            elif err:
+                failed_batches += 1
+                last_error = err
+                logger.warning("[暗盘TOP] %s 第%d批失败: %s", mkt, i // batch_size, err)
+            else:
+                empty_batches += 1
+            if progress is not None:
+                try:
+                    progress(done, total_batches, mkt)
+                except Exception:  # noqa: BLE001 - 进度上报绝不影响扫描
+                    pass
 
     rows = _normalize_rows(all_rows, name_map)
     return {
@@ -147,6 +193,10 @@ def scan_dde_universe(
         "universe": universe,
         "computed": len(rows),
         "rows": rows,
+        "batches": total_batches,
+        "empty_batches": empty_batches,
+        "failed_batches": failed_batches,
+        "last_error": last_error,
     }
 
 

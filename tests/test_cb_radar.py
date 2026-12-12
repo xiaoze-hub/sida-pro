@@ -258,9 +258,93 @@ def test_build_radar_available(monkeypatch):
 
 def test_build_radar_degraded_when_universe_empty(monkeypatch):
     monkeypatch.setattr(cr, "_universe", lambda: [])
+    # 空码表会触发域诊断(真 RPC) → 此处打桩, 断言「不可用」语义仍如实透出
+    monkeypatch.setattr(cr, "diagnose_domain", lambda: {
+        "available": False, "unavailable": True,
+        "reason": "可转债域在通达信 TQ 上不存在: 客户端未下载转债数据, 重试不会好转",
+        "evidence": {"a_share_list": 5586, "bond_list": 0, "bond_quotes": 0,
+                     "kzz_info": "RuntimeError: TQ get_kzz_info ErrorId=2: codestr error:"},
+    })
     p = cr.build_radar(limit=10)
     assert p["available"] is False and p["rows"] == []
     assert "未返回可转债列表" in p["note"]
+    assert "重试不会好转" in p["note"]
+    # 终态语义: 域不存在(unavailable) ≠ 本次失败(failed)
+    assert p["unavailable"] is True
+    assert p["evidence"]["bond_list"] == 0
+
+
+def test_diagnose_domain_marks_domain_missing(monkeypatch):
+    """三个契约都空 + A 股码表正常 → unavailable=True, 并带逐条证据。"""
+    import marketdata.vendors.tq as tqmod
+
+    monkeypatch.setattr(tqmod, "stock_list",
+                        lambda market="5", list_type=5: [{"Code": "000001.SZ"}] * 5586
+                        if int(list_type) == 1 else [])
+    monkeypatch.setattr(tqmod, "pricevol", lambda codes: None)
+
+    def _boom(code):
+        raise RuntimeError("TQ get_kzz_info ErrorId=2: codestr error:")
+
+    monkeypatch.setattr(tqmod, "kzz_info", _boom)
+    d = cr.diagnose_domain()
+    assert d["unavailable"] is True and d["available"] is False
+    assert d["evidence"]["a_share_list"] == 5586
+    assert d["evidence"]["bond_list"] == 0
+    assert d["evidence"]["bond_quotes"] == 0
+    assert "codestr error" in d["evidence"]["kzz_info"]
+    assert "客户端未下载转债数据" in d["reason"]
+
+
+def test_diagnose_domain_gateway_down_is_not_unavailable(monkeypatch):
+    """网关整体不通 → 是故障(failed 口径), 不能标成「该域不存在」。"""
+    import marketdata.vendors.tq as tqmod
+
+    def _down(*a, **k):
+        raise ConnectionError("Connection refused")
+
+    monkeypatch.setattr(tqmod, "stock_list", _down)
+    monkeypatch.setattr(tqmod, "pricevol", _down)
+    monkeypatch.setattr(tqmod, "kzz_info", _down)
+    d = cr.diagnose_domain()
+    assert d["available"] is False and d["unavailable"] is False
+    assert "网关不可用" in d["reason"]
+
+
+def test_cb_daily_job_records_unavailable_not_failed(monkeypatch):
+    """0/9 的那 9 条必须落 `unavailable`, 不能继续和「偶发失败」混在一个终态里。"""
+    import src.core.jobs as jobs_mod
+
+    calls: list[tuple] = []
+
+    class _Store:
+        def create(self, kind, label="", **kw):
+            return "jid-cb", True
+
+        def start(self, jid, stage=""):
+            calls.append(("start", jid))
+
+        def finish(self, jid, out, context=""):
+            if isinstance(out, dict) and out.get("unavailable") is True:
+                calls.append(("unavailable", jid, out.get("reason")))
+            else:
+                calls.append(("finish", jid, out))
+            return False
+
+        def fail(self, jid, err):
+            calls.append(("fail", jid, err))
+
+    monkeypatch.setattr(jobs_mod, "jobs", _Store())
+    monkeypatch.setattr(cr, "build_radar", lambda **kw: {
+        "available": False, "unavailable": True,
+        "note": "通达信未返回可转债列表；客户端未下载转债数据", "evidence": {"bond_list": 0},
+    })
+    import src.core.trading_calendar as cal
+
+    monkeypatch.setattr(cal, "is_trading_day", lambda d: True)
+    out = cr.run_cb_daily_job(limit=10)
+    assert out["ok"] is False and out["unavailable"] is True
+    assert any(c[0] == "unavailable" for c in calls), calls
 
 
 def test_build_radar_degraded_when_quotes_missing(monkeypatch):
