@@ -30,7 +30,7 @@ from src.web.app import app
 from src.web.migrations import (
     _m222_market_replay_daily,
     _m261_decision_hypothesis_journal,
-    _m270_trade_journal_trade,
+    _m268_trade_journal_consent, _m269_trade_journal_import, _m270_trade_journal_trade,
     _m271_behavior_lab_plan,
 )
 
@@ -62,7 +62,7 @@ def engine(tmp_path):
         conn.exec_driver_sql(
             "CREATE TABLE news_cache(id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT, "
             "external_id TEXT, title TEXT, content TEXT, publish_time TIMESTAMP, symbols JSON, "
-            "importance INT)"
+            "importance INT, created_at TIMESTAMP)"
         )
         conn.exec_driver_sql(
             "CREATE TABLE kline_annotations(id INTEGER PRIMARY KEY AUTOINCREMENT, "
@@ -99,7 +99,7 @@ def engine(tmp_path):
         for fn in (
             _m222_market_replay_daily,
             _m261_decision_hypothesis_journal,
-            _m270_trade_journal_trade,
+            _m268_trade_journal_consent, _m269_trade_journal_import, _m270_trade_journal_trade,
             _m271_behavior_lab_plan,
         ):
             fn(conn)
@@ -172,13 +172,13 @@ def test_bars_future_and_news_are_not_returned(engine):
     _bars(engine, [(DAY1, 10.0), (DAY2, 11.0), (DAY3, 12.0)])
     with engine.begin() as conn:
         conn.exec_driver_sql(
-            "INSERT INTO news_cache(source, external_id, title, content, publish_time, symbols, importance) "
-            "VALUES ('cls', 'e1', '回放日新闻', '', ?, '[\"600000\"]', 2)",
+            "INSERT INTO news_cache(source, external_id, title, content, publish_time, symbols, importance, created_at) "
+            "VALUES ('cls', 'e1', '回放日新闻', '', ?, '[\"600000\"]', 2, '2026-11-03')",
             (datetime(2026, 11, 3, 9, 0),),
         )
         conn.exec_driver_sql(
-            "INSERT INTO news_cache(source, external_id, title, content, publish_time, symbols, importance) "
-            "VALUES ('cls', 'e2', '未来新闻', '', ?, '[\"600000\"]', 3)",
+            "INSERT INTO news_cache(source, external_id, title, content, publish_time, symbols, importance, created_at) "
+            "VALUES ('cls', 'e2', '未来新闻', '', ?, '[\"600000\"]', 3, '2026-11-04')",
             (datetime(2026, 11, 4, 9, 0),),
         )
 
@@ -187,6 +187,7 @@ def test_bars_future_and_news_are_not_returned(engine):
     quote = frame["layers"]["quote"]
     assert [b["date"] for b in quote["bars"]] == [DAY1, DAY2]
     assert quote["future_bars"] == 1
+    assert quote["hidden_future"] == 1 and frame["hidden_total"] == 2
     assert all(b["date"] <= DAY2 for b in quote["bars"])
 
     event = frame["layers"]["event"]
@@ -224,13 +225,13 @@ def test_signal_status_is_recomputed_from_visible_events_only(engine):
     item = sig["items"][0]
     # 最新态是 confirmed, 但回放日只看得到 counter → 状态必须回到 open
     assert item["status_at_as_of"] == "open"
-    assert item["status_latest"] == "confirmed"
+    assert "status_latest" not in item and "confirmed" not in str(item)
     assert item["counter"] == 1 and item["support"] == 0
     # 回放日之后确认的事件不进证据计数, 但要计入隐藏未来
     assert sig["hidden_future"] == 1
     # 最新态在回放日后被改写 → 标 revised
     assert item["revised"] is True
-    assert item["revised_at"] <= DAY3
+    assert "revised_at" not in item
 
 
 def test_signal_without_visible_time_is_recorded_not_pit(engine):
@@ -293,6 +294,7 @@ def test_position_is_current_state_and_journal_rebuilds_pit(engine):
             "INSERT INTO positions(user_id, account_id, stock_id, cost_price, quantity) "
             "VALUES ('u1', 1, 1, 10.0, 1000)"
         )
+        _grant(conn)
         # 已授权交割单：DAY2 买入 600 股（净持仓可证）
         conn.exec_driver_sql(
             "INSERT INTO trade_journal_trade(user_id, import_id, seq, trade_date, trade_time, "
@@ -301,7 +303,8 @@ def test_position_is_current_state_and_journal_rebuilds_pit(engine):
             "'d1')",
             (DAY2,),
         )
-    frame = tm.build_frame(engine, symbol="600000", as_of=DAY2, user_id="u1")
+        conn.exec_driver_sql("UPDATE trade_journal_trade SET created_at=?", (DAY2,))
+    frame = tm.build_frame(engine, symbol="600000", as_of=DAY2, user_id="u1", include_current=True)
     pos = frame["layers"]["position"]
     assert pos["items"], "当前持仓行应返回"
     assert pos["items"][0]["state"] == "current_state"
@@ -459,3 +462,151 @@ def test_klines_as_of_truncates_and_rejects_future(client):
 
     r_bad = http.get("/api/klines/600000", params={"as_of": "2026-13-40"}, headers=H)
     assert r_bad.status_code == 400
+
+def test_annotation_and_revision_cannot_cross_accounts_or_time(engine) -> None:
+    with engine.begin() as con:
+        for uid, day in [('u1', DAY1), ('u2', DAY1), ('u2', DAY3)]:
+            con.exec_driver_sql(
+                "INSERT INTO kline_annotations(user_id,symbol,market,instrument,period,ts,label,created_at) "
+                "VALUES (?, '600000','CN','stock','1d',?,?,?)", (uid, day, uid, day))
+        con.exec_driver_sql(
+            "INSERT INTO analysis_history(user_id,stock_symbol,analysis_date,title,created_at,updated_at) "
+            "VALUES ('u1','600000',?,'late edit',?,?)", (DAY1, DAY1, DAY3))
+    layers = tm.build_frame(engine, user_id='u1', symbol='600000', as_of=DAY2)['layers']
+    assert [i['label'] for i in layers['event']['items']] == ['u1']
+    assert layers['event']['hidden_future'] == 0
+    assert not layers['ai']['items']
+
+
+def test_no_backdating_or_future_cancellation(engine) -> None:
+    _bars(engine, [(DAY2, 8.0), (DAY3, 8.0)])
+    _plan(engine, 'u1', '600000', created=DAY1, stop_loss=9)
+    with engine.begin() as con:
+        con.exec_driver_sql("UPDATE behavior_lab_plan SET status='cancelled', cancelled_at=?", (DAY3,))
+    def frame(day: str) -> dict:
+        return tm.build_frame(engine, symbol='600000', as_of=day, user_id='u1')
+    assert frame(DAY2)['layers']['plan']['items'][0]['status'] == 'active'
+    assert any(a['kind'] == 'plan' for a in frame(DAY2)['alerts'])
+    assert not any(a['kind'] == 'plan' for a in frame(DAY3)['alerts'])
+    with engine.begin() as con:
+        con.exec_driver_sql("UPDATE behavior_lab_plan SET created_at=?", (DAY3,))
+    assert not frame(DAY2)['layers']['plan']['items']
+
+
+def test_backdated_evidence_and_late_hypothesis(engine) -> None:
+    _hypothesis(engine, first_seen=DAY1, created=DAY1, updated=DAY3)
+    _event(engine, 1, 1, 'confirmed', DAY1, DAY3, 'late')
+    with engine.begin() as con:
+        con.exec_driver_sql("UPDATE decision_hypothesis SET status_reason='future detail'")
+    item = tm.build_frame(engine, symbol='600000', as_of=DAY2)['layers']['signal']['items'][0]
+    assert item['status_at_as_of'] == 'open'
+    assert 'future detail' not in str(item)
+    with engine.begin() as con:
+        con.exec_driver_sql('UPDATE decision_hypothesis SET created_at=?', (DAY3,))
+    assert not tm.build_frame(engine, symbol='600000', as_of=DAY2)['layers']['signal']['items']
+
+
+def _grant(con: sa.Connection) -> None:
+    con.exec_driver_sql(
+        "INSERT INTO trade_journal_consent(id,user_id,scope,consent_text,consent_version,granted_at) "
+        "VALUES (1,'u1','behavior_lab','fixture','v1',?)", (DAY1,))
+    con.exec_driver_sql(
+        "INSERT INTO trade_journal_import(id,user_id,consent_id,file_sha256,status,authorized_at,created_at) "
+        "VALUES (1,'u1',1,'fixture','authorized',?,?)", (DAY1, DAY1))
+
+
+@pytest.mark.parametrize('invalid', [
+    "DELETE FROM trade_journal_consent",
+    "UPDATE trade_journal_consent SET scope='shadow_account'",
+    "UPDATE trade_journal_consent SET revoked_at=CURRENT_TIMESTAMP",
+    "UPDATE trade_journal_consent SET user_id='other'",
+    "UPDATE trade_journal_import SET user_id='other'",
+    "UPDATE trade_journal_import SET status='revoked'",
+    "UPDATE trade_journal_import SET authorized_at='2026-11-04'",
+    "UPDATE trade_journal_trade SET authorized=0",
+])
+def test_journal_fails_closed(engine, invalid: str) -> None:
+    with engine.begin() as con:
+        _grant(con)
+        con.exec_driver_sql(
+            "INSERT INTO trade_journal_trade(user_id,import_id,seq,trade_date,symbol,side,quantity,"
+            "price,amount,fee,authorized,dedupe_key,created_at) "
+            "VALUES ('u1',1,1,?,'600000.SH','buy',100,8,800,5,1,'d1',?)", (DAY1, DAY1))
+        con.exec_driver_sql(invalid)
+    journal = tm.build_frame(engine, symbol='600000', user_id='u1', as_of=DAY2)['layers']['position']['journal']
+    assert not journal['available'] and journal['net_quantity'] is None
+
+
+@pytest.mark.parametrize('role', ['member', 'pro', 'owner', 'guest'])
+def test_replay_does_not_expand_lab_permissions(client, engine, monkeypatch, role: str) -> None:
+    http, _ = client
+    _plan(engine, 'u1', '600000', created=DAY1)
+    _capital(engine, DAY1, 5, None)
+    monkeypatch.setattr('src.db.session.get_write_engine', lambda: engine)
+    app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(id='u1', role=role)
+    r = http.get('/api/time-machine/frame', params={'symbol': '600000', 'as_of': DAY2})
+    if role == 'guest':
+        assert r.status_code == 403
+        return
+    assert r.status_code == 200
+    layers = r.json().get('data', r.json())['layers']
+    assert bool(layers['plan']['items']) == (role == 'owner')
+    assert bool(layers['capital']['items']) == (role in ('pro', 'owner'))
+
+def test_tq_precedence_shared_across_calendar_frame_and_chart(client) -> None:
+    http, eng = client
+    _bars(eng, [(DAY1, 9.0), (DAY2, 11.0)], source='tq')
+    _bars(eng, [(DAY1, 8.0), (DAY3, 12.0)])
+    assert tm.trading_days(eng, '600000')['days'] == [DAY1, DAY2, DAY3]
+    quote = tm.build_frame(eng, symbol='600000', as_of=DAY2)['layers']['quote']
+    assert [b['close'] for b in quote['bars']] == [9.0, 11.0]
+    assert quote['pit_count'] == 0  # 当前前复权不能证明当时绝对价
+    params = {'instrument': 'stock', 'as_of': DAY2, 'days': 120}
+    r = http.get('/api/klines/600000', params=params, headers=H)
+    assert r.status_code == 200
+    assert [b['close'] for b in r.json().get('data', r.json())['klines']] == [9.0, 11.0]
+    for invalid in ('', DAY2 + 'a'):
+        assert http.get('/api/klines/600000', params={'as_of': invalid}, headers=H).status_code == 400
+    assert http.get('/api/klines/000001', params={**params, 'instrument': 'index'}, headers=H).status_code == 400
+
+
+def test_fund_units_capture_and_missing_hb(engine) -> None:
+    from zoneinfo import ZoneInfo
+    stamp = datetime(2026, 11, 3, 16, 12, tzinfo=ZoneInfo('Asia/Shanghai')).timestamp()
+    _capital(engine, DAY2, 1.0, stamp)
+    assert tm.build_frame(engine, symbol='600000', as_of=DAY2)['layers']['capital']['items'][0]['values']['net_inflow'] is None
+    with engine.begin() as con:
+        con.exec_driver_sql('UPDATE more_info_daily SET zjl_hb=-7.25')
+    row = tm.build_frame(engine, symbol='600000', as_of=DAY2)['layers']['capital']['items'][0]
+    assert row['values']['net_inflow'] == -72500 and row['at'] == DAY2 + ' 16:12:00'
+
+
+def test_no_stale_price_as_current_or_unowned_ai(engine) -> None:
+    _bars(engine, [(DAY1, 8.0)])
+    _plan(engine, 'u1', '600000', created=DAY1, stop_loss=9)
+    with engine.begin() as con:
+        con.exec_driver_sql("INSERT INTO analysis_history(stock_symbol,analysis_date,title,created_at) "
+                            "VALUES ('600000',?,'unowned',?)", (DAY1, DAY1))
+    frame = tm.build_frame(engine, symbol='600000', user_id='u1', as_of=DAY2)
+    assert not frame['layers']['ai']['items']
+    assert not any(a['kind'] == 'plan' for a in frame['alerts'])
+    assert frame['layers']['quote']['revision_check']['as_of_close'] is None
+
+def test_backfilled_news_and_old_index_window(engine) -> None:
+    with engine.begin() as con:
+        con.execute(sa.text("INSERT INTO news_cache(title,publish_time,symbols,created_at) "
+                            "VALUES ('late',:published,:symbols,:created)"),
+                    dict(published=DAY1, symbols='["600000"]', created=DAY3))
+        for d in range(55):
+            con.exec_driver_sql("INSERT INTO index_daily(code,market,trade_date,close) "
+                                "VALUES ('000001','CN',date(?, ?),?)", (DAY1, f'+{d} days', 100+d))
+    frame = tm.build_frame(engine, symbol='600000', as_of=DAY2)
+    assert not frame['layers']['event']['items']
+    assert frame['market_context']['index']['close'] == 101
+
+
+def test_query_failure_is_not_no_data(engine) -> None:
+    with engine.begin() as con:
+        con.exec_driver_sql('ALTER TABLE klines RENAME COLUMN close TO unavailable')
+    with pytest.raises(sa.exc.SQLAlchemyError):
+        tm.trading_days(engine, '600000')

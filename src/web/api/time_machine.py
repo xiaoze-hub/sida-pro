@@ -22,10 +22,12 @@ from __future__ import annotations
 
 import logging
 from datetime import datetime
+from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 
 from src.core import time_machine
+from src.core.permissions import has_perm
 from src.web.api._authz import require_perm
 from src.web.api.auth import get_current_user
 from src.web.models import User
@@ -75,14 +77,15 @@ def get_frame(
     market: str = Query("CN", max_length=8),
     lookback: int = Query(120, ge=20, le=600),
     include_backfilled: bool = Query(False),
+    include_current: bool = Query(False),
     user: User = Depends(get_current_user),
 ):
     """回放日单帧。`as_of` 之后的可见数据一律不返回（只给计数）。"""
     uid = _uid(user)
     day = time_machine.normalize_day(as_of)
-    if not day:
+    if not day or as_of not in (day, day.replace("-", "")):
         raise HTTPException(400, "as_of 必须是 YYYY-MM-DD 或 YYYYMMDD")
-    today = datetime.now().strftime("%Y-%m-%d")
+    today = datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y-%m-%d")
     if day > today:
         raise HTTPException(400, "回放日不能晚于今天（未来不可回放）")
     try:
@@ -94,6 +97,9 @@ def get_frame(
             lookback_days=lookback,
             user_id=uid,
             include_backfilled=include_backfilled,
+            include_current=include_current and has_perm(user, "edit_portfolio"),
+            allow_lab=has_perm(user, "manage_shadow"),
+            allow_l2=has_perm(user, "view_l2"),
         )
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc

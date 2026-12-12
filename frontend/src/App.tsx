@@ -279,7 +279,7 @@ function App() {
     }
   }, [])
   // 设计稿 v2.0 §4.2 可折叠侧边栏: 折叠态持久化到 localStorage
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(() => {
+  const [standardCollapsed, setSidebarCollapsed] = useState(() => {
     try {
       const saved = localStorage.getItem('sida_sidebar_collapsed')
       if (saved === '1' || saved === '0') return saved === '1'   // 用户显式选择永远优先
@@ -291,7 +291,11 @@ function App() {
       return /^\/stocks\//.test(window.location.pathname)
     } catch { return false }
   })
-  const toggleSidebar = () => setSidebarCollapsed((c) => {
+  // 回放工作台独立保留展开选择，不覆盖其他页面的布局偏好。
+  const [replayCollapsed, setReplayCollapsed] = useState(true)
+  const replayRoute = location.pathname === '/time-machine'
+  const sidebarCollapsed = replayRoute ? replayCollapsed : standardCollapsed
+  const toggleSidebar = replayRoute ? () => setReplayCollapsed((v) => !v) : () => setSidebarCollapsed((c) => {
     try { localStorage.setItem('sida_sidebar_collapsed', c ? '0' : '1') } catch {}
     return !c
   })
