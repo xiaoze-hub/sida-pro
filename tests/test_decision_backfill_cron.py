@@ -115,7 +115,8 @@ def test_register_cron_none_safe():
 
 def test_startup_wires_decision_backfill_cron():
     """lifespan 里真的接了线(防"改了 core 忘了注册")。"""
-    text = (ROOT / "src/bootstrap/startup.py").read_text(encoding="utf-8")
+    # 2026-12-12 P0 补: 选主成功后才执行的注册块搬到了 leader_services.py
+    text = (ROOT / "src/bootstrap/leader_services.py").read_text(encoding="utf-8")
     assert "from src.core.decision_log import register_cron" in text
     assert "决策账本回填" in text
 

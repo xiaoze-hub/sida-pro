@@ -11,6 +11,9 @@
 - `tests/test_scheduler_leader_takeover_pg.py`（隔离 PG + TimescaleDB + 真 APScheduler，
   `pg_virtualenv` 或 `SIDA_TEST_PG_ADMIN`）：leader 停掉后 standby 接手并**真的跑了一次**
   interval job，`app_jobs` 写回执为证（实测接手 2.12s，A 回执冻结、B 新增 1 行）。
+- 选主注册块搬家后的收尾：`test_decision_backfill_cron` / `test_etf_minute_gapfill` 的
+  源码级接线断言改扫 `src/bootstrap/leader_services.py`（断言强度不变，仍锁"这行注册必须在")；
+  standby 每轮重抢用完即关 Redis 连接（30s 一次轮询别把连接池攒成泄漏）。
 - 文档 `docs/scheduler_leader_lease_scope.md`：逐项列出随租约启停 / 常驻组件、状态机与
   健康面口径、接手时延上界、切换不重复推送的四条依据、排障环境变量。
 

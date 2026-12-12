@@ -414,27 +414,44 @@ def _standby_loop() -> None:
             delay = STANDBY_POLL_SECONDS
 
 
+def _close_quietly(client) -> None:
+    """一轮重抢用完就关连接(standby 每 30s 一次, 别把连接池攒成泄漏)。"""
+    fn = getattr(client, "close", None)
+    if fn is None:
+        return
+    try:
+        fn()
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def standby_attempt() -> str:
     """重抢一轮。返回 "won" / "busy" / "error"(便于测试逐步断言)。"""
     wid = worker_id()
+    r = None
     try:
         r = _client()
         got = r.set(LOCK_KEY, wid, nx=True, ex=TTL_SECONDS)
     except Exception as e:  # noqa: BLE001 —— fail-closed: 抢不到就当没抢到
         _set_state(STATE_FAILED, error=f"Redis 不可用: {type(e).__name__}")
         logger.error("[选主] standby 重抢失败(Redis 不可用, fail-closed): %s", e)
+        if r is not None:
+            _close_quietly(r)
         return "error"
     if got:
         if _on_won(r, wid, note="standby 重抢成功", start_services=True):
-            return "won"
+            return "won"  # 连接留给续期线程/释放逻辑, 不关
+        _close_quietly(r)
         return "error"
     try:
         cur = r.get(LOCK_KEY)
     except Exception as e:  # noqa: BLE001
         _set_state(STATE_FAILED, error=f"Redis 不可用: {type(e).__name__}")
+        _close_quietly(r)
         return "error"
     owner = cur.decode("utf-8", "replace") if cur else ""
     _set_state(STATE_STANDBY, error=None, owner=owner)
+    _close_quietly(r)
     return "busy"
 
 
