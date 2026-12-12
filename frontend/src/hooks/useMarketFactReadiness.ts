@@ -57,9 +57,12 @@ export type MarketFactPurpose = 'display' | 'market_overview' | 'derivatives' | 
  * 请求失败时 `report=null`：调用方必须按「未知」展示，不得回退成「看起来有数据」。
  */
 export function useMarketFactReadiness(purpose: MarketFactPurpose = 'market_overview') {
+  // 2026-12-12 P0c: fetchAPI 自己会拼 `API_BASE`('/api')(见 packages/api/src/client.ts),
+  // 这里再写一层 `/api` 前缀就会被拼成两层，线上 404，就绪条永远停在「读取失败（未知）」。
+  // 路径必须是相对 `/api` 的（UI 门禁 R5 会拦双层前缀）。
   const query = useApiQuery<MarketFactReadinessReport>(
     ['market-facts-readiness', purpose],
-    `/api/market-facts/readiness?purpose=${purpose}`,
+    `/market-facts/readiness?purpose=${purpose}`,
     { refetchInterval: 60_000, staleTime: 30_000 },
   )
   return { report: query.data ?? null, loading: query.isLoading, error: query.isError }
