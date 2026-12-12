@@ -1,5 +1,13 @@
 ## [未发布]
 
+### fix-收盘回执存采集后指纹，避免每日重采全市场（2026-12-12）
+
+- `close_readiness._locked` 原先在采集**前**算内容指纹并写进 `app_jobs` 回执，导致下一次运行必然判
+  "数据变了"→每个交易日白跑一遍全市场采集（约 5.5k 标的、180s 窗口）。改为采集成功后先 `rollback()`
+  结束旧事务、再重算指纹落库。
+- 新增 `tests/test_close_digest.py`：钉住「成功必须重算一次且存采集后指纹」，以及「内容未变时必须
+  `verified` 且一次都不再采集」。
+
 ### feat-行情事实快照就绪、三层健康与决策降级（2026-12-12）
 
 - 新增 `src/core/market_fact_readiness.py`：把 `app_jobs` 收盘回执（`close:market|futures:<交易日>:<尝试>`）

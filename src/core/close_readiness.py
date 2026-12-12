@@ -130,7 +130,10 @@ def _locked(db: Connection, step: str, day: date, now: datetime) -> dict:
         meta.update({k: out[k] for k in ("expected_count", "valid_count", "directional_count", "amount_count",
                                          "breadth_count", "errors", "status") if k in out})
         if ok:
-            meta["digest"] = current
+            # 采集后必须重算指纹: 存采集前的值会让下一次运行永远判"内容变了",
+            # 于是每个交易日白跑一遍全市场采集(实测约 5.5k 标的)。
+            db.rollback()  # 采集走独立连接, 先结束本连接旧事务才能读到新提交
+            meta["digest"] = _digest(db, step, day)
     except Exception as exc:
         db.rollback()
         logger.error("收盘采集失败 date=%s step=%s type=%s", day, step, type(exc).__name__)
