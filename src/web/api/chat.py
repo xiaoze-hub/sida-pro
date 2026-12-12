@@ -34,9 +34,10 @@ from src.harness.viewstate import append_view_state_block
 from src.harness.trace import bind_llm_context, finish_copilot_run, start_copilot_run
 from src.core.evidence_pack import CURRENT_SINK as _EV_SINK
 from src.core.fact_pack import current_pack as _current_pack
-from src.core.llm_context import bind_chat
+from src.core.llm_context import bind_chat, bind_task
 from src.config import Settings
-from src.core.ai_client import AIClient, LLMDegradedError
+from src.core.ai_client import AIClient, LLMDegradedError, bind_conversation
+from src.core.model_contract import category, message as provider_message
 from src.core.copilot_quota import enforce as enforce_copilot_quota, error_message as quota_error_message
 from src.web.api.auth import get_current_user, get_user_or_service
 from src.web.database import SessionLocal, get_db
@@ -1221,7 +1222,9 @@ async def _run_tool_loop_inner(
             except LLMDegradedError:
                 # 0.3: 服务降级≠工具不支持, 不许走 chat_multi 兜底重试放大
                 raise
-            except Exception:
+            except Exception as exc:
+                if acc or category(exc) not in ("unsupported", "unknown") or getattr(ai_client, "is_go", False) is True:
+                    raise
                 logger.info("流式 tool use 不可用，使用普通对话" if stream else "Tool use 不可用，使用普通对话")
                 ai_response = await ai_client.chat_multi(messages_for_ai, temperature=0.5)
                 if _stock_q:
@@ -1301,11 +1304,9 @@ async def _run_tool_loop_inner(
                 _sum = _row_audit_record(_audit_annotate(_sum, _au), _au)
             yield ("done" if stream else "text"), (_sum or budget_exhausted_hint())
     except Exception as e:
-        logger.error(f"AI {'流式' if stream else ''}对话失败: {e}")
-        if stream:
-            yield "done", "抱歉，AI 服务暂时不可用，请稍后重试。"
-        else:
-            yield "text", "抱歉，AI 服务暂时不可用，请稍后重试。"
+        logger.error("AI 对话失败: %s", category(e))
+        yield "degraded", category(e)
+        yield ("done" if stream else "text"), "抱歉，" + provider_message(e)
 
 
 async def _run_tool_loop(
@@ -1316,9 +1317,7 @@ async def _run_tool_loop(
 ):
     """参谋一轮问答的外壳(Agent 内核 P0, 2026-10-20)。
 
-    只做三件事: 开一条轨迹 → 交给 `_run_tool_loop_inner` → 无论正常结束、
-    超轮次还是抛异常都收尾。轨迹是旁路, `start_copilot_run` 失败会返回 None,
-    此时行为与拆分前完全一致。
+    轨迹旁路：开轨迹后进入工具轮，终止或异常均收尾。
     """
     trace = start_copilot_run(
         conversation_id=conversation_id,
@@ -1328,6 +1327,7 @@ async def _run_tool_loop(
     )
     bind_llm_context(user, trace)   # P3: 把本轮归因写进 contextvar(成本/配额用)
 
+    bind_conversation(ai_client, getattr(user, "id", None), conversation_id)
     runtime = AgentRuntime(trace=trace)
     _EV_SINK.set([])   # 证据旁路落点（管线出结论时填；同 context 由端点读回）
     status, error = "ok", None
@@ -1344,10 +1344,13 @@ async def _run_tool_loop(
                 answer += str(payload or "")
             yield kind, payload
     except Exception as exc:  # noqa: BLE001 - 记录后原样抛出, 不改既有降级语义
-        status, error = "error", f"{type(exc).__name__}: {exc}"
+        status, error = "error", category(exc)
         raise
     finally:
         finish_copilot_run(trace, status=status, error=error)
+        # 归因是请求级 contextvar：同一进程内连续请求/后台任务必须显式清掉，
+        # 否则上一轮的 task/reason 会带进下一轮（分片顺序一变就红）。
+        bind_task(task=None, reason=None)
         # 维度缺口采集: 后台跑, 不占响应时间; 只在深度诊断 + 回答里有「未取到」时触发
         gap_collector.spawn(
             ai_client, question=question, answer=answer, user_id=getattr(user, "id", None),
@@ -1441,64 +1444,32 @@ def _client_from_scene_cfg(db: Session, cfg) -> AIClient | None:
 
 
 def _get_ai_client(db: Session, model_id: int | None = None, user=None) -> AIClient:
-    """获取 AI 客户端实例。
+    """显式模型必须可用且获授权。解析失败不走其他服务商或余额端点。"""
+    from src.core.ai_client import _get_model_access, get_model_for_scene
 
-    模型选择优先级(2026-08-13 统一 LLM 配置中心; 2026-08-16 接入用户级解析):
-    1. 会话显式指定模型(conv.ai_model_id —— AI 裁判等经 ai_model_id 建会话时用;
-       用户级 granted 授权时校验该模型在授权列表内, 不在则回落 ②)
-    2. 用户级解析 get_model_for_scene(db, "chat", user):
-       BYOK 自有服务商 → 平台授权(从授权列表挑) → 全局 chat 场景绑定
-    3. AIModel 表 is_default / 任意一条(无用户级配置时)
-    4. Settings 默认配置
-    """
-    model = None
-    service = None
-
-    # 用户级 granted 授权列表(用于校验 conv.ai_model_id); BYOK 用户不限制平台模型
-    granted_ids = None
-    if user is not None:
-        from src.core.ai_client import _get_model_access
-
-        access = _get_model_access(user)
-        if access is not None and access.get("mode") == "granted":
-            granted_ids = set(access.get("model_ids") or [])
-
-    # 1) 会话显式模型(裁判场景绑定等传入 ai_model_id 创建会话;
-    #    granted 授权下模型不在列表内 → 视为不可用, 走 ② 用户级解析)
-    if model_id and (granted_ids is None or model_id in granted_ids):
-        model = db.query(AIModel).filter(AIModel.id == model_id).first()
-
-    # 2) 用户级解析(BYOK/平台授权/chat 场景绑定); 函数未落地 → ImportError 自然回落
-    if not model:
+    access = _get_model_access(user) or {}
+    if getattr(user, "role", None) in ("guest", "service") or getattr(user, "username", None) == "demo":
+        raise HTTPException(403, "当前身份不能调用模型")
+    if model_id is not None:
+        if access.get("mode") == "deny_all" or (
+            access.get("mode") == "granted" and model_id not in (access.get("model_ids") or [])
+        ):
+            raise HTTPException(403, "当前会话模型未授权")
+        cfg = db.query(AIModel).filter(AIModel.id == model_id).first()
+    else:
         try:
-            from src.core.ai_client import get_model_for_scene
-
-            scene_client = _client_from_scene_cfg(
-                db, get_model_for_scene(db, "chat", user=user)
-            )
-            if scene_client is not None:
-                return scene_client
-        except Exception as e:
-            logger.warning(f"chat 场景绑定不可用(回落 AIModel 默认): {e}")
-
-    # 3) AIModel 默认/兜底
-    if not model:
-        model = db.query(AIModel).filter(AIModel.is_default == True).first()  # noqa: E712
-
-    if not model:
-        model = db.query(AIModel).first()
-
-    if model:
-        service = db.query(AIService).filter(AIService.id == model.service_id).first()
-
-    if model and service:
-        return AIClient(
-            base_url=service.base_url,
-            api_key=service.api_key,
-            model=model.model,
-            scene="chat",
-        )
-
+            cfg = get_model_for_scene(db, "chat", user=user)
+        except Exception as exc:
+            logger.warning("chat 场景解析失败: %s", type(exc).__name__)
+            raise HTTPException(503, "场景解析失败，未切换模型") from None
+    client = _client_from_scene_cfg(db, cfg)
+    if client is not None:
+        return client
+    if model_id is not None or cfg is not None:
+        raise HTTPException(503, "模型配置不可用，未切换服务商")
+    if access.get("mode") in ("granted", "deny_all"):
+        raise HTTPException(403, "无可用授权模型")
+    # 只在从未配置数据库模型的独立安装使用环境默认值。
     settings = Settings()
     return AIClient(
         base_url=settings.ai_base_url,

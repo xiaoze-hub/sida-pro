@@ -86,6 +86,12 @@ def bind_task(*, task=None, reason=None):
     return tokens
 
 
+def reset() -> None:
+    """清空整组归因（测试隔离/长生命周期进程复用）。"""
+    for var in (_user_id, _run_id, _scene, _task, _reason):
+        var.set(None)
+
+
 def unbind(tokens) -> None:
     for var, tok in reversed(tokens or []):
         try:

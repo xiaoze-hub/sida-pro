@@ -456,9 +456,15 @@ const setDefaultModel = async (id: number) => {
   }
 }
 
-const testModel = async (id: number) => {
+const testModel = async (id: number, compatibility = false) => {
+  if (compatibility && !window.confirm('在当前模型上发起最多 3 次测试，可能消耗额度。仅发送固定测试文本，不执行工具，不切换通道。继续？')) return
   setTestingModel(id)
   try {
+    if (compatibility) {
+      const result = await fetchAPI<{ ok: boolean; summary: string }>(`/providers/models/${id}/compatibility`, { method: 'POST' })
+      toast(result.summary, result.ok ? 'success' : 'error')
+      return
+    }
     await fetchAPI(`/providers/models/${id}/test`, { method: 'POST' })
     toast('模型测试成功', 'success')
   } catch (e) {

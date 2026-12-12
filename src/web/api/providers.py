@@ -3,6 +3,8 @@ from sqlalchemy.orm import Session
 from pydantic import BaseModel, field_validator
 
 from src.web.database import get_db
+from src.web.api._authz import require_perm
+from src.core import model_contract
 from src.web.models import AIService, AIModel, AISceneBinding
 from src.core.ai_client import AIClient, SCENE_DEFAULT_MODEL_NAMES
 
@@ -360,7 +362,28 @@ def delete_model(model_id: int, db: Session = Depends(get_db)):
     return {"ok": True}
 
 
-@router.post("/models/{model_id}/test")
+@router.post("/models/{model_id}/compatibility", dependencies=[Depends(require_perm("manage_ai_services"))])
+async def compatibility(model_id: int, db: Session = Depends(get_db)) -> dict:
+    model = db.query(AIModel).filter(AIModel.id == model_id).first()
+    if not model:
+        raise HTTPException(404, "AI 模型不存在")
+    service = db.query(AIService).filter(AIService.id == model.service_id).first()
+    if not service:
+        raise HTTPException(400, "关联的服务商不存在")
+    try:
+        client = AIClient(base_url=service.base_url, api_key=service.api_key, model=model.model)
+        try:
+            results = await model_contract.check(client)
+        finally:
+            await client.client.close()
+    except Exception as exc:
+        raise HTTPException(400, model_contract.message(exc)) from None
+    labels = {"tools": "工具", "stream": "流式", "structured": "结构化"}
+    return {"ok": all(v == "ok" for v in results.values()), "checks": results,
+            "summary": " · ".join(f"{labels[k]}：{model_contract.MESSAGES[v]}" for k, v in results.items())}
+
+
+@router.post("/models/{model_id}/test", dependencies=[Depends(require_perm("manage_ai_services"))])
 async def test_model(model_id: int, db: Session = Depends(get_db)):
     model = db.query(AIModel).filter(AIModel.id == model_id).first()
     if not model:
@@ -385,7 +408,7 @@ async def test_model(model_id: int, db: Session = Depends(get_db)):
         )
         return {"ok": True, "reply": reply.strip()}
     except Exception as e:
-        raise HTTPException(400, f"测试失败: {e}")
+        raise HTTPException(400, f"测试失败: {model_contract.message(e)}") from None
 
 
 @router.post("/services/{service_id}/discover-models")
@@ -398,7 +421,7 @@ async def discover_models(service_id: int, db: Session = Depends(get_db)):
         models = await client.list_models()
         return {"models": models}
     except Exception as e:
-        raise HTTPException(400, f"嗅探失败: {e}")
+        raise HTTPException(400, f"嗅探失败: {model_contract.message(e)}") from None
 
 
 @router.post("/services/{service_id}/models/batch")

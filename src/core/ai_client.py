@@ -11,7 +11,26 @@ from pathlib import Path
 import httpx
 from typing import Any
 
-from openai import AsyncOpenAI
+from openai import AsyncOpenAI, DefaultAsyncHttpxClient
+
+# SDK 3 的传输层可能是 httpx2；两代 Timeout / AsyncClient 不能混用。
+if issubclass(DefaultAsyncHttpxClient, httpx.AsyncClient):
+    sdk_http = httpx
+else:
+    import httpx2 as sdk_http
+
+
+def bind_conversation(client: Any, uid: Any, conversation_id: int | None) -> None:
+    """仅对每轮新建的 Go 实例绑定，不把账号或会话主键外发。"""
+    if not uid or not conversation_id or getattr(client, "is_go", False) is not True:
+        return
+    import hmac
+    from uuid import UUID
+
+    digest = hmac.digest(client.api_key.encode(), f"sida:chat:{uid}:{conversation_id}".encode(), "sha256")
+    sid = str(UUID(bytes=digest[:16], version=4))
+    client.client = client.client.with_options(default_headers={"x-opencode-session": sid})
+
 
 logger = logging.getLogger(__name__)
 
@@ -196,7 +215,7 @@ class AIClient:
             or ""
         ).strip()
         if _proxy:
-            kwargs["http_client"] = httpx.AsyncClient(proxy=_proxy)
+            kwargs["http_client"] = sdk_http.AsyncClient(proxy=_proxy)
         # v0.4.9: 关闭 SDK 自动重试 — 429 时由上层限速/冷却控制, 避免 retry 放大风暴
         kwargs.setdefault("max_retries", 0)
         # 0.3(2026-09-08): 显式超时, 杜绝走 SDK 默认(~600s)把 agent 卡死十分钟。
@@ -208,16 +227,17 @@ class AIClient:
         _read = min(max(_read, 10.0), 300.0)
         kwargs.setdefault(
             "timeout",
-            httpx.Timeout(connect=10.0, read=_read, write=30.0, pool=10.0),
+            sdk_http.Timeout(connect=10.0, read=_read, write=30.0, pool=10.0),
         )
         # Go 订阅端点要求会话标识。按客户端生成，流式、工具轮次与重试复用；不改余额通道。
-        if base_url and base_url.rstrip("/") in {
+        self.is_go = bool(base_url) and base_url.rstrip("/") in {
             "https://opencode.ai/inference/go/openai/v1",
             "https://opencode.ai/zen/go/v1",
-        }:
+        }
+        if self.is_go:
             from uuid import uuid4
 
-            kwargs["default_headers"] = {"x-opencode-session": str(uuid4())}
+            kwargs["default_headers"] = {"x-opencode-session": str(uuid4()), "User-Agent": "SIDA-Pro", "x-opencode-client": "sida-pro"}
         self.client = AsyncOpenAI(**kwargs)
         # 保留原始配置作为实例属性,供需要桥接到第三方 LLM 框架的 agent 使用
         # (e.g. TradingAgents 需要 base_url+api_key 重新构造 langchain 的 LLM)
@@ -306,7 +326,7 @@ class AIClient:
             finally:
                 db.close()
         except Exception as e:  # 记录失败绝不阻塞主流程
-            logger.debug(f"LLM usage 记录失败(忽略): {e}")
+            logger.debug(f"LLM usage 记录失败(忽略): {type(e).__name__}")
 
     # ── 通用重试骨架 ──
     async def _call_with_retry(self, create_kwargs: dict,
@@ -353,7 +373,7 @@ class AIClient:
                     delay = _CB_BASE_DELAY * (2 ** attempt) + random.random() * 0.5
                     logger.warning(
                         f"{method_name} 失败(第{attempt+1}/{_CB_RETRY_MAX}次重试), "
-                        f"{delay:.1f}s 后重试: {e}"
+                        f"{delay:.1f}s 后重试: {type(e).__name__}"
                     )
                     await asyncio.sleep(delay)
                     last_exc = e
@@ -362,7 +382,7 @@ class AIClient:
                 break
 
         logger.error(
-            f"{method_name} 调用失败(已重试 {_CB_RETRY_MAX} 次): {last_exc}"
+            f"{method_name} 调用失败(已重试 {_CB_RETRY_MAX} 次): {type(last_exc).__name__}"
         )
         raise last_exc  # type: ignore[arg-type]
 
@@ -433,7 +453,7 @@ class AIClient:
                 raise LLMDegradedError(
                     f"网络/服务不可用: {type(e).__name__}", self.scene
                 ) from e
-            logger.error(f"AI 调用失败: {e}")
+            logger.error(f"AI 调用失败: {type(e).__name__}")
             raise
 
     async def chat_multi(
@@ -479,7 +499,7 @@ class AIClient:
                 raise LLMDegradedError(
                     f"网络/服务不可用: {type(e).__name__}", self.scene
                 ) from e
-            logger.error(f"AI 多轮对话调用失败: {e}")
+            logger.error(f"AI 多轮对话调用失败: {type(e).__name__}")
             raise
 
     async def chat_with_tools(
@@ -518,7 +538,7 @@ class AIClient:
                 raise LLMDegradedError(
                     f"网络/服务不可用: {type(e).__name__}", self.scene
                 ) from e
-            logger.error(f"AI tool use 调用失败: {e}")
+            logger.error(f"AI tool use 调用失败: {type(e).__name__}")
             raise
 
     async def chat_with_tools_stream(
@@ -835,7 +855,7 @@ def _resolve_user_byok(db, user, scene: str) -> dict | None:
             .all()
         )
     except Exception as e:
-        logger.debug(f"BYOK 查询失败 user={getattr(user, 'username', '?')}: {e}")
+        logger.debug(f"BYOK 查询失败 user={getattr(user, 'username', '?')}: {type(e).__name__}")
         return None
     if not services:
         return None

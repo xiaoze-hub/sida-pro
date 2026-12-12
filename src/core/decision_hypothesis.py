@@ -1102,12 +1102,16 @@ def expire_due(engine: Engine, *, as_of: Any = None, limit: int = 500) -> dict[s
     """把期限已到、仍待证的假设标 `expired`（只追加到期事件，幂等）。"""
     if not has_journal_tables(engine):
         return {"available": 0, "expired": 0, "scanned": 0}
+    from src.core.chart_decision import verify_due
+
     day = _settlement_day(as_of)
+    checked = verify_due(engine, day, limit)
     with engine.connect() as conn:
         rows = conn.execute(
             text(
                 f"SELECT {_HYP_COLS} FROM decision_hypothesis "
-                "WHERE status = :st AND scope <> 'unknown' AND deadline IS NOT NULL AND deadline <= :day "
+                "WHERE status = :st AND scope <> 'unknown' AND signal_kind <> 'chart_breakout' "
+                "AND deadline IS NOT NULL AND deadline <= :day "
                 "ORDER BY deadline ASC, id ASC LIMIT :lim"
             ),
             {"st": STATUS_OPEN, "day": day, "lim": int(limit)},
@@ -1148,7 +1152,7 @@ def expire_due(engine: Engine, *, as_of: Any = None, limit: int = 500) -> dict[s
             continue
         except Exception as exc:
             logger.warning("假设到期标注失败: %s", type(exc).__name__)
-    return {"available": 1, "expired": expired, "scanned": len(rows)}
+    return {"available": 1, "expired": expired, "scanned": len(rows), **checked}
 
 
 def expire_daily_job() -> dict[str, Any]:
@@ -1165,7 +1169,8 @@ def expire_daily_job() -> dict[str, Any]:
     try:
         from src.db.session import get_write_engine
 
-        return {"ok": True, **expire_due(get_write_engine())}
+        result = expire_due(get_write_engine())
+        return {"ok": bool(result["available"]) and not result.get("errors"), **result}
     except Exception as exc:  # noqa: BLE001
         logger.warning("假设到期扫描失败: %s", type(exc).__name__)
         return {"ok": False, "reason": f"{type(exc).__name__}"}

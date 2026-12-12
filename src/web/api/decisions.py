@@ -28,6 +28,9 @@ router.include_router(research_router)
 from src.web.api.decision_hypotheses import router as _hypothesis_router  # noqa: E402
 
 router.include_router(_hypothesis_router)
+from src.web.api.chart_decision import router as _chart_router  # noqa: E402
+
+router.include_router(_chart_router)
 
 
 @router.get("/stats")
