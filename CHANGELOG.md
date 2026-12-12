@@ -14,6 +14,10 @@
 - 选主注册块搬家后的收尾：`test_decision_backfill_cron` / `test_etf_minute_gapfill` 的
   源码级接线断言改扫 `src/bootstrap/leader_services.py`（断言强度不变，仍锁"这行注册必须在")；
   standby 每轮重抢用完即关 Redis 连接（30s 一次轮询别把连接池攒成泄漏）。
+- `tests/test_llm_attribution.py` 跨用例隔离：生产里 LLM 归因 contextvar 随请求任务销毁，
+  但 pytest 同进程共享主线程上下文，上游 `harness/trace.set_recipe` 会把 `task` 留到下一个用例，
+  于是 `task is None` 变成"看执行顺序"（本轮新增测试文件改变了 CI 分片，把这两个文件分到同一片才暴露）。
+  断言强度不变，只在用例开头显式清空。
 - 文档 `docs/scheduler_leader_lease_scope.md`：逐项列出随租约启停 / 常驻组件、状态机与
   健康面口径、接手时延上界、切换不重复推送的四条依据、排障环境变量。
 
