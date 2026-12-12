@@ -4,6 +4,8 @@ import { useLocation, useNavigate, useParams, useSearchParams } from 'react-rout
 import { dashboardApi, fetchAPI } from '@sida/api'
 import { usePausedInterval, useTabActive } from '@sida/base-ui'
 import KlineChart, { type ChanChartSnapshot, type KlineInterval, type KlineRangeStats } from '@sida/biz-ui/components/KlineChart'
+
+type ChartSnapshotKind = ChanChartSnapshot
 import HeaderBand from '@sida/biz-ui/components/workbench/HeaderBand'
 import { QuoteSymbolPicker } from '@/components/QuoteSymbolPicker'
 import { loadQuoteUniverse, preferredQuote, quotePath, rememberQuote } from '@/lib/quote-universe'
@@ -25,6 +27,7 @@ import { requestAnnotations, revokeAnnotation } from '@/lib/copilot/annotationLi
 import type { AnnotationTarget as AnnotationTargetType } from '@/lib/copilot/serverAnnotations'
 import { useWorkbenchAnnotations } from '@/hooks/useWorkbenchAnnotations'
 import { AnnotationLinkBar } from '@/components/copilot/AnnotationLinkBar'
+import { ChartDecision } from '@/components/ChartDecision'
 import {
   buildChartContext,
   publishChartContext,
@@ -467,6 +470,8 @@ export default function StockWorkbench() {
    * 统计由 `KlineChart` 算好回调上来(它同时持有 K线/资金柱/事件), 本页只决定渲染位置与收起。
    */
   const [rangeStats, setRangeStats] = useState<KlineRangeStats | null>(null)
+  const [reviewLevel, setReviewLevel] = useState<number | null>(null)
+  const [chartSnapshot, setChartSnapshot] = useState<ChartSnapshotKind | null>(null)
   /**
    * 图表上下文（P2, 2026-10-29）：换标的/换周期/换类型时先**丢掉上一张图的区间读数**。
    * `KlineChart` 的 `onRangeStats` 只在新视窗算完才回调；不清空的话，切到新周期的那一瞬间
@@ -530,6 +535,10 @@ export default function StockWorkbench() {
       chanKeyRef.current = null
     }
   }, [])
+  const drawReview = useCallback((level: number | null) => {
+    setReviewLevel(level)
+    return () => setReviewLevel(null)
+  }, [])
   const handleChanSnapshot = useCallback(
     (snap: ChanChartSnapshot | null) => {
       // 先撤上一条：组件说"没图了"，上一份就必须当场失效（不许留着被下一轮捡走）
@@ -537,6 +546,7 @@ export default function StockWorkbench() {
       if (!snap) return
       const owner = currentAccountId()
       if (!owner) return
+      setChartSnapshot(snap)
       // 迟到广播（路由已切到别的票）不挂：宁可这一轮不带，也不把旧图说成当前的
       if (snap.symbol !== symbolRef.current) return
       chanKeyRef.current = publishChanSnapshot({
@@ -720,6 +730,7 @@ export default function StockWorkbench() {
                   /* P1-2: 持仓成本线 —— 该股在真实持仓里且有正成本价时才传(画水平线 + 成本轴标签);
                      无持仓/取不到成本价时 undefined ⇒ 一条不画, 不报错(禁猜/禁默认值)。 */
                   costLines={costLines}
+                  reviewLevel={type === 'stock' ? reviewLevel : null}
                   /* 参谋罗盘与关键点位画线叠加 */
                   supportPressure={copilotPriceLines}
                   /* 纯时间点标注（2026-10-29）: 只有日期没有价位的已确认标注 → 该日 K 线 marker。
@@ -742,6 +753,13 @@ export default function StockWorkbench() {
                      enableMinute(见其内注释), 个股分支当时没跟着迁 ⇒ 个股页连「分时」按钮都不渲染。
                      分时数据源本身是好的(后端 /quotes/minute 实测 603629 返回 267 点)。 */
                   enableMinute
+                />
+                <ChartDecision
+                  owner={annotationOwner}
+                  snapshot={type === 'stock' && MARKET === 'CN' && chartSnapshot
+                    ? { digest: chartSnapshot.digest, symbol: chartSnapshot.symbol, market: 'CN', instrument: 'stock', interval: '1d', days: chartSnapshot.days }
+                    : null}
+                  draw={drawReview}
                 />
               </div>
               {railOpen ? (

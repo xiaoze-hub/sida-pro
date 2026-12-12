@@ -118,6 +118,10 @@ def db(tmp_path, monkeypatch):
     monkeypatch.setattr("src.core.context_store.SessionLocal", Session)
     monkeypatch.setattr("src.core.suggestion_pool.SessionLocal", Session)
     monkeypatch.setattr("src.db.session.get_read_engine", lambda: eng)
+    monkeypatch.setattr("src.db.session.get_write_engine", lambda: eng)
+    from src.web.migrations import _m261_decision_hypothesis_journal
+    with eng.begin() as conn:
+        _m261_decision_hypothesis_journal(conn)
 
     from src.core import decision_log
 
@@ -429,6 +433,14 @@ async def test_premarket_run_writes_once_and_rerun_does_not_duplicate(db, monkey
     superseded = [o for o in out2 if o.outcome_status == "superseded"]
     assert len(superseded) == 2 and all(o.run_trace_id == "run-pre-2" for o in superseded)
     assert _reports(db)[0].raw_data["run_trace_id"] == "run-pre-2"
+    from src.core.decision_hypothesis import get_timeline
+    key = "ai_premarket|600183|20261111"
+    assert get_timeline(db.engine, key=key)["hypothesis"] is None
+    tl = get_timeline(db.engine, key=key, scope="user:u-owner")
+    assert [e["event_type"] for e in tl["events"]] == ["first_seen", "support", "revised", "support"]
+    assert tl["events"][0]["visible_at"] == PRE_DONE
+    assert tl["events"][0]["run_id"] == "run-pre-1" and tl["events"][0]["pool_version"]
+    assert tl["hypothesis"]["run_id"] == "run-pre-2" and tl["hypothesis"]["deadline"]
 
 
 @pytest.mark.asyncio
@@ -669,7 +681,7 @@ def test_m247_and_m248_bodies_untouched_and_m249_adds_the_user_scope(tmp_path, m
 
     versions = [m.version for m in mig.MIGRATIONS]
     assert versions == sorted(versions) and len(versions) == len(set(versions))
-    assert versions[-1] == 260, (
+    assert versions[-1] == 261, (
         "新增列/索引必须排在新版本号上; 历史版本(246/247/248/249)号段不得跳号或复用"
     )
 

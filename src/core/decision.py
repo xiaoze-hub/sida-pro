@@ -500,7 +500,9 @@ def decide(symbol: str, market: str = "CN", days: int = 120, user_context: dict 
         # 末根收盘(供预落库后**读取时**算持仓浮盈 —— 缓存层把全局基底与 last_close 一起存)。
         out["last_close"] = _last_bar_close(bars)
         if mc == MarketCode.CN:
-            _log_decision_overlay(symbol, out)
+            if not out.get("personalized"):
+                _log_decision_overlay(symbol, out)
+                _log_ai_hypothesis(symbol, out, bars[-1], trend, activity, fund_net)
         return out
     except Exception as e:  # noqa: BLE001 - 决策口永不 500
         logger.warning("decision %s failed: %s", symbol, e)
@@ -580,4 +582,123 @@ def _log_decision_overlay(symbol: str, out: dict) -> int:
         return record_many_safe(rows, source="decision_synth")
     except Exception as e:  # noqa: BLE001 —— 旁路失败只 warn
         logger.debug("决策叠加入账失败(不影响决策): %r", e)
+        return 0
+
+
+def _run_version() -> str:
+    """运行版本（VERSION 文件），用作快照的发布基线而非运行 ID。读不到 → 空串（显式缺失，不编造）。"""
+    try:
+        from pathlib import Path
+
+        return (Path(__file__).resolve().parents[2] / "VERSION").read_text(encoding="utf-8").strip()
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _deadline_after(day: Any, n: int = 3) -> str | None:
+    """T+n 交易日 → ISO 日期；交易日历不可用 → None（不猜期限）。"""
+    try:
+        from src.core.trading_calendar import add_trading_days
+
+        return add_trading_days(day, n).isoformat()
+    except Exception as e:  # noqa: BLE001
+        logger.debug("决策假设期限计算失败(留空): %r", e)
+        return None
+
+
+def _log_ai_hypothesis(
+    symbol: str,
+    out: dict,
+    last_bar: dict,
+    trend: str | None,
+    activity: float | None,
+    fund_net: float | None,
+) -> int:
+    """数智决策（规则合成）→ 假设 + 正反证据（旁路，永不抛）。
+
+    P1a(2026-12-12): 决策账本只记"信号最新态"，回答不了"这条判断的正反证据是什么、
+    什么时候到期、证据够不够"。这里把合成结果登记为可跟踪假设：
+      - 只有明确主张（动手=long / 别碰=short；"看看"无主张 → 不建假设）才登记；
+      - **正反两类证据同时记**：G/S 趋势、活跃度、资金、情绪周期、七口诀都可能站在反面；
+      - 期限 = 基准日后第 3 个交易日（交易日历不可用 → 留空，不猜）；
+      - 幂等：同一快照重复计算不重复记（`observe_ai_decision` 按快照哈希判定首次/修订）。
+    scope=system：这是系统级判断（按标的合成，不含某个用户的选择）。
+    """
+    try:
+        verdict = str(out.get("verdict") or "")
+        if out.get("personalized") or verdict not in ("动手", "别碰"):
+            return 0
+        price = out.get("last_close")
+        if not isinstance(price, (int, float)):
+            return 0  # 无价不建假设
+        direction = "long" if verdict == "动手" else "short"
+        day = (last_bar or {}).get("date")
+        if day is None:
+            return 0
+
+        supporting: list[str] = []
+        counter: list[str] = []
+        if direction == "long":
+            if trend in ("G信号", "G区间"):
+                supporting.append(f"趋势={trend}")
+            elif trend in ("S信号", "S区间"):
+                counter.append(f"趋势={trend}")
+        else:
+            if trend in ("S信号", "S区间"):
+                supporting.append(f"趋势={trend}")
+            elif trend in ("G信号", "G区间"):
+                counter.append(f"趋势={trend}")
+        phase = str(out.get("phase") or "")
+        if phase in ("向好", "拐点", "分歧", "走坏"):
+            if (phase == "向好") == (direction == "long"):
+                supporting.append(f"三指标状态={phase}")
+            else:
+                counter.append(f"三指标状态={phase}")
+        # 强势线遵循既有三指标配置；无数据不算反证，净额只保留原始观察值。
+        from src.core.thresholds import strong_line
+        from src.core.decision_hypothesis import now_cst, observe_ai_decision
+        from src.db.session import get_write_engine
+
+        if activity is not None and _finite_num(activity):
+            side = supporting if (activity >= strong_line()) == (direction == "long") else counter
+            side.append(f"活跃度={round(float(activity), 3)}")
+        regime = str(out.get("regime") or "unknown")
+        bdqk_effect = str(out.get("bdqk_effect") or "")
+        if bdqk_effect in ("suppress", "confirm"):
+            side = supporting if (bdqk_effect == "confirm") == (direction == "long") else counter
+            side.append("内外盘口诀=" + ("确认" if bdqk_effect == "confirm" else "压制"))
+
+        res = observe_ai_decision(
+            get_write_engine(),  # 写库（与最新态同源），旁路失败只 debug
+            symbol=symbol,
+            trade_date=day,
+            direction=direction,
+            supporting=supporting,
+            counter=counter,
+            source="decision_synth",
+            origin="rule",
+            signal_kind="rule_view",
+            visible_at=now_cst(),
+            reason=f"数智决策={verdict}（{out.get('reason') or ''}）"[:200],
+            deadline=_deadline_after(day, 3),
+            snapshot={
+                "trend": trend,
+                "activity": activity,
+                "fund_net": fund_net,
+                "phase": phase,
+                "row": out.get("row"),
+                "regime": regime,
+                "bdqk_effect": bdqk_effect,
+                "verdict": verdict,
+                "price": price,
+                "release": _run_version(),
+            },
+            algorithm="decision_synth.v1",
+            run_id="",  # 交互规则计算没有上游任务号，不能拿发版号冒充
+
+            pool_version="",
+        )
+        return 1 if res and res.get("accepted") else 0
+    except Exception as e:  # noqa: BLE001 —— 旁路失败只 debug
+        logger.debug("规则决策假设登记失败: %s", type(e).__name__)
         return 0

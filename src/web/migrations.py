@@ -7470,6 +7470,202 @@ def _m250_prediction_outcome_versions_and_system_scope(conn: Connection) -> None
         )
 
 
+def _m261_decision_hypothesis_journal(conn: Connection) -> None:
+    """决策假设状态机 + 只追加证据日志（2026-12-12, P1a）。
+
+    背景：`decision_log` 是**信号最新态**（同键 UPSERT），能回答"信号出了没、后来赚没赚"，
+    但答不了三件事：
+      ① 这条判断**第一次是什么时候被谁看见的**（首次证据）；
+      ② 之后证据**改过什么**（修订）、**什么时候作废**（失效）——最新态 UPSERT 会把历史抹掉；
+      ③ 一条**尚未发生的判断**（假设）现在处于什么状态：待证 / 已确认 / 已失效 /
+         证据不足 / 已到期，以及正反证据各有几条。
+
+    因此本迁移只新增两张表，**不改 decision_log**：
+      - `decision_hypothesis`：每个假设的**最新态**（状态、正反证据计数、首次可见时间、
+        期限、算法/运行/候选池版本、修订号）。按 (hypothesis_key, scope) 唯一。
+      - `decision_evidence_event`：**只追加**的证据事件（first_seen / revised / support /
+        counter / confirmed / invalidated / insufficient / expired）。带幂等键唯一约束，
+        带真实可见时间（拿不到就 NULL + unknown，不拿写库时间冒充），带来源/快照哈希/
+        算法/运行/候选池版本，并列出缺失的绑定项。
+      - 仅证据表拒绝 UPDATE/DELETE，PG 另拒绝 TRUNCATE；假设最新态允许更新。
+
+    scope 语义（用户隔离 + 历史未知隔离）：
+      `system` = 系统级信号/合成判断；`user:<id>` = 该用户自己跟踪/提问产生的假设；
+      `unknown` = 历史导入或归属不可证的行 —— **永远不并入任何用户或系统统计**。
+    """
+    is_pg = _dialect_is_pg(conn)
+    pk = "SERIAL PRIMARY KEY" if is_pg else "INTEGER PRIMARY KEY AUTOINCREMENT"
+    ts = "TIMESTAMP" if is_pg else "DATETIME"
+
+    if not _has_table(conn, "decision_hypothesis"):
+        conn.execute(
+            text(
+                f"""
+CREATE TABLE decision_hypothesis (
+  id {pk},
+  hypothesis_key TEXT NOT NULL,
+  scope TEXT NOT NULL DEFAULT 'unknown',
+  origin TEXT NOT NULL DEFAULT 'signal',
+  signal_kind TEXT NOT NULL DEFAULT '',
+  symbol TEXT NOT NULL,
+  trade_date TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'open',
+  status_reason TEXT NOT NULL DEFAULT '',
+  deadline TEXT,
+  supporting INTEGER NOT NULL DEFAULT 0,
+  counter INTEGER NOT NULL DEFAULT 0,
+  evidence_count INTEGER NOT NULL DEFAULT 0,
+  event_count INTEGER NOT NULL DEFAULT 0,
+  first_seen_at TEXT,
+  first_seen_state TEXT NOT NULL DEFAULT 'unknown',
+  last_event_at TEXT,
+  decision_log_id INTEGER,
+  pool_version TEXT DEFAULT '',
+  algorithm TEXT DEFAULT '',
+  run_id TEXT DEFAULT '',
+  revision INTEGER NOT NULL DEFAULT 0,
+  created_at {ts} NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at {ts} NOT NULL DEFAULT CURRENT_TIMESTAMP
+)
+"""
+            )
+        )
+    conn.execute(
+        text(
+            "CREATE UNIQUE INDEX IF NOT EXISTS ux_decision_hypothesis_key_scope "
+            "ON decision_hypothesis(hypothesis_key, scope)"
+        )
+    )
+    conn.execute(
+        text(
+            "CREATE INDEX IF NOT EXISTS ix_decision_hypothesis_status "
+            "ON decision_hypothesis(status, updated_at)"
+        )
+    )
+
+    if not _has_table(conn, "decision_evidence_event"):
+        conn.execute(
+            text(
+                f"""
+CREATE TABLE decision_evidence_event (
+  id {pk},
+  hypothesis_id INTEGER NOT NULL,
+  hypothesis_key TEXT NOT NULL,
+  scope TEXT NOT NULL DEFAULT 'unknown',
+  seq INTEGER NOT NULL,
+  event_type TEXT NOT NULL,
+  stance TEXT NOT NULL DEFAULT 'neutral',
+  reason TEXT NOT NULL DEFAULT '',
+  source TEXT NOT NULL DEFAULT '',
+  actor TEXT NOT NULL DEFAULT '',
+  visible_at TEXT,
+  visible_state TEXT NOT NULL DEFAULT 'unknown',
+  as_of TEXT,
+  snapshot_json TEXT NOT NULL DEFAULT '',
+  snapshot_hash TEXT NOT NULL DEFAULT '',
+  binding_state TEXT NOT NULL DEFAULT 'unknown',
+  binding_missing_json TEXT NOT NULL DEFAULT '[]',
+  algorithm TEXT DEFAULT '',
+  run_id TEXT DEFAULT '',
+  pool_version TEXT DEFAULT '',
+  payload_json TEXT NOT NULL DEFAULT '',
+  idempotency_key TEXT NOT NULL,
+  recorded_at {ts} NOT NULL DEFAULT CURRENT_TIMESTAMP
+)
+"""
+            )
+        )
+    conn.execute(
+        text(
+            "CREATE UNIQUE INDEX IF NOT EXISTS ux_decision_evidence_idem "
+            "ON decision_evidence_event(idempotency_key)"
+        )
+    )
+    conn.execute(
+        text(
+            "CREATE UNIQUE INDEX IF NOT EXISTS ux_decision_evidence_seq "
+            "ON decision_evidence_event(hypothesis_id, seq)"
+        )
+    )
+    conn.execute(
+        text(
+            "CREATE INDEX IF NOT EXISTS ix_decision_evidence_key "
+            "ON decision_evidence_event(hypothesis_key, scope, id)"
+        )
+    )
+
+    # 只追加：UPDATE/DELETE 一律拒绝。应用层本来只有 INSERT，这里再把数据库当最后一道闸。
+    if is_pg:
+        conn.execute(
+            text(
+                """
+CREATE OR REPLACE FUNCTION decision_evidence_event_append_only()
+RETURNS trigger AS $$
+BEGIN
+  RAISE EXCEPTION 'decision_evidence_event is append-only (% blocked)', TG_OP;
+END;
+$$ LANGUAGE plpgsql
+"""
+            )
+        )
+        conn.execute(
+            text(
+                "DROP TRIGGER IF EXISTS trg_decision_evidence_no_update ON decision_evidence_event"
+            )
+        )
+        conn.execute(
+            text(
+                "DROP TRIGGER IF EXISTS trg_decision_evidence_no_delete ON decision_evidence_event"
+            )
+        )
+        conn.execute(
+            text(
+                "DROP TRIGGER IF EXISTS trg_decision_evidence_no_truncate ON decision_evidence_event"
+            )
+        )
+        conn.execute(
+            text(
+                "CREATE TRIGGER trg_decision_evidence_no_truncate BEFORE TRUNCATE ON decision_evidence_event "
+                "FOR EACH STATEMENT EXECUTE FUNCTION decision_evidence_event_append_only()"
+            )
+        )
+        conn.execute(
+            text(
+                "CREATE TRIGGER trg_decision_evidence_no_update BEFORE UPDATE ON decision_evidence_event "
+                "FOR EACH ROW EXECUTE FUNCTION decision_evidence_event_append_only()"
+            )
+        )
+        conn.execute(
+            text(
+                "CREATE TRIGGER trg_decision_evidence_no_delete BEFORE DELETE ON decision_evidence_event "
+                "FOR EACH ROW EXECUTE FUNCTION decision_evidence_event_append_only()"
+            )
+        )
+    else:
+        conn.execute(
+            text(
+                """
+CREATE TRIGGER IF NOT EXISTS trg_decision_evidence_no_update
+BEFORE UPDATE ON decision_evidence_event
+BEGIN
+  SELECT RAISE(ABORT, 'decision_evidence_event is append-only');
+END
+"""
+            )
+        )
+        conn.execute(
+            text(
+                """
+CREATE TRIGGER IF NOT EXISTS trg_decision_evidence_no_delete
+BEFORE DELETE ON decision_evidence_event
+BEGIN
+  SELECT RAISE(ABORT, 'decision_evidence_event is append-only');
+END
+"""
+            )
+        )
+
+
 def _m260_fact_observation_columns(conn: Connection) -> None:
     """行情/网关观测列（2026-12-12, P0b）。
 
@@ -8114,6 +8310,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(258, "index_futures_daily", _m258_index_futures_daily),
     Migration(259, "pro_redeem_codes", _m259_pro_redeem_codes),
     Migration(260, "fact_observation_columns", _m260_fact_observation_columns),
+    Migration(261, "decision_hypothesis_journal", _m261_decision_hypothesis_journal),
 )
 
 

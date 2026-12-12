@@ -607,6 +607,8 @@ export default function KlineChart(props: {
   onAnnotationMarkersDrawn?: (status: AnnotationMarkerDrawStatus) => void
   /** 持仓成本线 (Phase 0: portfolio 持仓成本画进 K 线, 替代 ContextCard 占位; 无持仓不传) */
   costLines?: Array<{ price: number; title: string }>
+  /** 同图决策的核验阈值（服务端冻结的收盘价；由工作台按「同图证据」计算，缺省不画） */
+  reviewLevel?: number | null
   /** 资金柱 (阶段三: 红涨绿跌 + 主净分色) */
   fundFlow?: FundFlowBar[]
   /** 活跃度副图序列 (09-03: 三色柱载体, subchart==='activity' 时渲染) */
@@ -731,6 +733,7 @@ export default function KlineChart(props: {
   const priceLinesRef = useRef<ReturnType<ISeriesApi<'Candlestick'>['createPriceLine']>[]>([])
   // 持仓成本线 (Phase 0: 与支撑压力线独立管理, 同一切换开关重建逻辑)
   const costLinesRef = useRef<ReturnType<ISeriesApi<'Candlestick'>['createPriceLine']>[]>([])
+  const reviewLinesRef = useRef<ReturnType<ISeriesApi<'Candlestick'>['createPriceLine']>[]>([])
   // 情景关键位水平线(2026-10-22): 独立管理 —— 切标的/关图层时整组清掉, 不残留在新标的上
   const scenarioLinesRef = useRef<ReturnType<ISeriesApi<'Candlestick'>['createPriceLine']>[]>([])
   const volumeSeriesRef = useRef<ISeriesApi<'Histogram'> | null>(null)
@@ -1448,6 +1451,7 @@ export default function KlineChart(props: {
       }
       priceLinesRef.current = []
       costLinesRef.current = []
+      reviewLinesRef.current = []
       scenarioLinesRef.current = []
       centreLinesRef.current = []
       segmentSeriesRef.current = []
@@ -2825,6 +2829,7 @@ export default function KlineChart(props: {
 
     // 2b) 持仓成本线 (Phase 0: 强调橙实线, hover 轴标签显示成本/数量; 无持仓不画)
     for (const line of costLinesRef.current) series.removePriceLine(line)
+    for (const line of reviewLinesRef.current) series.removePriceLine(line)
     costLinesRef.current = []
     if (showSignal) {
       for (const line of effCostLines) {
@@ -2840,6 +2845,24 @@ export default function KlineChart(props: {
           }),
         )
       }
+    }
+
+    // 2b2) 同图决策核验阈值（虚线；缺数值即不画，不默认成任何价位）
+    for (const line of reviewLinesRef.current) {
+      try { series.removePriceLine(line) } catch { /* noop */ }
+    }
+    reviewLinesRef.current = []
+    if (typeof props.reviewLevel === 'number' && Number.isFinite(props.reviewLevel)) {
+      reviewLinesRef.current.push(
+        series.createPriceLine({
+          price: props.reviewLevel,
+          color: readAccentPrimary(),
+          lineWidth: 1,
+          lineStyle: 2,
+          axisLabelVisible: true,
+          title: '核验阈值',
+        }),
+      )
     }
 
     // 2c) 情景关键位水平线(2026-10-22): 阻力/支撑/走强目标/走弱目标。
@@ -2962,7 +2985,7 @@ export default function KlineChart(props: {
       }
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [effEvents, effPriceLines, effCostLines, effFundFlow, effActivitySeries, subchart, props.kindsVisible, props.priceLinesVisible, props.layersVisible, effGsSignals, effPatterns, effWyckoff, effTrendLine, effNiuxiong, effDarkPool, effScenarioLines, showScenarioLayer, interval, props.sourceReady, effTradeMarkers, effAnnotationMarkers, dataLen, intent, props.symbol, props.market, showChanLayer, chanMarkers])
+  }, [effEvents, effPriceLines, effCostLines, effFundFlow, effActivitySeries, subchart, props.kindsVisible, props.priceLinesVisible, props.layersVisible, effGsSignals, effPatterns, effWyckoff, effTrendLine, effNiuxiong, effDarkPool, effScenarioLines, showScenarioLayer, props.reviewLevel, interval, props.sourceReady, effTradeMarkers, effAnnotationMarkers, dataLen, intent, props.symbol, props.market, showChanLayer, chanMarkers])
 
   // ── L1 趋势均线 (MA5/10/20/60 + 牛马线) + L5 副图 (摆子: 缩放/十字光标/选段 已由上层 effect 生效) ──
   // 设计稿 §5: L1 均线灰阶 + 牛蓝/马橙, 受 layers.trend 开关; L5 副图受 subchart 切换。

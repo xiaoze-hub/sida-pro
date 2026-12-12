@@ -390,6 +390,10 @@ export function AiDialogs() {
                       <Play className="w-3 h-3" />
                     )}
                   </Button>
+                  <Button variant="ghost" size="sm" disabled={testingModel != null}
+                    onClick={() => testModel(m.id, true)} title="检测工具、流式和结构化输出">
+                    兼容性
+                  </Button>
                   {!m.is_default && (
                     <Button variant="ghost" size="icon" className="h-6 w-6" onClick={() => setDefaultModel(m.id)} title="设为默认">
                       <Star className="w-3 h-3" />

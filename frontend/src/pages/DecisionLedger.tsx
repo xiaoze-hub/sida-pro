@@ -13,6 +13,7 @@ import {
   type WatchlistSignalQualityResponse,
 } from '@sida/api'
 import { Button } from '@sida/base-ui/components/ui/button'
+import DecisionHypothesisSection from '@/components/DecisionHypothesisSection'
 import ErrorState from '@/components/ErrorState'
 import PremarketLedgerSection from '@/components/PremarketLedgerSection'
 import SessionValidationSection from '@/components/SessionValidationSection'
@@ -258,6 +259,10 @@ export default function DecisionLedger({ showResearch = false }: { showResearch?
       {/* ①c 盘前分析(2026-11-11): 盘前报告潜伏表 + 真实信号 + 事后对账。
           自取数/自降级 —— 该区块失败只在本区块显示一行 + 重试, 不影响上面的命中率与下面的账本。 */}
       <PremarketLedgerSection />
+
+      {/* ①d 决策假设(P1a, 2026-12-12): 首次证据 + 只追加修订/失效 + 假设状态机。
+          与账本的「信号最新态」互补: 这里看"第一次什么时候看见、证据改过什么、假设走到哪一步"。 */}
+      <DecisionHypothesisSection />
 
       {/* ①b 我的自选池信号质量(2026-10-11 胜率证据层 ②): 按 user_id 隔离的账本聚合, 只读/零预测。
           样本不足则显示『样本不足』; 不写任何建议, 只陈述实测。 */}

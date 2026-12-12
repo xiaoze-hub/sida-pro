@@ -15,6 +15,13 @@ import pytest
 from src.core import llm_context
 
 
+@pytest.fixture(autouse=True)
+def _reset_llm_context():
+    llm_context.reset()
+    yield
+    llm_context.reset()
+
+
 def test_context_does_not_cross_executor_thread():
     """先钉住"为什么必须传参"：线程里读 contextvar 拿不到值。"""
     import concurrent.futures

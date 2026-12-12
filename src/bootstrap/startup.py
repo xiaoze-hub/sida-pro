@@ -1522,6 +1522,18 @@ async def lifespan(app):
         except Exception as e:
             logger.error(f"决策账本回填 cron 注册失败: {e}")
 
+        # 决策假设到期扫描(P1a, 2026-12-12): 交易日 18:40 把期限已到仍待证的假设标 expired。
+        # 只追加到期证据, 幂等; 不确认/不失效(那要等真实结果对账), 也不改任何信号数据。
+        try:
+            from src.core.decision_hypothesis import register_cron as _register_hypothesis_expiry
+
+            if _register_hypothesis_expiry(rt.scheduler.scheduler):
+                logger.info("决策假设到期扫描 cron 已注册 (交易日 18:40)")
+            else:
+                logger.warning("决策假设到期扫描 cron 注册未生效(调度器不可用)")
+        except Exception as e:
+            logger.error(f"决策假设到期扫描 cron 注册失败: {e}")
+
         # GDPR 用户数据物理清除(P3, 2026-09-18): 每日 03:20 清除软删除满 30 天的账号
         try:
             from src.web.api.user_data import purge_expired_deletions
