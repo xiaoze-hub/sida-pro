@@ -662,6 +662,24 @@ def prompt_block(db: Any, *, as_of: datetime) -> str:
     return "\n".join(lines)
 
 
+UNKNOWN_PROMPT_BLOCK = (
+    "\n\n--- 行情事实快照 ---\n- 状态: 读取失败（未知）\n"
+    "- 判断纪律: 本轮不得声称任何行情数据为当日完整数据；涉及数据时效时必须说明「数据未就绪」。"
+)
+
+
+def prompt_block_or_unknown(db: Any, *, as_of: datetime | None = None) -> str:
+    """系统提示专用：连读取都失败时也必须给出显式「未知」块，不能静默跳过。
+
+    静默跳过会让模型在没有任何数据就绪约束的情况下自由发挥（把昨日数据说成今日）。
+    """
+    try:
+        return prompt_block(db, as_of=as_of or cn_now())
+    except Exception as exc:  # noqa: BLE001 - 任何读取/判定失败都降级为显式未知
+        logger.warning("[market-facts] 提示块生成失败: %s", type(exc).__name__)
+        return UNKNOWN_PROMPT_BLOCK
+
+
 def health_layers(db: Any, *, as_of: datetime, service: dict[str, Any] | None = None) -> dict[str, Any]:
     """后台服务 / 数据 / 决策三层健康；不改 `/api/health` 的存活语义。"""
     data = assess_market(db, as_of=as_of, purpose="display")

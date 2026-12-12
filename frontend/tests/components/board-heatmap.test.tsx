@@ -82,7 +82,13 @@ describe('BoardHeatmap 板块热力图', () => {
     }
     const { rerender } = render(<BoardHeatmap onOpenBoard={open} overview={overview} />)
     await screen.findByRole('group', { name: '涨跌幅筛选' })
-    expect(mocks.setOption.mock.calls.find(([, full]) => full)?.[0].series[0].animation).toBe(false)
+    // 只约束 treemap 这一路绘制: 页内可能还有别的 canvas(照样会 setOption), 取
+    // "第一个带 opts 的调用" 会随渲染顺序漂移 —— 负载下就变成假红(实测)。
+    const treemapDraws = mocks.setOption.mock.calls
+      .filter(([opt, full]) => full && Array.isArray(opt?.series) && opt.series.some((s: { type?: string }) => s.type === 'treemap'))
+      .map(([opt]) => opt.series.find((s: { type?: string }) => s.type === 'treemap'))
+    expect(treemapDraws.length).toBeGreaterThan(0)
+    for (const treemap of treemapDraws) expect(treemap.animation).toBe(false)
     expect(lastTreemapData().map(group => group.name)).toEqual(['上涨 · 1', '下跌 · 1', '缺行情 · 1'])
     fireEvent.click(screen.getByRole('button', { name: '小幅涨 1' }))
     expect(change).toHaveBeenCalledWith({ band: 'up', board: undefined })

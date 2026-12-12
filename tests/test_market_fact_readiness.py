@@ -338,3 +338,17 @@ def test_health_layers_separates_service_data_decision(db):
 
     down = health_layers(db, as_of=AFTER_CLOSE, service={"status": "down", "checks": {}})
     assert down["status"] == "down"
+
+
+def test_prompt_block_or_unknown_returns_explicit_unknown_on_read_failure():
+    """读取失败必须给出显式「未知」块，不能静默跳过（否则模型会自由发挥）。"""
+    from src.core.market_fact_readiness import UNKNOWN_PROMPT_BLOCK, prompt_block_or_unknown
+
+    class _Boom:
+        def execute(self, *_a, **_k):  # 模拟数据库/日历不可用
+            raise RuntimeError("db down")
+
+    block = prompt_block_or_unknown(_Boom())
+    assert block == UNKNOWN_PROMPT_BLOCK
+    assert "读取失败（未知）" in block
+    assert "数据未就绪" in block

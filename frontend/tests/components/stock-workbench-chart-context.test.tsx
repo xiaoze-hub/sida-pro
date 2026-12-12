@@ -73,6 +73,11 @@ vi.mock('@/hooks/useCopilotBrief', () => ({ useCopilotBrief: () => ({ data: null
 vi.mock('@/hooks/useSourceHealth', () => ({
   useSourceHealth: () => ({ health: {}, loading: false, isReady: () => true, reasonOf: () => '' }),
 }))
+// P0b 就绪条自己取数（useApiQuery 需要 QueryClient）；本用例只验证图表上下文发布，
+// 把市场级就绪替身为「未知」（渲染一行提示，不参与断言）。
+vi.mock('@/hooks/useMarketFactReadiness', () => ({
+  useMarketFactReadiness: () => ({ report: null, loading: false, error: true }),
+}))
 vi.mock('@sida/biz-ui/components/workbench/HeaderBand', () => ({
   default: (p: { symbol: string }) => <div data-testid="band1">{p.symbol}</div>,
 }))

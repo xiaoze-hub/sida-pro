@@ -97,6 +97,11 @@ vi.mock('@/hooks/useCopilotBrief', () => ({ useCopilotBrief: () => ({ data: null
 vi.mock('@/hooks/useSourceHealth', () => ({
   useSourceHealth: () => ({ health: {}, loading: false, isReady: () => true, reasonOf: () => '' }),
 }))
+// P0b: 工作台新增市场级就绪条（useMarketFactReadiness → useApiQuery 需 QueryClient）。
+// 本文件断言骨架/上下文，就绪条固定「未知」以免污染用例意图。
+vi.mock('@/hooks/useMarketFactReadiness', () => ({
+  useMarketFactReadiness: () => ({ report: null, loading: false, error: true }),
+}))
 vi.mock('@sida/biz-ui/components/workbench/HeaderBand', () => ({
   default: (p: { symbol: string }) => <div data-testid="band1">{p.symbol}</div>,
 }))

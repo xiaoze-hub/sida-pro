@@ -1,5 +1,17 @@
 ## [未发布]
 
+### fix-全量门禁暴露的两处回归：chat.py 行数护栏与就绪条缺 QueryClient（2026-12-12）
+
+- `src/web/api/chat.py` 超 2320 行硬护栏（P0b 把 try/except 注入块内联）。把「读取失败也返回显式未知」
+  的逻辑下沉到 `src/core/market_fact_readiness.prompt_block_or_unknown()`，chat.py 只留一行调用（2320 行内），
+  并新增用例钉住读取失败必须返回「读取失败（未知）」而不是静默跳过。
+- 前端 5 个渲染真实 `StockWorkbench`/工作台的用例在新增就绪条后触发 `No QueryClient set`
+  （`stock-workbench`、`stock-workbench-chart-context`、`stock-workbench-load`、
+  `chan-snapshot-chart-to-copilot`、`copilot-dock-route-anchor`）：补 `useMarketFactReadiness` 替身（固定「未知」），
+  断言目标仍是骨架/标签/上下文发布，不放宽任何断言。
+- `board-heatmap.test.tsx` 的动效断言改为「所有 treemap 绘制调用都必须 `animation:false`」：原写法取
+  「第一个带 opts 的 setOption」，负载下会被页内其它 canvas 的调用抢占而假红（同代码 v0.11.68 即存在）。
+
 ### fix-预测引擎按代码指纹幂等部署，未变不重启且失败自动回滚（2026-12-12）
 
 - `deploy/deploy_forecast_engine.sh` 新增源码指纹（forecast_server.py + forecast_lib/*.py +

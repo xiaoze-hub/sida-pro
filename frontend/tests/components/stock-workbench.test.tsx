@@ -150,6 +150,12 @@ vi.mock('@/hooks/useSourceHealth', () => ({
   }),
 }))
 
+// P0b: 工作台 K 线区新增市场级就绪条，它自取 `useMarketFactReadiness`（useApiQuery 需要
+// QueryClient）。本文件断言的是三带骨架/标签/持仓态，就绪条固定为「未知」不打扰请求计数。
+vi.mock('@/hooks/useMarketFactReadiness', () => ({
+  useMarketFactReadiness: () => ({ report: null, loading: false, error: true }),
+}))
+
 vi.mock('@/pages/workbench/IndexBody', async () => {
   const { useEffect } = await import('react')
   function IndexBodyMock(p: { symbol: string; refreshToken?: number }) {
