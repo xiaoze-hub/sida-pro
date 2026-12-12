@@ -240,7 +240,8 @@ def test_source_has_no_reconcile_bypass_switch():
     assert "require_verified=False" not in src
     params = inspect.signature(gap.run_gapfill).parameters
     assert not [p for p in params if "reconcile" in p]
-    built_src = (_REPO / "src/bootstrap/startup.py").read_text(encoding="utf-8")
+    # 2026-12-12 P0 补: 这行注册搬到了 leader_services(选主成功后执行)
+    built_src = (_REPO / "src/bootstrap/leader_services.py").read_text(encoding="utf-8")
     assert "_gapfill.register(rt.scheduler.scheduler, engine_provider=lambda: _db_session.engine)" in built_src
     assert "_gapfill.start_startup_recovery(" in built_src
 

@@ -116,6 +116,59 @@
 - 后端一侧无缺陷，生产复验：带用户凭据 200（owner/member 四账号同值），匿名 401，POST 403（只读），
   12-11 日K 5579/5579、宽度 5578 家自洽、期指 IH/IC/IM 3/3，`market_overview` 决策准入 allowed。
 
+### test-选主接手反例与真 PG 验证（2026-12-12）
+
+- `tests/test_scheduler_leader_standby_takeover.py`（假 Redis + 注入时钟，无真实 Redis 依赖）：
+  双 worker 竞争只有一方执行；leader 退出后 standby 在 SLA 内接手并真的调用注册回调
+  （实测 35.3s ≤ 66s）；重抢失败不双跑且释放租约；Redis 不可用 fail-closed 且状态可见；
+  reload 重入不重复注册；租约丢失真停并转 standby、重抢回后 resume。
+- `tests/test_leader_services_reentry.py`：`start_leader_services` 并发/重复调用只注册一次，
+  失败状态粘滞且可见（不重跑半途注册）。
+- `tests/test_scheduler_leader_takeover_pg.py`（隔离 PG + TimescaleDB + 真 APScheduler，
+  `pg_virtualenv` 或 `SIDA_TEST_PG_ADMIN`）：leader 停掉后 standby 接手并**真的跑了一次**
+  interval job，`app_jobs` 写回执为证（实测接手 2.12s，A 回执冻结、B 新增 1 行）。
+- 选主注册块搬家后的收尾：`test_decision_backfill_cron` / `test_etf_minute_gapfill` 的
+  源码级接线断言改扫 `src/bootstrap/leader_services.py`（断言强度不变，仍锁"这行注册必须在")；
+  standby 每轮重抢用完即关 Redis 连接（30s 一次轮询别把连接池攒成泄漏）。
+- `tests/test_llm_attribution.py` 跨用例隔离：生产里 LLM 归因 contextvar 随请求任务销毁，
+  但 pytest 同进程共享主线程上下文，上游 `harness/trace.set_recipe` 会把 `task` 留到下一个用例，
+  于是 `task is None` 变成"看执行顺序"（本轮新增测试文件改变了 CI 分片，把这两个文件分到同一片才暴露）。
+  断言强度不变，只在用例开头显式清空。
+- 文档 `docs/scheduler_leader_lease_scope.md`（含第二次真 PG 运行的接手时延 2.16s）：逐项列出随租约启停 / 常驻组件、状态机与
+  健康面口径、接手时延上界、切换不重复推送的四条依据、排障环境变量。
+
+### fix-选主状态如实上报：standby 不再报 ok，新增 won_but_unregistered（2026-12-12）
+
+- `/api/health` 的 scheduler 段改为逐状态投影（新增纯函数 `build_scheduler_component`）：
+  `leader`+调度器在跑→`ok`；`standby`→`status="standby"`（本进程确实不跑定时任务，不再是
+  旧实现的 `ok`+一句 note）；`failed`/`init`/`won_but_unregistered`→`down` 并翻 overall；
+  `leader` 但调度器没全起来→`degraded` 并翻 overall。同时回显 `leader_owner`、
+  `services_registered`、`standby_retry`、`takeover_sla_seconds`。
+- `leader_state()` 语义扩展到五态（`init/leader/standby/failed/won_but_unregistered`），
+  新增 `leader_state_detail()` 供接口消费；`/api/market-facts/health-layers` 的
+  `scheduler_leader` 检查：`leader→ok`、`standby→standby`（服务层 degraded，不阻塞决策）、
+  其它→`down`；`/api/system/status` 增加 `standby` 节点态与未注册的显式失败文案。
+- Prometheus 组件指标仍只在能判定的状态打点（`standby` 不打 0，避免误触
+  `SidaSchedulerLeaderDown`）。
+
+### fix-调度器选主缺口：standby 周期重抢租约并在 leader 退出后真正接手（2026-12-12）
+
+- 真实缺陷（12-11 两个 cron 静默跳过的根因）：`scheduler_leader.try_acquire` 只在进程启动后
+  40s 内抢一次租约，抢不到就让位；`startup.py` 里 `if _leader_ok:` 的整块注册（调度器、价格提醒、
+  模拟盘、宽度、期指、微信 BOT 等 1370 行）根本不执行，且 standby **没有任何重抢线程** ——
+  leader 进程退出后 Redis 键 30s 过期也没人接手，整个调度体系停摆且没有任何失败回执。
+- 把这块拆成 `src/bootstrap/leader_services.py::start_leader_services()`（可重入：同进程只注册
+  一次，重复调用直接返回，避免重复建调度器/重复注册 job/重复起微信 BOT），由
+  `scheduler_leader.attach_services()` 注入；抢到租约（启动时或 standby 重抢）都会调用它。
+- `scheduler_leader` 新增 standby 周期重抢（30s + 0~6s jitter，Redis 故障指数退避至 120s）、
+  状态机 `init/leader/standby/failed/won_but_unregistered`；抢到租约但服务注册失败 →
+  状态 `won_but_unregistered` + **主动释放租约**（宁可没人跑也不占着锁 fail-open），
+  续期线程同时退出，不许偷偷抢回。
+- 常驻项与租约项分离：`rt._kline_oneoff_loop`、WS Hub/pubsub、收盘看门狗、种子/认证留在
+  lifespan（每个 worker 都该有；WS 推送是按进程投递，多 worker 各装一份不会重复推送）。
+  租约项清单见 `docs/scheduler_leader_lease_scope.md`。
+- 接手时延上界 `TTL 30s + 30s + 6s = 66s`；实测假时钟 35.3s、真 PG+APScheduler 2.12s。
+
 ### release-v0.11.69（2026-12-12 行情事实就绪 · 发布门禁）
 
 - P0 阶段整体发布：交易所时区收盘对账（12-11 日K/宽度/期指失约根因与自动恢复）、

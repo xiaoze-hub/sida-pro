@@ -37,7 +37,14 @@ def test_context_does_not_cross_executor_thread():
 
 def test_log_usage_passes_ctx_across_threads(monkeypatch):
     """修复点：_log_usage 必须把 contextvar 的值当参数传进线程。"""
+    from src.core import llm_context as _ctx
     from src.core.ai_client import AIClient
+
+    # 跨用例隔离(2026-12-12): 生产里 contextvar 随请求任务销毁, 但 pytest 同一进程
+    # 共享主线程上下文 —— 上游用例(harness trace.set_recipe)会留下 task, 令
+    # `task is None` 这条断言变成"受执行顺序影响"。这里先清空, 断言强度不变。
+    _ctx._task.set(None)
+    _ctx._reason.set(None)
 
     captured: dict = {}
 

@@ -295,6 +295,86 @@ def _request_from_internal(req: Request) -> bool:
     return addr.is_private or addr.is_loopback
 
 
+def build_scheduler_component(
+    *,
+    state: str,
+    detail: dict[str, Any],
+    running: int,
+    shutdown: int,
+    schedulers: list[str],
+) -> tuple[dict[str, Any], bool]:
+    """把选主状态如实投影成 /health 的 scheduler 段。返回 (组件, 是否可视为正常)。
+
+    2026-12-12 P0 补: 旧实现把"standby(本进程不跑调度)"报成 status=ok, 于是
+    leader 进程死掉、没有任何 worker 接手时, 健康面依然是绿的 —— 12-11 的两个
+    cron 就是这样静默跳过的。现在:
+      - leader + 调度器在跑 → ok
+      - standby            → status="standby"(本进程确实没跑, 但合法让位, 不翻 overall)
+      - won_but_unregistered / failed / init → down 且翻 overall
+      - leader 但调度器没起来 → degraded 且翻 overall
+    独立成纯函数: 不 import server、不发 metric, 方便单测逐个状态断言。
+    """
+    comp: dict[str, Any] = {
+        "schedulers": schedulers,
+        "running": running,
+        "shutdown": shutdown,
+        "scheduler_running": running > 0,
+        "leader_state": state,
+        "leader_worker": detail.get("worker_id"),
+        "leader_owner": detail.get("leader_owner"),
+        "services_registered": detail.get("services_registered"),
+        "standby_retry": detail.get("standby_retry"),
+        "takeover_sla_seconds": detail.get("takeover_sla_seconds"),
+    }
+    if state == "leader" and running >= 2:
+        comp["status"] = "ok"
+        comp["note"] = "本进程持有选主租约并运行调度器"
+        return comp, True
+    if state == "standby":
+        # 合法让位: 本进程**不跑**任何定时任务, 绝不能报 ok。
+        comp["status"] = "standby"
+        comp["note"] = (
+            "本进程待命(不执行定时任务), 由 leader="
+            f"{detail.get('leader_owner') or 'unknown'} 执行; "
+            f"重抢线程={'on' if detail.get('standby_retry') else 'off'}, "
+            f"接手时延上界 {detail.get('takeover_sla_seconds')}s"
+        )
+        return comp, True
+    if state == "won_but_unregistered":
+        # 抢到租约但服务没注册成功 = 实际没人跑调度, 必须告警。
+        comp["status"] = "down"
+        comp["note"] = (
+            "抢到选主租约但 leader 服务未注册(等于没跑): "
+            f"{detail.get('error') or '原因未知'}"
+        )
+        return comp, False
+    if state == "failed":
+        comp["status"] = "down"
+        comp["note"] = (
+            "选主失败/Redis 不可用(fail-closed: 本进程不跑调度)"
+            + (f": {detail.get('error')}" if detail.get("error") else "")
+        )
+        return comp, False
+    if state == "init":
+        comp["status"] = "down"
+        comp["note"] = "选主尚未执行(init), 调度器未启动"
+        return comp, False
+    # leader 但调度器没全起来
+    comp["status"] = "degraded"
+    comp["note"] = f"leader_state={state} 但只有 {running} 个调度器在跑(应为 2+)"
+    return comp, False
+
+
+def _scheduler_leader_metric(state: str, running: int) -> bool | None:
+    """Prometheus 组件指标: 只对"能判定"的状态打点。
+
+    standby 不打点(合法让位, 打了会误触 SidaSchedulerLeaderDown; 旧行为一致)。
+    """
+    if state == "standby":
+        return None
+    return state == "leader" and running > 0
+
+
 async def _check_components(on_component: Callable[[str, dict[str, Any]], None] | None = None) -> dict[str, Any]:
     components = {}
 
@@ -379,7 +459,7 @@ async def _check_components(on_component: Callable[[str, dict[str, Any]], None] 
     # ─── 调度器存活检查 ───
     try:
         import server as srv_mod
-        schedulers = []
+        schedulers: list[str] = []
         schedulers_status = {"running": 0, "shutdown": 0}
         for attr_name in ("scheduler", "price_alert_scheduler", "paper_trading_scheduler",
                           "context_maintenance_scheduler", "kline_backfill_scheduler"):
@@ -403,37 +483,24 @@ async def _check_components(on_component: Callable[[str, dict[str, Any]], None] 
                     schedulers_status["running"] += 1
                 else:
                     schedulers_status["shutdown"] += 1
-        components["scheduler"] = {
-            "status": "ok" if schedulers_status["running"] >= 2 else "degraded",
-            "schedulers": schedulers,
-            **schedulers_status,
-        }
-        if schedulers_status["running"] >= 2:
-            record_component_status("scheduler_leader", True)  # A3
-        if schedulers_status["running"] < 2:
-            # 2026-08-23 Q1; 2026-09-08 A3: leader_state() 三态区分
-            # "合法让位(standby)"与"fail-closed 没敢当(failed)"。
-            from src.core.scheduler_leader import leader_state
-            state = leader_state()
-            if schedulers_status["running"] == 0 and state == "standby":
-                components["scheduler"] = {
-                    "status": "ok",
-                    "schedulers": [],
-                    "running": 0,
-                    "shutdown": 0,
-                    "leader_state": state,
-                    "note": "non-leader worker(调度器由 leader 进程运行)",
-                }
-            else:
-                overall_ok = False
-                # failed = 选主失败/Redis 不可用, 无任何实例在跑调度 → 告警。
-                # (standby 不记 0: 合法让位不该响 SidaSchedulerLeaderDown)
-                record_component_status("scheduler_leader", False)  # A3
-                components["scheduler"]["leader_state"] = state
-                components["scheduler"]["note"] = (
-                    "选主失败(fail-closed: Redis 不可用, 无实例在跑调度)"
-                    if state == "failed" else f"leader 调度器不足 2 个(state={state})"
-                )
+        from src.core.scheduler_leader import leader_state, leader_state_detail
+
+        state = leader_state()
+        detail = leader_state_detail()
+        running = schedulers_status["running"]
+        # 2026-12-12 P0 补: 状态如实区分 leader/standby/failed/won_but_unregistered。
+        components["scheduler"], _sched_ok = build_scheduler_component(
+            state=state,
+            detail=detail,
+            running=running,
+            shutdown=schedulers_status["shutdown"],
+            schedulers=schedulers,
+        )
+        if not _sched_ok:
+            overall_ok = False
+        metric = _scheduler_leader_metric(state, running)
+        if metric is not None:
+            record_component_status("scheduler_leader", metric)  # A3
     except Exception as e:
         components["scheduler"] = {"status": "down", "error": str(e)[:100]}
         overall_ok = False
