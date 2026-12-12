@@ -8,13 +8,17 @@ SQLite 证不了的三件事，这里单独证：
      （同一快照日重跑不堆行）；
   ③ `compute()` 的流式日线扫描与 `index_daily` 读取在 PG 方言下跑得通。
 
-默认跳过；显式给隔离库：`SIDA_TEST_PG_URL=postgresql+psycopg2://user:pw@127.0.0.1:5432/<隔离库>`。
-绝不指向生产库（用独立库 + 独立表前缀，测试内自建自清）。
+默认跳过；SIDA_BASELINE_PRIVATE_PG=1 启动只监听私有 Unix socket 的临时 PG，
+SIDA_BASELINE_TIMESCALE=1 同时验证 hypertable；不读外部连接串，不清理任何已有表。
 """
 
 from __future__ import annotations
 
 import os
+from pathlib import Path
+import subprocess
+import tempfile
+from uuid import uuid4
 
 import pytest
 import sqlalchemy as sa
@@ -28,24 +32,44 @@ from src.web.migrations import (
 )
 
 pytestmark = pytest.mark.skipif(
-    not os.environ.get("SIDA_TEST_PG_URL"),
-    reason="需要真 PG（SIDA_TEST_PG_URL）才能验证 DDL/幂等/方言",
+    os.getenv("SIDA_BASELINE_PRIVATE_PG") != "1", reason="需显式启用独立临时 PG",
 )
 
 
+@pytest.fixture(scope="module")
+def cluster():
+    bindir = Path(subprocess.check_output(["pg_config", "--bindir"], text=True).strip())
+    role = "sb_" + uuid4().hex[:10]
+    with tempfile.TemporaryDirectory(prefix="sbpg_") as base:
+        root = Path(base) / "data"
+        subprocess.run([bindir / "initdb", "-D", root, "-U", role, "-A", "trust",
+                        "--no-locale", "-E", "UTF8"], check=True)
+        ctl = [bindir / "pg_ctl", "-D", root, "-w"]
+        opts = f"-k {base} -c listen_addresses='' -c timezone=UTC"
+        if os.getenv("SIDA_BASELINE_TIMESCALE") == "1":
+            opts += " -c shared_preload_libraries=timescaledb"
+        subprocess.run(ctl + ["-l", Path(base) / "pg.log", "-o", opts, "start"], check=True)
+        try:
+            yield sa.URL.create("postgresql+psycopg2", username=role, database="postgres",
+                                query={"host": base, "port": "5432"})
+        finally:
+            subprocess.run(ctl + ["stop", "-m", "fast"], check=True)
+
+
 @pytest.fixture()
-def pg():
-    url = os.environ["SIDA_TEST_PG_URL"]
-    eng = sa.create_engine(url)
+def pg(cluster):
+    db = "test_sb_" + uuid4().hex
+    admin = sa.create_engine(cluster, isolation_level="AUTOCOMMIT")
+    with admin.connect() as conn:
+        assert conn.scalar(text("show unix_socket_directories")) == cluster.query["host"]
+        assert conn.scalar(text("select current_user")) == cluster.username
+        conn.exec_driver_sql("CREATE DATABASE " + db)
+    admin.dispose()
+    eng = sa.create_engine(cluster.set(database=db))
     with eng.begin() as conn:
-        db = conn.execute(text("SELECT current_database()")).scalar()
-        # 双保险：绝不在生产库上建/删表
-        assert "test" in str(db).lower() or "p2a" in str(db).lower(), (
-            f"隔离库名必须含 test/p2a, 实得 {db}"
+        assert conn.execute(text("SELECT current_database(), current_user, current_schema()" )).one() == (
+            db, cluster.username, "public",
         )
-        for t in ("signal_baseline_snapshot", "decision_evidence_event", "decision_hypothesis",
-                  "decision_log", "klines", "index_daily"):
-            conn.execute(text(f"DROP TABLE IF EXISTS {t} CASCADE"))
         _m175_decision_log(conn)
         _m261_decision_hypothesis_journal(conn)
         _m262_signal_baseline_snapshot(conn)
@@ -54,7 +78,7 @@ def pg():
         conn.execute(
             text(
                 "CREATE TABLE klines (symbol TEXT, market TEXT, period TEXT, adjust TEXT, "
-                "source TEXT, quality_flag INT, ts TIMESTAMP, open DOUBLE PRECISION, "
+                "source TEXT, quality_flag INT, ts TIMESTAMPTZ, open DOUBLE PRECISION, "
                 "high DOUBLE PRECISION, low DOUBLE PRECISION, close DOUBLE PRECISION, "
                 "volume DOUBLE PRECISION)"
             )
@@ -65,6 +89,9 @@ def pg():
                 "market VARCHAR(8), close DOUBLE PRECISION)"
             )
         )
+        if os.getenv("SIDA_BASELINE_TIMESCALE") == "1":
+            conn.exec_driver_sql("CREATE EXTENSION timescaledb")
+            conn.exec_driver_sql("SELECT create_hypertable('klines','ts')")
         for sym, base in (("600000", 10.0), ("300001", 20.0), ("000001", 8.0)):
             for i, day in enumerate(("2026-11-02", "2026-11-03", "2026-11-04", "2026-11-05")):
                 price = base + i * 0.1
@@ -72,7 +99,7 @@ def pg():
                     text(
                         "INSERT INTO klines VALUES (:s,'CN','1d','qfq','tq',1,:ts,:p,:p2,:lo,:p,100)"
                     ),
-                    {"s": sym, "ts": f"{day} 00:00:00", "p": price, "p2": price + 0.05,
+                    {"s": sym, "ts": f"{day} 00:00:00+08:00", "p": price, "p2": price + 0.05,
                      "lo": price - 0.05},
                 )
         for i in range(40):
@@ -83,10 +110,6 @@ def pg():
     try:
         yield eng
     finally:
-        with eng.begin() as conn:
-            for t in ("signal_baseline_snapshot", "decision_evidence_event", "decision_hypothesis",
-                      "decision_log", "klines", "index_daily"):
-                conn.execute(text(f"DROP TABLE IF EXISTS {t} CASCADE"))
         eng.dispose()
 
 
@@ -163,3 +186,15 @@ def test_pg_old_read_paths_still_work_after_migration(pg):
     # 自选池为空 → 显式不可用（不是异常、也不编造）
     wl = watchlist_signal_quality(pg, user_id="u-none", days=60)
     assert wl["available"] is False and wl["error"]
+
+def test_pg_shanghai_midnight_and_missing_day(pg) -> None:
+    with pg.connect() as conn:
+        assert conn.scalar(text("SHOW timezone")) == "UTC"
+    bars = dict(sb._iter_symbol_bars(pg, "2026-11-03", "2026-11-05"))["600000"]
+    assert bars[0]["day"] == "2026-11-03" and bars[0]["open"] == 10.1
+    _seed_signal(pg)
+    with pg.begin() as conn:
+        conn.exec_driver_sql("UPDATE klines SET quality_flag=0 WHERE symbol='600000' "
+                             "AND ts='2026-11-03 16:00:00+00'")
+    it = sb.compute(pg, days=60, horizons=[1], as_of="2026-11-10", min_sample=1, min_days=1)["items"][0]
+    assert it["tradability"]["unknown"] == 1 and it["exec"]["n_days"] == 0

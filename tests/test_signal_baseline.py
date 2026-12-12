@@ -417,3 +417,23 @@ def test_later_source_or_context_cannot_reuse_first_seen(tmp_path) -> None:
     with eng.begin() as conn:
         conn.exec_driver_sql("UPDATE decision_log SET source='other', context_json='{\"v\":2}'")
     assert sb.compute(eng, days=60, as_of="2026-11-10")["cohorts"]["verified"] == 0
+
+@pytest.mark.parametrize("sql", [
+    "UPDATE klines SET quality_flag=0, volume=0 WHERE symbol='600000'",
+    "UPDATE klines SET volume=0 WHERE symbol='600000' AND ts LIKE '2026-11-04%'",
+    "UPDATE klines SET quality_flag=0 WHERE symbol='600000' AND ts LIKE '2026-11-05%'",
+    "DELETE FROM klines WHERE symbol='600000' AND ts LIKE '2026-11-04%'",
+    "UPDATE klines SET low=11 WHERE symbol='600000' AND ts LIKE '2026-11-04%'",
+    "INSERT INTO klines SELECT * FROM klines WHERE symbol='600000' AND ts LIKE '2026-11-04%'",
+    "UPDATE klines SET open=10.71, high=10.71, low=10.71, close=10.71 "
+    "WHERE symbol='600000' AND ts LIKE '2026-11-04%'",
+])
+def test_bad_or_missing_session_never_skips_to_next_bar(tmp_path, sql: str) -> None:
+    eng = _engine(tmp_path)
+    _seed_signal(eng)
+    with eng.begin() as conn:
+        conn.exec_driver_sql(sql)
+    it = sb.compute(eng, days=60, horizons=[1], as_of="2026-11-10", min_sample=1, min_days=1)["items"][0]
+    assert it["exec"]["n"] == it["exec"]["n_days"] == it["n_days"] == 0
+    assert it["insufficient"] and it["exec"]["avg_ret_pct"] is None
+    assert it["tradability"]["unknown"] == 1

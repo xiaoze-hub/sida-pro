@@ -69,6 +69,7 @@ import random
 import statistics
 from collections import defaultdict
 from datetime import date, datetime, timedelta
+from functools import lru_cache
 from typing import Any, Iterable, Sequence
 from zoneinfo import ZoneInfo
 
@@ -168,39 +169,17 @@ def _guard_days(horizon: int) -> int:
     return int(horizon) * 3 + 7
 
 
-def _is_one_price_limit_up(symbol: str, prev_close: float | None, bar: dict[str, float]) -> bool:
-    """一根 K 线是否「一字涨停」（开=高=低 且开盘即涨停价）⇒ 买不进。"""
-    from src.core.limit_rules import limit_up_price
+@lru_cache(maxsize=2048)
+def _next_session(day: str) -> str | None:
+    from src.core.trading_calendar import TradingCalendarError, is_trading_day, next_trading_day
 
-    if not prev_close or prev_close <= 0:
-        return False
-    o, h, low = bar["open"], bar["high"], bar["low"]
-    if o <= 0 or h <= 0 or low <= 0:
-        return False
-    # 先做廉价判断（一字板）再算涨停价 —— 全市场扫描时 99.9% 的根在这一步就返回
-    if abs(h - low) >= 1e-6 or abs(o - h) >= 1e-6:
-        return False
-    px = limit_up_price((symbol or "")[:6], prev_close, is_st=False)
-    if px is None:
-        return False
-    return o >= px - 0.011
-
-
-def _is_one_price_limit_down(symbol: str, prev_close: float | None, bar: dict[str, float]) -> bool:
-    """一根 K 线是否「一字跌停」（开=高=低 且开盘即跌停价）⇒ 卖不出。"""
-    from src.core.limit_rules import limit_down_price
-
-    if not prev_close or prev_close <= 0:
-        return False
-    o, h, low = bar["open"], bar["high"], bar["low"]
-    if o <= 0 or h <= 0 or low <= 0:
-        return False
-    if abs(h - low) >= 1e-6 or abs(o - h) >= 1e-6:
-        return False
-    px = limit_down_price((symbol or "")[:6], prev_close, is_st=False)
-    if px is None:
-        return False
-    return o <= px + 0.011
+    try:
+        if not is_trading_day(day):
+            return None
+        nxt = next_trading_day(day)
+        return nxt.isoformat() if nxt.year <= 2027 else None  # 2028 仍是预估日历
+    except TradingCalendarError:
+        return None
 
 
 def round_trip_cost_bps(
@@ -416,47 +395,48 @@ def _load_market_env(engine: Engine, since_iso: str, until_iso: str) -> dict[str
     return out
 
 
-def _iter_symbol_bars(engine: Engine, since_iso: str, until_iso: str):
-    """流式读前复权日线，按 symbol 聚合后逐只产出 `(symbol, bars)`。
-
-    bars: `[{"day","open","high","low","close"}, ...]` 升序；同一 (symbol, day) 多源时按
-    `ts, source` 取第一条（与 `decision_log._close_series_pg` 同源规则），只在内存里保留
-    当前一只票 ⇒ 全市场一遍扫描也不会把 70 万根 K 线同时装进内存。
-    """
+def _iter_symbol_bars(engine: Engine, since_iso: str, until_iso: str) -> Iterable[tuple[str, list[dict[str, Any]]]]:
+    """按上海交易日读 TQ 前复权；区间左闭右开，重复、坏柱整日作废。"""
     sql = text(
-        "SELECT symbol, ts, open, high, low, close, source FROM klines "
-        "WHERE period = '1d' AND adjust = 'qfq' AND market = 'CN' "
-        "AND ts >= :since AND ts < :until "
-        "ORDER BY symbol ASC, ts ASC, source ASC"
+        "SELECT symbol, ts, open, high, low, close, quality_flag, volume FROM klines "
+        "WHERE period='1d' AND adjust='qfq' AND market='CN' AND source='tq' "
+        "AND ts >= :since AND ts < :until ORDER BY symbol, ts"
     )
+    # PG 用带偏移量的分区边界，SQLite 文本时间可能为无偏移的本地午夜；多读一天后精确裁掉。
+    start = date.fromisoformat(since_iso) - timedelta(days=1)
+    bounds = {"since": f"{start} 00:00:00+08:00", "until": f"{until_iso} 00:00:00+08:00"}
     with engine.connect().execution_options(stream_results=True) as conn:
-        result = conn.execute(sql, {"since": f"{since_iso} 00:00:00", "until": f"{until_iso} 00:00:00"})
-        cur_sym: str | None = None
-        bars: list[dict[str, Any]] = []
-        seen: set[str] = set()
-        for symbol, ts, o, h, low, c, _src in result:
-            sym = str(symbol or "")
-            day = str(ts)[:10]
-            if sym != cur_sym:
-                if cur_sym is not None and bars:
-                    yield cur_sym, bars
-                cur_sym, bars, seen = sym, [], set()
-            if day in seen:
-                continue
+        cur: str | None = None
+        daily: dict[str, dict[str, Any] | None] = {}
+        for symbol, ts, o, h, low, c, quality, volume in conn.execute(sql, bounds):
+            if symbol != cur:
+                if cur:
+                    yield cur, [daily[d] for d in sorted(daily) if daily[d] is not None]
+                cur, daily = symbol, {}
             try:
-                fo, fh, fl, fc = float(o), float(h), float(low), float(c)
-            except (TypeError, ValueError):
+                stamp = ts if isinstance(ts, datetime) else datetime.fromisoformat(str(ts))
+                day = (stamp.astimezone(_CST) if stamp.tzinfo else stamp).date()
+            except (ValueError, OverflowError):
                 continue
-            if fo <= 0 or fh <= 0 or fl <= 0 or fc <= 0 or fh < fl:
+            key = day.isoformat()
+            if not since_iso <= key < until_iso:
                 continue
-            seen.add(day)
+            if key in daily or quality != 1:
+                daily[key] = None
+                continue
+            daily[key] = None
             try:
-                ordinal = date.fromisoformat(day).toordinal()
-            except ValueError:
+                op, hi, lo, close, vol = map(float, (o, h, low, c, volume))
+            except (TypeError, ValueError, OverflowError):
                 continue
-            bars.append({"day": day, "ord": ordinal, "open": fo, "high": fh, "low": fl, "close": fc})
-        if cur_sym is not None and bars:
-            yield cur_sym, bars
+            if not (0 < lo <= min(op, close) <= max(op, close) <= hi
+                    and math.isfinite(hi) and math.isfinite(vol) and vol > 0
+                    and math.isfinite(op) and math.isfinite(close)):
+                continue
+            daily[key] = {"day": key, "ord": day.toordinal(), "open": op, "high": hi,
+                          "low": lo, "close": close}
+        if cur:
+            yield cur, [daily[d] for d in sorted(daily) if daily[d] is not None]
 
 
 def _unknown_outcome(reason: str) -> dict[str, Any]:
@@ -504,6 +484,8 @@ def _day_outcome(
     gross_idx = idx + n
     if gross_idx >= len(bars):
         return out
+    if any(_next_session(bars[j]["day"]) != bars[j+1]["day"] for j in range(idx, gross_idx)):
+        return _unknown_outcome("missing_session")
     if int(bars[gross_idx]["ord"]) - int(anchor["ord"]) > guard:
         out["unknown_reason"] = "span_guard"
         return out
@@ -524,6 +506,9 @@ def _day_outcome(
         return out
     exit_bar = bars[exit_idx]
     exit_prev = bars[exit_idx - 1]
+    if _next_session(exit_prev["day"]) != exit_bar["day"]:
+        out["exec_unknown_reason"] = "missing_session"
+        return out
     if entry["open"] <= 0 or exit_bar["close"] <= 0:
         out["exec_unknown_reason"] = "bad_price"
         return out
@@ -533,8 +518,14 @@ def _day_outcome(
     if int(exit_bar["ord"]) - int(anchor["ord"]) > _guard_days(max(n, 2)):
         out["exec_unknown_reason"] = "span_guard"
         return out
-    out["untradable_entry"] = _is_one_price_limit_up(symbol, anchor["close"], entry)
-    out["untradable_exit"] = _is_one_price_limit_down(symbol, exit_prev["close"], exit_bar)
+    # 只凭前复权 OHLC 不能还原当日 ST、除权及交易所限价。一字逆向按模拟规则拒绝，
+    # 不是断言交易所封板。开盘等于最高/收盘等于最低也无法排除限价排队，标未知。
+    if entry["open"] == entry["high"] or exit_bar["close"] == exit_bar["low"]:
+        out["untradable_entry"] = entry["high"] == entry["low"] and entry["open"] > anchor["close"]
+        out["untradable_exit"] = (not out["untradable_entry"] and exit_bar["high"] == exit_bar["low"]
+                                  and exit_bar["close"] < exit_prev["close"])
+        out["exec_unknown_reason"] = "historical_limit_unknown"
+        return out
     lows = [b["low"] for b in bars[idx + 1 : exit_idx + 1] if b["low"] > 0]
     if lows:
         out["mae"] = round((min(lows) - entry["open"]) / entry["open"] * 100.0, 6)
@@ -635,7 +626,11 @@ def compute(
     )
     universe: set[str] = set()
 
-    for symbol, bars in _iter_symbol_bars(engine, since_iso, until_iso):
+    end = date.fromisoformat(until_iso)
+    now = datetime.now(_CST)
+    if end < now.date() or (end == now.date() and now.hour >= 15):
+        end += timedelta(days=1)
+    for symbol, bars in _iter_symbol_bars(engine, since_iso, end.isoformat()):
         universe.add(symbol)
         for h in horizon_list:
             guard = _guard_days(h)
@@ -731,7 +726,7 @@ def compute(
                 n_anchor = sum(1 for d in flat if not d.get("unknown"))
                 n_entry = sum(1 for d in flat if d.get("untradable_entry"))
                 n_exit = sum(1 for d in flat if d.get("untradable_exit"))
-                n_unknown = n_rows - n_anchor
+                n_unknown = sum(bool(d.get("exec_unknown_reason") or d["unknown"]) for d in flat)
                 n_suspended = sum(1 for d in flat if d.get("unknown_reason") == "suspended_gap")
                 exec_ok = [d for d in flat if d.get("exec_ret") is not None
                            and not d.get("untradable_entry") and not d.get("untradable_exit")]
@@ -767,8 +762,8 @@ def compute(
                 mae_x = _excess(sig_daily, pool_for_h, field="mae",
                                 seed=_seed(cohort, kind, h, "mae", as_of_c), reps=bootstrap_reps)
 
-                n_days = exec_ret_x["n_days"] or gross_ret_x["n_days"]
-                insufficient = len(exec_ok) < int(min_sample) or n_days < int(min_days)
+                n_days = exec_ret_x["n_days"]
+                insufficient = not n_days or len(exec_ok) < int(min_sample) or n_days < int(min_days)
                 note = ""
                 if insufficient:
                     note = (
@@ -907,7 +902,7 @@ def compute(
             "gross=信号日收盘→第 n 根收盘（账本口径）；exec=次日开盘买入，卖出根 max(n,2) "
             "（n=1 顺延到次一交易日收盘，A 股 T+1 当日买入不能当日卖出），"
             f"扣往返成本 {cost}bp 并剔除涨跌停不可成交。样本不足一律不给数字。"
-            "涨跌停幅度按非 ST 处理（名称不可得），ST 的 5% 封板可能被低估为未涨停。"
+            "历史 ST 和限价未知；开盘为最高或退出收盘为最低时不假设成交。"
         ),
     }
 
