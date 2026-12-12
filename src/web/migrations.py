@@ -7745,6 +7745,37 @@ CREATE TABLE signal_baseline_snapshot (
     )
 
 
+def _m263_signal_candidate_pool(conn: Connection) -> None:
+    """P2a：按系统生产批次冻结名单及已选名额。历史账本不反推、不回填。"""
+    conn.execute(text("""
+        CREATE TABLE IF NOT EXISTS signal_candidate_pool (
+            trade_date VARCHAR(8) NOT NULL, signal_kind TEXT NOT NULL,
+            run_id TEXT NOT NULL, source TEXT NOT NULL, algorithm TEXT NOT NULL,
+            frozen_at TEXT NOT NULL, pool_version TEXT NOT NULL,
+            candidates_json TEXT NOT NULL, picks_json TEXT NOT NULL,
+            slots INTEGER NOT NULL CHECK (slots > 0),
+            PRIMARY KEY(trade_date, signal_kind), UNIQUE(run_id, signal_kind)
+        )
+    """))
+    _add_column_if_missing(conn, "signal_baseline_snapshot", "detail_json",
+                           "ALTER TABLE signal_baseline_snapshot ADD COLUMN detail_json TEXT")
+    if _dialect_is_pg(conn):
+        conn.execute(text("""
+            CREATE OR REPLACE FUNCTION signal_pool_immutable() RETURNS trigger AS $$
+            BEGIN
+              RAISE EXCEPTION 'signal_candidate_pool is append-only';
+            END;
+            $$ LANGUAGE plpgsql
+        """))
+        conn.execute(text("DROP TRIGGER IF EXISTS trg_pool_immutable ON signal_candidate_pool"))
+        conn.execute(text("CREATE TRIGGER trg_pool_immutable BEFORE UPDATE OR DELETE OR TRUNCATE "
+                          "ON signal_candidate_pool FOR EACH STATEMENT EXECUTE FUNCTION signal_pool_immutable()"))
+    else:
+        for op in ("UPDATE", "DELETE"):
+            conn.execute(text(f"CREATE TRIGGER IF NOT EXISTS trg_pool_{op} BEFORE {op} "
+                              "ON signal_candidate_pool BEGIN SELECT RAISE(ABORT, 'append-only'); END"))
+
+
 def _m260_fact_observation_columns(conn: Connection) -> None:
     """行情/网关观测列（2026-12-12, P0b）。
 
@@ -8392,6 +8423,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(261, "decision_hypothesis_journal", _m261_decision_hypothesis_journal),
     # 同池基准增量快照(P2a): 同日同池等权配对 + 交易日聚类区间 + 成本/涨跌停口径。
     Migration(262, "signal_baseline_snapshot", _m262_signal_baseline_snapshot),
+    Migration(263, "signal_candidate_pool", _m263_signal_candidate_pool),
 )
 
 

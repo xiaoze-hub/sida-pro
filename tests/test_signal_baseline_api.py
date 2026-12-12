@@ -17,6 +17,7 @@ from src.web.migrations import (
     _m175_decision_log,
     _m261_decision_hypothesis_journal,
     _m262_signal_baseline_snapshot,
+    _m263_signal_candidate_pool,
 )
 
 H = {"Authorization": "Bearer test-token"}
@@ -58,6 +59,7 @@ def client(tmp_path, monkeypatch):
         _m175_decision_log(conn)
         _m261_decision_hypothesis_journal(conn)
         _m262_signal_baseline_snapshot(conn)
+        _m263_signal_candidate_pool(conn)
     _seed(eng)
     monkeypatch.setattr("src.db.session.get_read_engine", lambda: eng)
     monkeypatch.setattr("src.db.session.get_write_engine", lambda: eng)
@@ -179,3 +181,14 @@ def _fake_compute(engine, *, insufficient: bool = False, **kw):
             }
         ],
     }
+
+@pytest.mark.parametrize("uid", ["u1", "u2", "u3", "u4"])
+def test_member_reads_aggregate_not_pool_or_admin_refresh(client, uid: str) -> None:
+    c, eng = client
+    app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(id=uid, role="member")
+    assert sb.refresh(eng, days=60, horizons=[1], as_of="2026-11-10")["ok"]
+    result = c.get("/api/decisions/signal-baseline", headers=H)
+    assert result.status_code == 200
+    assert _body(result)["items"][0]["match"]["unverified_days"] == 1
+    assert not any(x in result.text for x in ("600000", "picks_json", "candidates_json", "user:"))
+    assert c.post("/api/decisions/signal-baseline/refresh", headers=H).status_code in (401, 403)

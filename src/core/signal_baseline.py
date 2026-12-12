@@ -76,6 +76,8 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import text
 from sqlalchemy.engine import Engine
 
+from src.core.signal_pool import PRODUCERS, controls, instant
+
 logger = logging.getLogger(__name__)
 
 _CST = ZoneInfo("Asia/Shanghai")
@@ -91,8 +93,8 @@ DEFAULT_SLIPPAGE_BPS = 5.0
 DEFAULT_COMMISSION_BPS = 2.5
 DEFAULT_STAMP_DUTY_BPS = 5.0
 #: 口径标识（落库追溯用）。
-ALGORITHM = "signal_baseline/v1"
-BASELINE_MODE = "same_day_same_pool_equal_weight"
+ALGORITHM = "signal_baseline/v2"
+BASELINE_MODE = "frozen_pool_equal_slots_v2"
 
 #: 信号分类（机器名 → (分类 key, 中文名)）。未登记的信号按关键词归族，仍认不出 → 未分类。
 SIGNAL_CATEGORY: dict[str, tuple[str, str]] = {
@@ -279,18 +281,6 @@ def _load_signals(
     return out, bad_day
 
 
-def _instant(value: Any) -> datetime | None:
-    try:
-        stamp = datetime.fromisoformat(str(value))
-        return stamp.astimezone(_CST) if stamp.tzinfo else None
-    except (ValueError, OverflowError):
-        return None
-
-
-# 只有接通真实生产者、且能校验数据日期的定义才允许升级。
-_PRODUCERS = {"resonance3": ("resonance_scan", "resonance_scan.v1")}
-
-
 def _load_first_seen(engine: Engine, since_c: str, until_c: str) -> dict[int, dict[str, Any]]:
     """只读系统信号的不可变首条定义；修订后的最新态不能借用首版时刻。"""
     from sqlalchemy import inspect
@@ -318,7 +308,7 @@ def _load_first_seen(engine: Engine, since_c: str, until_c: str) -> dict[int, di
 
 def _matches_first(sig: dict[str, Any], ev: dict[str, Any]) -> bool:
     kind, symbol, day = sig["signal_kind"], sig["symbol"], sig["day_c"]
-    seen = _instant(ev["visible_at"])
+    seen = instant(ev["visible_at"])
     if not seen or seen.date().isoformat() != sig["day_iso"] or seen > datetime.now(_CST):
         return False
     try:
@@ -329,7 +319,7 @@ def _matches_first(sig: dict[str, Any], ev: dict[str, Any]) -> bool:
     return (
         (kind, symbol, day) == (ev["signal_kind"], ev["symbol"], ev["trade_date"])
         and ev["hypothesis_key"] == f"{kind}|{symbol}|{day}"
-        and _PRODUCERS.get(kind) == (ev["source"], ev["algorithm"])
+        and PRODUCERS.get(kind) == (ev["source"], ev["algorithm"])
         and sig["source"] == ev["source"] and bool(str(ev["run_id"] or "").strip())
         and len(ev["pool_version"] or "") == 64
         and hashlib.sha256(ev["snapshot_json"].encode()).hexdigest() == ev["snapshot_hash"]
@@ -571,6 +561,42 @@ def _excess(
     return _pair(deltas, seed=seed, reps=reps)
 
 
+def _basket(rows: list[dict[str, Any]]) -> dict[str, float | None]:
+    """名额不能缩水。任意一格缺失，本日该口径整篮不可算。"""
+    out = {}
+    for mode in ("gross", "exec"):
+        values = [row[mode + "_ret"] for row in rows]
+        ok = bool(values) and None not in values
+        out[mode + "_ret"] = statistics.fmean(values) if ok else None
+        out[mode + "_win"] = statistics.fmean(v > 0 for v in values) if ok else None
+    out["mae"] = _mean(row["mae"] for row in rows) if out["exec_ret"] is not None else None
+    return out
+
+
+def _matched_days(
+    rows_by_day: dict[str, list[dict[str, Any]]],
+    chosen: dict[tuple[str, str], list[str]],
+    outcomes: dict[tuple[str, str, int], dict[str, Any]], kind: str, horizon: int,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, int]]:
+    signals, baseline = {}, {}
+    counts = dict(unverified_days=0, planned_slots=0, paired_slots=0, control_unknown=0,
+                  control_entry=0, control_exit=0)
+    for day, rows in sorted(rows_by_day.items()):
+        codes = chosen.get((kind, day), [])
+        if len(codes) != len(rows):
+            counts["unverified_days"] += 1
+            continue
+        counts["planned_slots"] += len(rows)
+        peers = [outcomes.get((c, day, horizon)) or _unknown_outcome("no_anchor") for c in codes]
+        counts["control_unknown"] += sum(bool(p["exec_unknown_reason"] or p["unknown"]) for p in peers)
+        counts["control_entry"] += sum(p["untradable_entry"] for p in peers)
+        counts["control_exit"] += sum(p["untradable_exit"] for p in peers)
+        signals[day], baseline[day] = _basket(rows), _basket(peers)
+        if signals[day]["exec_ret"] is not None and baseline[day]["exec_ret"] is not None:
+            counts["paired_slots"] += len(rows)
+    return signals, baseline, counts
+
+
 def compute(
     engine: Engine,
     *,
@@ -608,107 +634,47 @@ def compute(
         r["cohort"] = _cohort_of(r, first_seen)
         by_symbol[r["symbol"]].append(r)
 
-    # 池侧累计: 分口径的 day → [n, wins, sum]（同一天全市场数百到数千只票）
-    pool_gross: dict[int, dict[str, list[float]]] = {
-        h: defaultdict(lambda: [0.0, 0.0, 0.0]) for h in horizon_list
-    }
-    pool_exec: dict[int, dict[str, list[float]]] = {
-        h: defaultdict(lambda: [0.0, 0.0, 0.0]) for h in horizon_list
-    }
-    # MAE 也按日累计（否则基准侧是一条常数, 配对的 MAE 增量没有意义）
-    pool_mae: dict[int, dict[str, list[float]]] = {h: defaultdict(lambda: [0.0, 0.0]) for h in horizon_list}
-    pool_counts: dict[int, dict[str, int]] = {
-        h: {"untradable_entry": 0, "untradable_exit": 0, "unknown": 0, "stale": 0} for h in horizon_list
-    }
-    # 信号侧: (cohort, kind, h) → day → [outcome dict]
-    sig_acc: dict[tuple[str, str, int], dict[str, list[dict[str, Any]]]] = defaultdict(
-        lambda: defaultdict(list)
-    )
+    # 在任何行情查询前固定名单；控制组与信号组走相同的结算函数。
+    chosen = controls(engine, sig_rows, first_seen, since_c, as_of_c)
+    control_keys = {(symbol, day) for (_, day), codes in chosen.items() for symbol in codes}
+    outcomes: dict[tuple[str, str, int], dict[str, Any]] = {}
+    market: dict[tuple[str, int], list[float]] = defaultdict(lambda: [0.0, 0.0])
+    signal_days = {row["day_iso"] for row in sig_rows}
     universe: set[str] = set()
-
     end = date.fromisoformat(until_iso)
     now = datetime.now(_CST)
     if end < now.date() or (end == now.date() and now.hour >= 15):
         end += timedelta(days=1)
     for symbol, bars in _iter_symbol_bars(engine, since_iso, end.isoformat()):
-        universe.add(symbol)
-        for h in horizon_list:
-            guard = _guard_days(h)
-            # 需要第 max(h,2) 根才够 exec 口径（T+1 卖出根紧一格），少一根就两边都不算
-            for i in range(len(bars) - max(h, 2)):
-                oc = _day_outcome(symbol, bars, i, h, guard=guard, cost_bps=cost)
-                day = bars[i]["day"]
-                if oc["unknown"]:
-                    key = "stale" if oc["unknown_reason"] == "span_guard" else "unknown"
-                    pool_counts[h][key] += 1
-                    continue
+        if bars:
+            universe.add(symbol)
+        days_needed = {row["day_iso"] for row in by_symbol.get(symbol, [])}
+        for i, bar in enumerate(bars):
+            day = bar["day"]
+            if day not in signal_days:
+                continue
+            needed = day in days_needed or (symbol, day) in control_keys
+            for h in horizon_list:
+                oc = _day_outcome(symbol, bars, i, h, guard=_guard_days(h), cost_bps=cost)
                 if oc["gross_ret"] is not None:
-                    g = pool_gross[h][day]
-                    g[0] += 1
-                    g[1] += 1 if oc["gross_ret"] > 0 else 0
-                    g[2] += oc["gross_ret"]
-                if oc["untradable_entry"]:
-                    pool_counts[h]["untradable_entry"] += 1
-                if oc["untradable_exit"]:
-                    pool_counts[h]["untradable_exit"] += 1
-                if oc["untradable_entry"] or oc["untradable_exit"] or oc["exec_ret"] is None:
-                    continue
-                e = pool_exec[h][day]
-                e[0] += 1
-                e[1] += 1 if oc["exec_ret"] > 0 else 0
-                e[2] += oc["exec_ret"]
-                if oc["mae"] is not None:
-                    m = pool_mae[h][day]
-                    m[0] += 1
-                    m[1] += oc["mae"]
-        rows = by_symbol.get(symbol)
-        if not rows:
-            continue
-        index_of = {b["day"]: i for i, b in enumerate(bars)}
-        for r in rows:
-            i = index_of.get(r["day_iso"])
-            for h in horizon_list:
-                if r["outcome_state"] == "suspended_gap":
-                    # 账本已判「停牌跨期」: 与 stats() 同口径剔除, 但保留显式计数
-                    oc = _unknown_outcome("suspended_gap")
-                elif i is None:
-                    oc = _unknown_outcome("no_anchor")
-                else:
-                    oc = _day_outcome(symbol, bars, i, h, guard=_guard_days(h), cost_bps=cost)
-                oc = dict(oc)
-                oc["day_iso"] = r["day_iso"]
-                oc["regime"] = r["regime"]
-                sig_acc[(r["cohort"], r["signal_kind"], h)][r["day_iso"]].append(oc)
+                    ref = market[day, h]
+                    ref[0] += 1
+                    ref[1] += oc["gross_ret"]
+                if needed:
+                    outcomes[symbol, day, h] = oc
 
-    # 池里完全没有该标的 K 线（退市/未回补/整段停牌）: 不许静默丢行, 显式记 unknown
-    for symbol, rows in by_symbol.items():
-        if symbol in universe:
-            continue
-        for r in rows:
-            for h in horizon_list:
-                oc = _unknown_outcome(
-                    "suspended_gap" if r["outcome_state"] == "suspended_gap" else "no_symbol_bars"
-                )
-                oc["day_iso"] = r["day_iso"]
-                oc["regime"] = r["regime"]
-                sig_acc[(r["cohort"], r["signal_kind"], h)][r["day_iso"]].append(oc)
-
-    # 池 → 每日均值（每个交易日一票的口径）
-    pool_daily: dict[int, dict[str, dict[str, Any]]] = {h: {} for h in horizon_list}
-    for h in horizon_list:
-        all_days = set(pool_gross[h]) | set(pool_exec[h])
-        for day in all_days:
-            g = pool_gross[h].get(day)
-            e = pool_exec[h].get(day)
-            pool_daily[h][day] = {
-                "gross_n": int(g[0]) if g else 0,
-                "gross_win": (g[1] / g[0]) if g and g[0] else None,
-                "gross_ret": (g[2] / g[0]) if g and g[0] else None,
-                "exec_n": int(e[0]) if e else 0,
-                "exec_win": (e[1] / e[0]) if e and e[0] else None,
-                "exec_ret": (e[2] / e[0]) if e and e[0] else None,
-                "mae": (lambda m: (m[1] / m[0]) if m and m[0] else None)(pool_mae[h].get(day)),
-            }
+    sig_acc: dict[tuple[str, str, int], dict[str, list[dict[str, Any]]]] = defaultdict(
+        lambda: defaultdict(list)
+    )
+    for row in sig_rows:
+        day = row["day_iso"]
+        for h in horizon_list:
+            oc = outcomes.get((row["symbol"], day, h))
+            if row["outcome_state"] in ("suspended_gap", "no_anchor"):
+                oc = _unknown_outcome(row["outcome_state"])
+            sig_acc[row["cohort"], row["signal_kind"], h][day].append(
+                dict(oc or _unknown_outcome("no_anchor"), regime=row["regime"])
+            )
 
     env_by_day = _load_market_env(engine, since_iso, until_iso)
     items: list[dict[str, Any]] = []
@@ -723,7 +689,6 @@ def compute(
                     continue
                 flat = [d for ds in rows_by_day.values() for d in ds]
                 n_rows = len(flat)
-                n_anchor = sum(1 for d in flat if not d.get("unknown"))
                 n_entry = sum(1 for d in flat if d.get("untradable_entry"))
                 n_exit = sum(1 for d in flat if d.get("untradable_exit"))
                 n_unknown = sum(bool(d.get("exec_unknown_reason") or d["unknown"]) for d in flat)
@@ -732,25 +697,11 @@ def compute(
                            and not d.get("untradable_entry") and not d.get("untradable_exit")]
                 gross_ok = [d for d in flat if d.get("gross_ret") is not None]
 
-                sig_daily: dict[str, dict[str, Any]] = {}
-                for day, ds in rows_by_day.items():
-                    g = [d["gross_ret"] for d in ds if d.get("gross_ret") is not None]
-                    e = [d["exec_ret"] for d in ds if d.get("exec_ret") is not None
-                         and not d.get("untradable_entry") and not d.get("untradable_exit")]
-                    m = [d["mae"] for d in ds if d.get("mae") is not None
-                         and d.get("exec_ret") is not None and not d.get("untradable_entry")
-                         and not d.get("untradable_exit")]
-                    if not g and not e:
-                        continue
-                    sig_daily[day] = {
-                        "gross_ret": statistics.fmean(g) if g else None,
-                        "gross_win": (sum(1 for v in g if v > 0) / len(g)) if g else None,
-                        "exec_ret": statistics.fmean(e) if e else None,
-                        "exec_win": (sum(1 for v in e if v > 0) / len(e)) if e else None,
-                        "mae": statistics.fmean(m) if m else None,
-                    }
-
-                pool_for_h = pool_daily[h]
+                sig_daily, pool_for_h, match = _matched_days(
+                    rows_by_day, chosen if cohort == "verified" else {}, outcomes, kind, h,
+                )
+                refs = [market[day, h] for day in rows_by_day if (day, h) in market]
+                reference = {"n_days": len(refs), "gross_avg_ret_pct": _mean(v / n for n, v in refs)}
                 gross_ret_x = _excess(sig_daily, pool_for_h, field="gross_ret",
                                       seed=_seed(cohort, kind, h, "gross_ret", as_of_c), reps=bootstrap_reps)
                 gross_win_x = _excess(sig_daily, pool_for_h, field="gross_win",
@@ -763,13 +714,15 @@ def compute(
                                 seed=_seed(cohort, kind, h, "mae", as_of_c), reps=bootstrap_reps)
 
                 n_days = exec_ret_x["n_days"]
-                insufficient = not n_days or len(exec_ok) < int(min_sample) or n_days < int(min_days)
+                insufficient = not n_days or match["paired_slots"] < int(min_sample) or n_days < int(min_days)
                 note = ""
                 if insufficient:
                     note = (
-                        f"样本不足（可执行信号行 {len(exec_ok)} < {int(min_sample)} 或配对交易日 "
+                        f"样本不足（可执行配对名额 {match['paired_slots']} < {int(min_sample)} 或配对交易日 "
                         f"{n_days} < {int(min_days)}）—— 不给数字、不做结论"
                     )
+                if match["unverified_days"]:
+                    note += f"；{match['unverified_days']} 日名单、时点或名额不可核验，未纳入配对"
                 if n_suspended:
                     note = (note + "；" if note else "") + (
                         f"停牌跨期剔除 {n_suspended} 行（按账本 outcome_state，与 stats() 同口径）"
@@ -782,13 +735,15 @@ def compute(
                 base_exec_ret = _mean((pool_for_h.get(d) or {}).get("exec_ret") for d in paired_days)
                 base_exec_win = _mean((pool_for_h.get(d) or {}).get("exec_win") for d in paired_days)
                 base_exec_mae = _mean((pool_for_h.get(d) or {}).get("mae") for d in paired_days)
-                base_gross_ret = _mean((pool_for_h.get(d) or {}).get("gross_ret") for d in paired_days)
-                base_gross_win = _mean((pool_for_h.get(d) or {}).get("gross_win") for d in paired_days)
+                gross_days = [d for d, v in sig_daily.items() if v["gross_ret"] is not None
+                              and pool_for_h[d]["gross_ret"] is not None]
+                base_gross_ret = _mean((pool_for_h.get(d) or {}).get("gross_ret") for d in gross_days)
+                base_gross_win = _mean((pool_for_h.get(d) or {}).get("gross_win") for d in gross_days)
                 sig_exec_ret = _mean(sig_daily[d]["exec_ret"] for d in paired_days)
                 sig_exec_win = _mean(sig_daily[d]["exec_win"] for d in paired_days)
                 sig_exec_mae = _mean(sig_daily[d]["mae"] for d in paired_days)
-                sig_gross_ret = _mean(sig_daily[d]["gross_ret"] for d in paired_days)
-                sig_gross_win = _mean(sig_daily[d]["gross_win"] for d in paired_days)
+                sig_gross_ret = _mean(sig_daily[d]["gross_ret"] for d in gross_days)
+                sig_gross_win = _mean(sig_daily[d]["gross_win"] for d in gross_days)
 
                 strata = _strata(
                     rows_by_day=rows_by_day,
@@ -812,7 +767,9 @@ def compute(
                         "cohort_label": cohort_label,
                         "horizon": h,
                         "n_rows": n_rows,
-                        "n_signal": len(exec_ok),
+                        "n_signal": match["paired_slots"],
+                        "match": match,
+                        "market_reference": reference,
                         "n_days": n_days,
                         "insufficient": bool(insufficient),
                         "note": note,
@@ -828,8 +785,8 @@ def compute(
                             "baseline_win_rate": None if insufficient else base_exec_win,
                             "baseline_avg_ret_pct": None if insufficient else base_exec_ret,
                             "baseline_mae_pct": None if insufficient else base_exec_mae,
-                            "signal_day_win_rate": sig_exec_win,
-                            "signal_day_avg_ret_pct": sig_exec_ret,
+                            "signal_day_win_rate": None if insufficient else sig_exec_win,
+                            "signal_day_avg_ret_pct": None if insufficient else sig_exec_ret,
                             "excess_win_pp": None if insufficient or exec_win_x["mean"] is None
                             else round(exec_win_x["mean"] * 100.0, 4),
                             "excess_ret_pct": None if insufficient else exec_ret_x["mean"],
@@ -851,8 +808,8 @@ def compute(
                             "row_avg_ret_pct": None if insufficient else _mean(d["gross_ret"] for d in gross_ok),
                             "baseline_win_rate": None if insufficient else base_gross_win,
                             "baseline_avg_ret_pct": None if insufficient else base_gross_ret,
-                            "signal_day_win_rate": sig_gross_win,
-                            "signal_day_avg_ret_pct": sig_gross_ret,
+                            "signal_day_win_rate": None if insufficient else sig_gross_win,
+                            "signal_day_avg_ret_pct": None if insufficient else sig_gross_ret,
                             "excess_win_pp": None if insufficient or gross_win_x["mean"] is None
                             else round(gross_win_x["mean"] * 100.0, 4),
                             "excess_ret_pct": None if insufficient else gross_ret_x["mean"],
@@ -889,12 +846,11 @@ def compute(
         "min_sample": int(min_sample),
         "min_days": int(min_days),
         "universe_size": len(universe),
-        "days_with_pool": len(pool_daily.get(horizon_list[0], {})),
+        "days_with_pool": len({day for _, day in chosen}),
         "cohorts": cohort_counts,
         "cohort_labels": COHORT_LABELS,
         "categories": {k: categorize(k)[1] for k in kinds_seen},
         "unparsable_rows": bad_day,
-        "pool_exclusions": {str(h): pool_counts[h] for h in horizon_list},
         "items": items,
         "note": (
             "增量 = 信号日均值 − 同日同池等权基准日均值（每个交易日一票：先日均，再日间等权平均）；"
@@ -931,13 +887,15 @@ def _strata(
                     sel[day].append(d)
         n_rows = sum(len(v) for v in sel.values())
         deltas: list[float] = []
+        slots = 0
         for day, ds in sel.items():
             e = [d["exec_ret"] for d in ds if d.get("exec_ret") is not None
                  and not d.get("untradable_entry") and not d.get("untradable_exit")]
             pv = (pool_for_h.get(day) or {}).get("exec_ret")
-            if e and pv is not None:
+            if e and len(e) == len(rows_by_day[day]) and pv is not None:
+                slots += len(e)
                 deltas.append(statistics.fmean(e) - float(pv))
-        enough = n_rows >= min_sample and len(deltas) >= min_days
+        enough = slots >= min_sample and len(deltas) >= max(1, min_days)
         return {
             "n_rows": n_rows,
             "n_days": len(deltas),
@@ -974,7 +932,7 @@ _PARAM_KEYS = (
     "excess_ret_ci_high", "gross_n", "gross_win_rate", "gross_avg_ret_pct",
     "gross_baseline_win_rate", "gross_baseline_avg_ret_pct", "gross_excess_win_pp",
     "gross_excess_ret_pct", "untradable_entry", "untradable_exit", "unknown_n", "cost_bps",
-    "insufficient", "baseline_mode", "strata_json", "note", "algorithm",
+    "insufficient", "baseline_mode", "strata_json", "note", "algorithm", "detail_json",
 )
 
 
@@ -1019,6 +977,11 @@ def _row_params(data: dict[str, Any], it: dict[str, Any]) -> dict[str, Any]:
         "cost_bps": float(it.get("cost_bps") or data.get("cost_bps") or 0),
         "insufficient": 1 if insuff else 0,
         "baseline_mode": data.get("baseline_mode") or BASELINE_MODE,
+        "detail_json": _json({
+            "match": it.get("match"), "market_reference": it.get("market_reference"),
+            "n_rows": it.get("n_rows", it.get("n_signal", 0)),
+            "gross_days": gr.get("n_days"), "exec_n": ex.get("n"),
+        }),
         "strata_json": _json(it.get("strata") or []),
         "note": (it.get("note") or "")[:2000],
         "algorithm": ALGORITHM,
@@ -1032,7 +995,6 @@ def upsert_snapshot(engine: Engine, data: dict[str, Any]) -> int:
     as_of_c = str(data.get("as_of_date") or "")
     if not as_of_c:
         return 0
-    written = 0
     update_sql = text(
         "UPDATE signal_baseline_snapshot SET "
         + ", ".join(f"{k} = :{k}" for k in _PARAM_KEYS if k not in ("as_of_date", "signal_kind", "cohort", "horizon"))
@@ -1044,29 +1006,22 @@ def upsert_snapshot(engine: Engine, data: dict[str, Any]) -> int:
         f"INSERT INTO signal_baseline_snapshot ({', '.join(_PARAM_KEYS)}) "
         f"VALUES ({', '.join(':' + k for k in _PARAM_KEYS)})"
     )
-    def _write(it: dict[str, Any]) -> None:
-        """幂等写一行：先 UPDATE；无行再 INSERT；并发下 INSERT 撞唯一键则回退 UPDATE。"""
-        params = _row_params(data, it)
-        for attempt in (0, 1):
-            try:
-                with engine.begin() as conn:
-                    if conn.execute(update_sql, params).rowcount:
-                        return
-                    conn.execute(insert_sql, params)
-                    return
-            except Exception as exc:  # noqa: BLE001 —— 并发 INSERT 撞唯一键 → 重试走 UPDATE
-                if attempt:
-                    raise
-                logger.debug("同池基准 upsert 重试(并发冲突?): %r", exc)
-
+    # 同一快照日整批原子切换。失去资格的分组保留旧行，但不再参与读侧。
     try:
-        for it in data.get("items") or []:
-            _write(it)
-            written += 1
-    except Exception as exc:  # noqa: BLE001 —— 表缺失/老库: 不写, 不抛(计算仍可用)
-        logger.warning("signal_baseline_snapshot 写入失败(表未迁移?): %r", exc)
+        params = [_row_params(data, it) for it in data.get("items", [])]
+        if not params:
+            return 0
+        with engine.begin() as conn:
+            conn.execute(text("UPDATE signal_baseline_snapshot SET algorithm=:old "
+                              "WHERE as_of_date=:day AND algorithm=:current"),
+                         {"old": ALGORITHM + "/superseded", "current": ALGORITHM, "day": as_of_c})
+            for row in params:
+                if not conn.execute(update_sql, row).rowcount:
+                    conn.execute(insert_sql, row)
+        return len(params)
+    except Exception as exc:
+        logger.warning("同池基准快照整批写入失败: %s", type(exc).__name__)
         return 0
-    return written
 
 
 def refresh(engine: Engine, **kwargs: Any) -> dict[str, Any]:
@@ -1096,16 +1051,17 @@ def load(engine: Engine, *, as_of: str | None = None) -> dict[str, Any]:
         with engine.connect() as conn:
             if not as_of_c:
                 as_of_c = conn.execute(
-                    text("SELECT MAX(as_of_date) FROM signal_baseline_snapshot")
+                    text("SELECT MAX(as_of_date) FROM signal_baseline_snapshot WHERE algorithm=:a"),
+                    {"a": ALGORITHM}
                 ).scalar()
             if not as_of_c:
                 return {"available": False, "reason": "尚无同池基准快照（等定时任务或手动刷新）", "items": []}
             rows = conn.execute(
                 text(
-                    "SELECT * FROM signal_baseline_snapshot WHERE as_of_date = :d "
+                    "SELECT * FROM signal_baseline_snapshot WHERE as_of_date = :d AND algorithm=:a "
                     "ORDER BY signal_kind, horizon, cohort"
                 ),
-                {"d": str(as_of_c)},
+                {"d": str(as_of_c), "a": ALGORITHM},
             ).fetchall()
     except Exception as exc:  # noqa: BLE001
         logger.debug("同池基准快照不可用: %r", exc)
@@ -1118,9 +1074,16 @@ def load(engine: Engine, *, as_of: str | None = None) -> dict[str, Any]:
     window_days = 0
     universe = 0
     cost_bps = None
+    seen = set()
     for r in rows:
         m = dict(r._mapping)
-        cohorts[m["cohort"]] = cohorts.get(m["cohort"], 0) + int(m.get("n_signal") or 0)
+        detail = _load_json(m.get("detail_json"))
+        if not isinstance(detail, dict):
+            return {"available": False, "reason": "缺少冻结池统计明细", "items": []}
+        key = (m["cohort"], m["signal_kind"])
+        if key not in seen:
+            seen.add(key)
+            cohorts[m["cohort"]] += int(detail["n_rows"])
         window_days = window_days or int(m.get("window_days") or 0)
         universe = universe or int(m.get("universe_size") or 0)
         cost_bps = cost_bps if cost_bps is not None else m.get("cost_bps")
@@ -1131,12 +1094,17 @@ def load(engine: Engine, *, as_of: str | None = None) -> dict[str, Any]:
                 "cohort": m["cohort"],
                 "cohort_label": COHORT_LABELS.get(m["cohort"], m["cohort"]),
                 "horizon": int(m["horizon"]),
+                "n_rows": detail["n_rows"],
+                "match": detail.get("match"),
+                "market_reference": detail.get("market_reference"),
                 "n_signal": int(m.get("n_signal") or 0),
                 "n_days": int(m.get("n_days") or 0),
                 "insufficient": bool(m.get("insufficient")),
                 "note": m.get("note") or "",
                 "cost_bps": m.get("cost_bps"),
                 "exec": {
+                    "n_days": int(m["n_days"]),
+                    "n": detail.get("exec_n"),
                     "win_rate": m.get("win_rate"),
                     "avg_ret_pct": m.get("avg_ret_pct"),
                     "mae_pct": m.get("mae_pct"),
@@ -1150,6 +1118,7 @@ def load(engine: Engine, *, as_of: str | None = None) -> dict[str, Any]:
                     "excess_ret_ci": [m.get("excess_ret_ci_low"), m.get("excess_ret_ci_high")],
                 },
                 "gross": {
+                    "n_days": detail.get("gross_days"),
                     "n": int(m.get("gross_n") or 0),
                     "win_rate": m.get("gross_win_rate"),
                     "avg_ret_pct": m.get("gross_avg_ret_pct"),

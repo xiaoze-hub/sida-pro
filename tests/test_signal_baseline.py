@@ -24,6 +24,7 @@ from src.web.migrations import (
     _m175_decision_log,
     _m261_decision_hypothesis_journal,
     _m262_signal_baseline_snapshot,
+    _m263_signal_candidate_pool,
 )
 
 DAYS = ["2026-11-02", "2026-11-03", "2026-11-04", "2026-11-05", "2026-11-06", "2026-11-09"]
@@ -66,6 +67,7 @@ def _engine(tmp_path):
         _m175_decision_log(conn)
         _m261_decision_hypothesis_journal(conn)
         _m262_signal_baseline_snapshot(conn)
+        _m263_signal_candidate_pool(conn)
         # 迁移 184/197/198 加的列（本测试只关心 regime 分桶, 其余按不存在处理也无妨）
         conn.exec_driver_sql("ALTER TABLE decision_log ADD COLUMN regime VARCHAR(16)")
         conn.exec_driver_sql("ALTER TABLE decision_log ADD COLUMN outcome_state VARCHAR(24)")
@@ -140,6 +142,19 @@ def _seed_first_seen(eng, *, symbol="600000", day="20261103", kind="resonance3",
         )
 
 
+def _match(eng, day="20261103", *, regime=None, pool=("600000.SH", "300001.SZ"),
+           picks=("600000",)) -> None:
+    from unittest.mock import patch
+    from src.core.signal_pool import freeze_batch
+
+    stamp = f"{day[:4]}-{day[4:6]}-{day[6:]}T16:20:00+08:00"
+    batch = [{"symbol": code, "signal_kind": "resonance3", "trade_date": day} for code in picks]
+    with patch("src.core.signal_pool.now_cst", return_value=stamp):
+        assert freeze_batch("resonance3", pool, batch, engine=eng, run_id="run-" + day)
+    for code in picks:
+        _seed_first_seen(eng, symbol=code, day=day, stamp=stamp, pool=pool, regime=regime)
+
+
 def _item(data, *, kind, cohort, horizon):
     for it in data["items"]:
         if it["signal_kind"] == kind and it["cohort"] == cohort and it["horizon"] == horizon:
@@ -150,20 +165,23 @@ def _item(data, *, kind, cohort, horizon):
 # ── ① 同日同池等权 + 增量 ────────────────────────────────────────────────────
 def test_same_day_pool_equal_weight_and_excess(tmp_path):
     eng = _engine(tmp_path)
-    # 两天各一条信号（T+1），信号票 A 只占池里 3 只之一
+    # 两天各一条信号（T+1），冻结 A/B，K=1 对照只能 B；C 只进市场参考
     _seed_signal(eng, day="20261103", created="2026-11-03 16:10:00")
     _seed_signal(eng, day="20261104", created="2026-11-04 16:10:00")
+    _match(eng)
+    _match(eng, "20261104")
     data = sb.compute(eng, days=60, horizons=[1], as_of="2026-11-10", min_sample=1, min_days=1)
     assert data["available"] and data["universe_size"] == 3
 
-    it = _item(data, kind="resonance3", cohort="recorded_same_day", horizon=1)
+    it = _item(data, kind="resonance3", cohort="verified", horizon=1)
+    assert it["match"]["paired_slots"] == 2
     assert it["insufficient"] is False
     # 账本口径（收盘→收盘）: 11-03 A: 10.20→10.00；11-04 A: 10.00→9.90
     sig_gross = [((10.00 - 10.20) / 10.20) * 100.0, ((9.90 - 10.00) / 10.00) * 100.0]
     pool_gross = []
     for i in (1, 2):
         rets = []
-        for rows in BARS.values():
+        for rows in [BARS["300001"]]:
             c0, c1 = rows[i][3], rows[i + 1][3]
             rets.append((c1 - c0) / c0 * 100.0)
         pool_gross.append(sum(rets) / len(rets))
@@ -179,9 +197,10 @@ def test_same_day_pool_equal_weight_and_excess(tmp_path):
 def test_exec_uses_next_open_and_charges_cost(tmp_path):
     eng = _engine(tmp_path)
     _seed_signal(eng, day="20261103")
+    _match(eng)
     data = sb.compute(eng, days=60, horizons=[1], as_of="2026-11-10", min_sample=1, min_days=1,
                       cost_bps=20.0)
-    it = _item(data, kind="resonance3", cohort="recorded_same_day", horizon=1)
+    it = _item(data, kind="resonance3", cohort="verified", horizon=1)
     # 11-03 信号: 11-04 开盘 10.30 买入；T+1 ⇒ 卖出最早 11-05 收盘 9.90（不是 11-04 收盘）
     raw = (9.90 - 10.30) / 10.30 * 100.0
     assert abs(it["exec"]["avg_ret_pct"] - (raw - 0.20)) < 1e-3
@@ -194,10 +213,11 @@ def test_exec_sell_bar_is_strictly_after_buy_day_and_matches_gross_for_n3(tmp_pa
     """T+1 钉子：n=1 的 exec 卖出根 = 买入次日；n≥2 时 exec 与 gross 同一退出根。"""
     eng = _engine(tmp_path)
     _seed_signal(eng, day="20261103")
+    _match(eng)
     data = sb.compute(eng, days=60, horizons=[1, 3], as_of="2026-11-10",
                       min_sample=1, min_days=1, cost_bps=20.0)
-    it1 = _item(data, kind="resonance3", cohort="recorded_same_day", horizon=1)
-    it3 = _item(data, kind="resonance3", cohort="recorded_same_day", horizon=3)
+    it1 = _item(data, kind="resonance3", cohort="verified", horizon=1)
+    it3 = _item(data, kind="resonance3", cohort="verified", horizon=3)
     # n=1: 11-04 开 10.30 买 → 11-05 收 9.90 卖（若按 T+0 会错成 11-04 收 10.00）
     assert abs(it1["exec"]["avg_ret_pct"] - ((9.90 - 10.30) / 10.30 * 100.0 - 0.20)) < 1e-3
     # n=3: 11-04 开 10.30 买 → 11-06 收 9.80 卖（与 gross 的退出根相同: 11-03 → 11-06 收）
@@ -336,8 +356,10 @@ def test_regime_and_market_env_strata(tmp_path):
     eng = _engine(tmp_path)
     _seed_signal(eng, day="20261103", created="2026-11-03 16:10:00", regime="ferment")
     _seed_signal(eng, day="20261104", created="2026-11-04 16:10:00", regime="ebb")
+    _match(eng, regime="ferment")
+    _match(eng, "20261104", regime="ebb")
     data = sb.compute(eng, days=60, horizons=[1], as_of="2026-11-10", min_sample=1, min_days=1)
-    it = _item(data, kind="resonance3", cohort="recorded_same_day", horizon=1)
+    it = _item(data, kind="resonance3", cohort="verified", horizon=1)
     dims = {(s["dimension"], s["key"]) for s in it["strata"]}
     assert ("regime", "ferment") in dims and ("regime", "ebb") in dims
     env_keys = {k for d, k in dims if d == "env"}
@@ -349,6 +371,7 @@ def test_regime_and_market_env_strata(tmp_path):
 def test_refresh_persist_and_load_roundtrip(tmp_path):
     eng = _engine(tmp_path)
     _seed_signal(eng, day="20261103")
+    _match(eng)
     first = sb.refresh(eng, days=60, horizons=[1], as_of="2026-11-10", min_sample=1, min_days=1)
     assert first["ok"] and first["written"] >= 1
     n1 = eng.connect().execute(sa.text("SELECT COUNT(*) FROM signal_baseline_snapshot")).scalar()
@@ -360,7 +383,7 @@ def test_refresh_persist_and_load_roundtrip(tmp_path):
     data = sb.load(eng)
     assert data["available"] and data["as_of_date"] == "20261110"
     assert data["cohort_labels"]["verified"]
-    it = _item(data, kind="resonance3", cohort="recorded_same_day", horizon=1)
+    it = _item(data, kind="resonance3", cohort="verified", horizon=1)
     assert it["exec"]["excess_ret_pct"] is not None
     assert it["strata"] == [] or isinstance(it["strata"], list)
 
@@ -437,3 +460,46 @@ def test_bad_or_missing_session_never_skips_to_next_bar(tmp_path, sql: str) -> N
     assert it["exec"]["n"] == it["exec"]["n_days"] == it["n_days"] == 0
     assert it["insufficient"] and it["exec"]["avg_ret_pct"] is None
     assert it["tradability"]["unknown"] == 1
+
+@pytest.mark.parametrize("evidence", [True, False])
+def test_no_frozen_pool_no_matched_result(tmp_path, evidence: bool) -> None:
+    eng = _engine(tmp_path)
+    _seed_signal(eng)
+    if evidence:
+        _seed_first_seen(eng)
+    data = sb.compute(eng, days=60, horizons=[1], as_of="2026-11-10", min_sample=1, min_days=1)
+    it = data["items"][0]
+    assert it["insufficient"] and it["n_days"] == 0
+    assert it["exec"]["excess_ret_pct"] is None and it["gross"]["baseline_avg_ret_pct"] is None
+    assert it["match"]["unverified_days"] == 1
+    assert it["market_reference"]["gross_avg_ret_pct"] is not None
+    assert all(s["insufficient"] for s in it["strata"])
+
+def test_failed_control_does_not_get_replaced_by_out_of_pool_survivor(tmp_path) -> None:
+    eng = _engine(tmp_path)
+    _seed_signal(eng)
+    _match(eng)
+    with eng.begin() as conn:
+        conn.exec_driver_sql("UPDATE klines SET volume=0 WHERE symbol='300001' AND ts LIKE '2026-11-05%'")
+    it = sb.compute(eng, days=60, horizons=[1], as_of="2026-11-10", min_sample=1, min_days=1)["items"][0]
+    assert it["gross"]["n_days"] == 1 and it["exec"]["n_days"] == it["n_days"] == 0
+    assert it["insufficient"] and it["match"]["control_unknown"] == 1
+    assert it["match"]["paired_slots"] == 0 and it["exec"]["excess_ret_pct"] is None
+
+
+def test_fixed_two_slots_all_or_none(tmp_path) -> None:
+    eng = _engine(tmp_path)
+    with eng.begin() as conn:
+        conn.exec_driver_sql("INSERT INTO klines SELECT '600001',market,period,adjust,source,quality_flag,"
+                             "ts,open,high,low,close,volume FROM klines WHERE symbol='000001'")
+    picks = ("600000", "000001")
+    for code in picks:
+        _seed_signal(eng, symbol=code)
+    _match(eng, picks=picks, pool=("600000.SH", "300001.SZ", "600001.SH", "000001.SZ"))
+    opts = dict(days=60, horizons=[1], as_of="2026-11-10", min_sample=1, min_days=1)
+    it = sb.compute(eng, **opts)["items"][0]
+    assert it["match"]["paired_slots"] == 2 and it["n_days"] == 1
+    with eng.begin() as conn:
+        conn.exec_driver_sql("DELETE FROM klines WHERE symbol='600001'")
+    it = sb.compute(eng, **opts)["items"][0]
+    assert it["match"]["paired_slots"] == 0 and it["n_days"] == 0
