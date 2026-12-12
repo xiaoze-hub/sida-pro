@@ -173,6 +173,40 @@ def test_duplicate_upload_is_idempotent(engine):
     assert len(journal_mod.list_imports(engine, "u1")) == 1
 
 
+def test_reupload_after_revoke_restages_the_same_batch(engine):
+    """撤销后再传同一个文件：必须重新解析成待授权，而不是给一个「0 行明细」的死批次。
+
+    真浏览器里踩到过：批次行还在（显示 6 笔）但明细已被物理删除，逐笔授权页空表，
+    用户既看不到成交也没法再授权 —— 只能换文件。这里用反例把行为钉死。
+    """
+    consent_mod.grant_consent(engine, "u1")
+    recs = [
+        _record("2026-11-02 09:35:00", "600000.SH", "buy", 100, 10.0),
+        _record("2026-11-05 10:00:00", "600000.SH", "sell", 100, 10.6),
+    ]
+    first = _stage(engine, "u1", recs)
+    imp_id = first["import"]["id"]
+    journal_mod.authorize_trades(engine, "u1", imp_id, all_rows=True)
+    journal_mod.revoke_import(engine, "u1", imp_id)
+    assert journal_mod.list_trades(engine, "u1", imp_id) == []
+
+    again = _stage(engine, "u1", recs)
+    assert again.get("restaged") is True and again.get("duplicate") is False
+    assert again["import"]["id"] == imp_id            # 复用同一条批次行，不新增
+    assert again["import"]["status"] == "staged"      # 回到待授权
+    assert again["import"]["authorized_rows"] == 0
+    assert again["import"]["trade_rows"] == 2
+    assert len(journal_mod.list_trades(engine, "u1", imp_id)) == 2
+    assert all(t["authorized"] in (0, False) for t in journal_mod.list_trades(engine, "u1", imp_id))
+    assert len(journal_mod.list_imports(engine, "u1")) == 1
+
+    # 已授权状态下再传同一文件仍然是「重复」而非重开（不能把已授权的明细清掉）
+    journal_mod.authorize_trades(engine, "u1", imp_id, all_rows=True)
+    dup = _stage(engine, "u1", recs)
+    assert dup["duplicate"] is True and dup["import"]["status"] == "authorized"
+    assert len(journal_mod.list_trades(engine, "u1", imp_id)) == 2
+
+
 def test_duplicate_rows_inside_one_file_are_collapsed(engine):
     consent_mod.grant_consent(engine, "u1")
     rec = _record("2026-11-02 09:35:00", "600000.SH", "buy", 100, 10.0)

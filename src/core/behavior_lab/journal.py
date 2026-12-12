@@ -163,7 +163,10 @@ def stage_import(
         raise ValueError("文件摘要缺失或非法，拒绝导入")
 
     existing = _find_import_by_sha(engine, uid, digest)
-    if existing:
+    if existing and str(existing.get("status") or "") != "revoked":
+        # 已导入过（待授权/已授权）→ 复用原批次，不重复落行。
+        # 但**已撤销**的批次不能这么处理：撤销时逐笔明细被物理删除，直接复用会得到一个
+        # 「显示 6 笔、明细 0 行、无法再授权」的死批次（真浏览器里踩到过）。所以往下走重新解析。
         return {"import": existing, "duplicate": True, "skipped": []}
 
     rows, skipped = normalize_rows(records)
@@ -176,6 +179,36 @@ def stage_import(
 
     dates = sorted({r["trade_date"] for r in rows})
     now = db_now_naive()
+    if existing:  # 仅剩「原批次已撤销」这一种：原地重开为待授权，不新增批次行
+        import_id = int(existing["id"])
+        with engine.begin() as conn:
+            conn.execute(
+                text("DELETE FROM trade_journal_trade WHERE import_id=:iid AND user_id=:uid"),
+                {"iid": import_id, "uid": uid},
+            )
+            conn.execute(
+                text(
+                    "UPDATE trade_journal_import SET consent_id=:cid, format=:fmt, "
+                    " trade_rows=:n, authorized_rows=0, excluded_rows=0, date_start=:d0, "
+                    " date_end=:d1, status='staged', authorized_at=NULL, revoked_at=NULL, "
+                    " note=:note, created_at=:now WHERE id=:iid AND user_id=:uid"
+                ),
+                {
+                    "cid": cur.get("id"), "fmt": str(fmt)[:24], "n": len(rows),
+                    "d0": dates[0], "d1": dates[-1], "iid": import_id, "uid": uid,
+                    "note": "同一文件重新导入：原撤销批次的明细已删除，本次重新解析为待授权",
+                    "now": now,
+                },
+            )
+            _insert_trades(conn, import_id, uid, rows, now)
+        return {
+            "import": _get_import(engine, uid, import_id),
+            "duplicate": False,
+            "restaged": True,
+            "skipped": skipped[:50],
+            "skipped_total": len(skipped),
+        }
+
     with engine.begin() as conn:
         res = conn.execute(
             text(
@@ -203,30 +236,36 @@ def stage_import(
             import_id = int(row[0]) if row else 0
         if not import_id:
             raise RuntimeError("导入批次创建失败")
-        for seq, r in enumerate(rows, start=1):
-            conn.execute(
-                text(
-                    "INSERT INTO trade_journal_trade "
-                    "(import_id, user_id, seq, trade_date, trade_time, symbol, name, side, "
-                    " quantity, price, amount, fee, market, authorized, excluded, dedupe_key, "
-                    " created_at) "
-                    "VALUES (:iid, :uid, :seq, :d, :t, :sym, :name, :side, :qty, :px, :amt, "
-                    "        :fee, :mkt, 0, 0, :dk, :now)"
-                ),
-                {
-                    "iid": import_id, "uid": uid, "seq": seq, "d": r["trade_date"],
-                    "t": r["trade_time"], "sym": r["symbol"], "name": r["name"],
-                    "side": r["side"], "qty": r["quantity"], "px": r["price"],
-                    "amt": r["amount"], "fee": r["fee"], "mkt": r["market"],
-                    "dk": r["dedupe_key"], "now": now,
-                },
-            )
+        _insert_trades(conn, import_id, uid, rows, now)
     return {
         "import": _get_import(engine, uid, import_id),
         "duplicate": False,
         "skipped": skipped[:50],
         "skipped_total": len(skipped),
     }
+
+
+def _insert_trades(conn: Any, import_id: int, uid: str, rows: list[dict[str, Any]], now: Any) -> None:
+    """写逐笔明细（一律 `authorized=0`：明细存在≠可分析）。"""
+    for seq, r in enumerate(rows, start=1):
+        conn.execute(
+            text(
+                "INSERT INTO trade_journal_trade "
+                "(import_id, user_id, seq, trade_date, trade_time, symbol, name, side, "
+                " quantity, price, amount, fee, market, authorized, excluded, dedupe_key, "
+                " created_at) "
+                "VALUES (:iid, :uid, :seq, :d, :t, :sym, :name, :side, :qty, :px, :amt, "
+                "        :fee, :mkt, 0, 0, :dk, :now)"
+            ),
+            {
+                "iid": import_id, "uid": uid, "seq": seq, "d": r["trade_date"],
+                "t": r["trade_time"], "sym": r["symbol"], "name": r["name"],
+                "side": r["side"], "qty": r["quantity"], "px": r["price"],
+                "amt": r["amount"], "fee": r["fee"], "mkt": r["market"],
+                "dk": r["dedupe_key"], "now": now,
+            },
+        )
+
 
 
 def _find_import_by_sha(engine: Engine, user_id: str, digest: str) -> dict[str, Any] | None:

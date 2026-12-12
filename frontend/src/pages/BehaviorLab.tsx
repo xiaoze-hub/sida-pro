@@ -326,7 +326,9 @@ export default function BehaviorLabPage() {
       setNotice(
         d?.duplicate
           ? '这份文件之前已导入过，直接打开原批次（不重复落行）。'
-          : `已解析 ${d?.parsed ?? 0} 笔：先逐笔勾选要参与分析的成交，再运行实验室。`,
+          : d?.restaged
+            ? '这份文件此前导入过并已撤销（明细当时被删除），本次已重新解析为待授权，请重新逐笔勾选。'
+            : `已解析 ${d?.parsed ?? 0} 笔：先逐笔勾选要参与分析的成交，再运行实验室。`,
       )
     } catch (e: any) {
       setError(e?.message || '上传失败')

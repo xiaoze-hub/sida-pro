@@ -194,11 +194,15 @@ def upload_import(
         shutil.rmtree(tmpdir, ignore_errors=True)
 
     imp = staged["import"]
+    note = "已解析为待授权清单：逐笔勾选后才会进入分析（未授权的行不参与任何计算）"
+    if staged.get("restaged"):
+        note = ("这份文件此前导入过并已撤销（逐笔明细当时被删除），本次已重新解析为待授权清单，"
+                "需要重新逐笔勾选授权")
     return {
         **staged,
         "parsed": len(records),
         "needs_authorize": True,
-        "note": "已解析为待授权清单：逐笔勾选后才会进入分析（未授权的行不参与任何计算）",
+        "note": note,
         "format": fmt,
         "import_id": imp["id"],
     }
