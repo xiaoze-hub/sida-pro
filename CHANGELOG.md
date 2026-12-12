@@ -10,6 +10,16 @@
 - 新增 `tests/test_vitest_gate.py`（3 例）钉住契约：无 `if`/`continue-on-error` 绕过、
   安装与测试命令逐字校验、前端类型/UI/构建不得缺项。
 
+### feat-收盘数据看门狗：调度器没跑也要喊出来（2026-12-12）
+
+- 新增 `src/core/close_watchdog.py`：交易日 18:40 CST 后按主库读数（当日 TQ 有效日K根数 + 宽度行家数）
+  判定是否收齐；未收齐/读不到 → 给 owner 告警，每个交易日只推一次（Redis NX 去重）。
+- 它是唯一**不依赖选主与 APScheduler** 的兜底：调度器整体没启动时，收盘对账一次都不会触发、
+  也就没有失败回执，此前这种静默只能靠人工发现。
+- 启动挂在 `startup` 的选主判断之外，所有 worker 都起；`SIDA_CLOSE_WATCHDOG=0` 可关。
+- 新增 `tests/test_close_watchdog.py`（8 例）：宽限期与跨周末的目标日、日K与宽度必须双全、
+  读库异常记 unknown 而非收齐、非交易日跳过、每日只告警一次。
+
 ### fix-收盘回执存采集后指纹，避免每日重采全市场（2026-12-12）
 
 - `close_readiness._locked` 原先在采集**前**算内容指纹并写进 `app_jobs` 回执，导致下一次运行必然判

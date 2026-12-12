@@ -162,6 +162,14 @@ async def lifespan(app):
     _leader_ok, _leader_why = _try_sched_leader()
     if not _leader_ok:
         logger.info("[选主] 本 worker 不启动调度器/微信BOT: %s", _leader_why)
+    # 收盘数据看门狗(2026-12-12 P0): 不依赖选主/调度器存活。调度器整体没跑时
+    # 仍会按主库读数判定当日是否收齐并告警, 避免"接口 200 但数据是前一天的"静默。
+    try:
+        from src.core.close_watchdog import start_in_thread as _start_close_watchdog
+
+        _start_close_watchdog()
+    except Exception as e:
+        logger.warning(f"收盘看门狗启动失败: {e}")
     if _leader_ok:
         rt._kline_oneoff_loop = asyncio.get_running_loop()  # 跨线程调度用
         # v0.4.36 P0 派活 1: WS Hub 绑定到 running loop (broadcast 跨线程投递用)

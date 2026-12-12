@@ -42,10 +42,12 @@ def required_day(now: datetime) -> date:
 def inspect(db, day: date) -> dict:
     """主库证据: 日K根数 + 宽度行家数。缺一项就算未收齐。"""
     try:
+        from src.collectors.close_market import _bounds  # 与收盘采集同一交易日边界
+
         bars = db.execute(
             text("SELECT COUNT(DISTINCT symbol) FROM klines WHERE market='CN' AND period='1d' "
                  "AND adjust='qfq' AND source IN ('tq','tencent') AND ts=:lo"),
-            {"lo": datetime.combine(day, time(0, 0))},
+            _bounds(day),
         ).scalar() or 0
         breadth = db.execute(
             text("SELECT symbols, up_count, down_count FROM market_breadth_daily WHERE trade_date=:d"),
