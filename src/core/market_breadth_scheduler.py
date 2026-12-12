@@ -24,27 +24,30 @@ _global_scheduler: "MarketBreadthScheduler | None" = None
 
 def _sync_in_job(*, days: int = 260) -> dict:
     from src.collectors.market_breadth_series import sync_breadth_series
-    from src.db.session import SessionLocal
+    from src.db.session import WriteSessionLocal
 
-    # 2026-12-10: 额口径先行 —— klines 只有 volume，额必须由 TQ 日线补齐；
-    # 不先写额列，随后的序列重算就拿不到 amount（派生列全 NULL）。
-    amount_out: dict = {}
+    fresh = {}
+    universe = []
     try:
-        from src.collectors.market_breadth_amount import sync_breadth_amount
+        from src.collectors.market_breadth_amount import (
+            aggregate_daily_amounts, fetch_amount_series, load_universe,
+        )
+        with WriteSessionLocal() as db:
+            universe = load_universe(db)
+        if universe:
+            fresh = aggregate_daily_amounts(fetch_amount_series(universe, days=8))
+    except Exception as exc:
+        logger.warning("[breadth] 额口径未就绪: %s", type(exc).__name__)
 
-        amount_out = sync_breadth_amount(days=8)
-        logger.info("[breadth] 额口径同步: %s", amount_out)
-    except Exception as exc:  # noqa: BLE001 — 额失败不阻断家数序列（派生列保持 NULL）
-        logger.warning("[breadth] 额口径同步失败(不阻断家数序列): %s", exc)
-
-    db = SessionLocal()
-    try:
-        out = sync_breadth_series(db, days=days)
-        out["amount"] = {k: amount_out.get(k) for k in ("ok", "matched", "symbols")}
-        logger.info("[breadth] 同步完成: %s", out)
-        return out
-    finally:
-        db.close()
+    with WriteSessionLocal() as db:
+        out = sync_breadth_series(db, days=days, fresh_amounts=fresh)
+    out["amount"] = {
+        "ok": bool(out.get("last_date") and out["last_date"] == out.get("last_amount_date")),
+        "matched": out.get("fresh_amount_days", 0),
+        "symbols": len(universe),
+    }
+    logger.info("[breadth] 同步完成: %s", out)
+    return out
 
 
 def _needs_backfill(db) -> bool:

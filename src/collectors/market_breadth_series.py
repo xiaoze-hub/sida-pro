@@ -185,7 +185,10 @@ def _split_complete(bars: list[BreadthBar]) -> tuple[list[BreadthBar], int, int]
     return [b for b in bars if (b.up + b.down + b.flat) >= threshold], median, threshold
 
 
-def sync_breadth_series(db, *, days: int = DEFAULT_DAYS) -> dict[str, Any]:
+def sync_breadth_series(
+    db, *, days: int = DEFAULT_DAYS,
+    fresh_amounts: dict[str, dict[str, float | None]] | None = None,
+) -> dict[str, Any]:
     """自算并落库。返回 {ok, bars, written, skipped_thin, skipped_no_volume, last_date}。
 
     数据不足时如实返回 `ok=False`（**不伪造**）；未收全的交易日跳过并计数。
@@ -206,6 +209,9 @@ def sync_breadth_series(db, *, days: int = DEFAULT_DAYS) -> dict[str, Any]:
             )
         ).fetchall()
     }
+    # 尚未建行的新交易日也在同一笔 UPSERT 写入金额和派生值。
+    for day, values in (fresh_amounts or {}).items():
+        amounts[day] = (values["up_amount"], values["down_amount"])
     if amounts:
         merged: list[BreadthBar] = []
         for b in bars:
@@ -223,7 +229,8 @@ def sync_breadth_series(db, *, days: int = DEFAULT_DAYS) -> dict[str, Any]:
 
     sql = text(upsert_sql(TABLE, _INSERT_COLS, ["trade_date"], list(_UPDATE_COLS)))
     lock = acquire_write()
-    written = skipped_thin = 0
+    written = skipped_thin = amount_days = 0
+    last_amount_date = None
     last_date = ""
     try:
         for bar, row in zip(bars, rows):
@@ -261,6 +268,9 @@ def sync_breadth_series(db, *, days: int = DEFAULT_DAYS) -> dict[str, Any]:
             db.execute(sql, params)
             written += 1
             last_date = bar.trade_date
+            if last_date in (fresh_amounts or {}) and row.get("up_amount_ratio") is not None:
+                amount_days += 1
+                last_amount_date = last_date
         db.commit()
     except Exception:
         db.rollback()
@@ -273,6 +283,8 @@ def sync_breadth_series(db, *, days: int = DEFAULT_DAYS) -> dict[str, Any]:
         "written": written,
         "skipped_thin": skipped_thin,
         "last_date": last_date,
+        "fresh_amount_days": amount_days,
+        "last_amount_date": last_amount_date,
     }
 
 

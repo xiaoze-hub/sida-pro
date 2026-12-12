@@ -39,6 +39,12 @@ class _FakeDb:
         self.executed.append((str(sql), params))
         return _FakeResult(self._rows)
 
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args) -> None:
+        pass
+
     def commit(self):
         self.committed = True
 
@@ -62,6 +68,32 @@ def _full_days(n=30, symbols=4000):
 
 def _patch_loader(monkeypatch, bars):
     monkeypatch.setattr(M, "load_bars_from_pg", lambda db, days=M.DEFAULT_DAYS: bars)
+
+
+@pytest.mark.parametrize("offline", [False, True])
+def test_first_day_amount_in_same_commit(monkeypatch, offline: bool) -> None:
+    from src.collectors import market_breadth_amount as amount
+    from src.core.market_breadth_scheduler import _sync_in_job
+    from src.db import session
+
+    db = _FakeDb()
+    monkeypatch.setattr(session, "WriteSessionLocal", lambda: db)
+    monkeypatch.setattr(session, "SessionLocal", lambda: db)
+    _patch_loader(monkeypatch, _full_days(1))
+    monkeypatch.setattr(amount, "load_universe", lambda db: ["A", "B"])
+
+    def fetch(*args, **kwargs) -> dict:
+        if offline:
+            raise TimeoutError
+        return {key: [{"date": "2026-07-31", "close": 10},
+                      {"date": "2026-08-01", "close": c, "amount_yuan": a}]
+                for key, c, a in [("A", 11, 75), ("B", 9, 25)]}
+
+    monkeypatch.setattr(amount, "fetch_amount_series", fetch)
+    out = _sync_in_job()
+    assert db.committed and out["written"] == 1
+    assert db.executed[-1][1]["up_amount_ratio"] == (None if offline else 75.0)
+    assert out["amount"]["ok"] is (not offline)
 
 
 def test_no_data_is_honest_and_writes_nothing(monkeypatch):
