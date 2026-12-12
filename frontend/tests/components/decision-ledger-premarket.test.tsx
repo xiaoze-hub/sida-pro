@@ -22,6 +22,7 @@ const mocks = vi.hoisted(() => ({
   hitRate: vi.fn(),
   thresholds: vi.fn(),
   signalBaseline: vi.fn(),
+  signalGovernance: vi.fn(),
   watchlistQuality: vi.fn(),
   premarket: vi.fn(),
 }))
@@ -34,10 +35,13 @@ vi.mock('@sida/api', () => ({
     entryOutcomes: (...a: unknown[]) => mocks.entryOutcomes(...a),
     thresholds: (...a: unknown[]) => mocks.thresholds(...a),
     signalBaseline: (...a: unknown[]) => mocks.signalBaseline(...a),
+    signalGovernance: (...a: unknown[]) => mocks.signalGovernance(...a),
     watchlistQuality: (...a: unknown[]) => mocks.watchlistQuality(...a),
     premarket: (...a: unknown[]) => mocks.premarket(...a),
   },
   signalsReviewApi: { hitRate: (...a: unknown[]) => mocks.hitRate(...a) },
+  getToken: () => 'test-token',
+  getMyPermissions: vi.fn().mockResolvedValue({ effective: [] }),
   kindLabel: (k: string) => k,
 }))
 
@@ -106,6 +110,7 @@ beforeEach(() => {
   mocks.entryOutcomes.mockResolvedValue({ window_days: 30, min_sample: 20, available: true, rows: [], note: '' })
   mocks.thresholds.mockResolvedValue({ items: [], note: '' })
   mocks.signalBaseline.mockResolvedValue({ available: false, reason: '无快照', items: [] })
+  mocks.signalGovernance.mockResolvedValue({ available: false, reason: '无治理观测', params: [], oos: [], drift: [], ai_control: [], shadow: [], lifecycle: { states: [], proposals: [], events: [] } })
   mocks.watchlistQuality.mockResolvedValue({ available: false, user_id: 'u1', days: 180, min_sample: 30, symbols_count: 0, signals: [], error: '自选池为空', note: '' })
   mocks.premarket.mockResolvedValue(available([item()]))
 })

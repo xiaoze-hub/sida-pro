@@ -18,6 +18,7 @@ const mocks = vi.hoisted(() => ({
   hitRate: vi.fn(),
   thresholds: vi.fn(),
   signalBaseline: vi.fn(),
+  signalGovernance: vi.fn(),
 }))
 
 vi.mock('@sida/api', () => ({
@@ -28,10 +29,13 @@ vi.mock('@sida/api', () => ({
     entryOutcomes: (...a: unknown[]) => mocks.entryOutcomes(...a),
     thresholds: (...a: unknown[]) => mocks.thresholds(...a),
     signalBaseline: (...a: unknown[]) => mocks.signalBaseline(...a),
+    signalGovernance: (...a: unknown[]) => mocks.signalGovernance(...a),
   },
   signalsReviewApi: {
     hitRate: (...a: unknown[]) => mocks.hitRate(...a),
   },
+  getToken: () => 'test-token',
+  getMyPermissions: vi.fn().mockResolvedValue({ effective: [] }),
   kindLabel: (k: string) => k,
 }))
 
@@ -55,6 +59,7 @@ function primeDefaults() {
   mocks.entryOutcomes.mockResolvedValue(emptyOutcomes)
   mocks.thresholds.mockResolvedValue({ items: [], note: '' })
   mocks.signalBaseline.mockResolvedValue({ available: false, reason: '无快照', items: [] })
+  mocks.signalGovernance.mockResolvedValue({ available: false, reason: '无治理观测', params: [], oos: [], drift: [], ai_control: [], shadow: [], lifecycle: { states: [], proposals: [], events: [] } })
 }
 
 beforeEach(() => {

@@ -15,6 +15,7 @@ import {
 import { Button } from '@sida/base-ui/components/ui/button'
 import DecisionHypothesisSection from '@/components/DecisionHypothesisSection'
 import SignalBaselineSection from '@/components/SignalBaselineSection'
+import SignalGovernanceSection from '@/components/SignalGovernanceSection'
 import ErrorState from '@/components/ErrorState'
 import PremarketLedgerSection from '@/components/PremarketLedgerSection'
 import SessionValidationSection from '@/components/SessionValidationSection'
@@ -268,6 +269,10 @@ export default function DecisionLedger({ showResearch = false }: { showResearch?
       {/* ①e 同池量化对照(P2a, 2026-12-12): 现有信号 vs「同日·同池·等权·同期」基准的增量。
           裸胜率会被大盘 β 抬/压, 这里只给配对增量 + 交易日聚类区间; 三档 cohort 永不合并。 */}
       <SignalBaselineSection />
+
+      {/* ①f 信号治理(P2b, 2026-12-13): 参数版本冻结 / 滚动样本外 / 漂移 / 前向影子 /
+          有无 AI 对照 / 生命周期审批。只展示与人工审批, 不自动改状态或生产权重。 */}
+      <SignalGovernanceSection />
 
       {/* ①b 我的自选池信号质量(2026-10-11 胜率证据层 ②): 按 user_id 隔离的账本聚合, 只读/零预测。
           样本不足则显示『样本不足』; 不写任何建议, 只陈述实测。 */}

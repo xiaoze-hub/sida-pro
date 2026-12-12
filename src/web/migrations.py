@@ -7776,6 +7776,224 @@ def _m263_signal_candidate_pool(conn: Connection) -> None:
                               "ON signal_candidate_pool BEGIN SELECT RAISE(ABORT, 'append-only'); END"))
 
 
+def _m264_signal_param_version(conn: Connection) -> None:
+    """P2b：信号参数版本冻结（只追加，不覆盖）。
+
+    同一 (signal_kind, params_hash) 只允许一行：重复冻结返回旧版，改参数即新版本。
+    PG 追加式触发器 + SQLite UPDATE/DELETE 触发器，让「冻结后不可改」是库级事实，
+    不是口头约定；`status` 仅供将来扩展，当前写入即 frozen。
+    """
+    if not _has_table(conn, "signal_param_version"):
+        pk = "SERIAL PRIMARY KEY" if _dialect_is_pg(conn) else "INTEGER PRIMARY KEY AUTOINCREMENT"
+        conn.execute(text(f"""
+CREATE TABLE signal_param_version (
+  id {pk},
+  signal_kind VARCHAR(64) NOT NULL,
+  version INTEGER NOT NULL,
+  params_json TEXT NOT NULL,
+  params_hash VARCHAR(64) NOT NULL,
+  status VARCHAR(16) NOT NULL DEFAULT 'frozen',
+  frozen_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  frozen_by VARCHAR(64) NOT NULL DEFAULT '',
+  note TEXT NOT NULL DEFAULT '',
+  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+)
+"""))
+    conn.execute(text(
+        "CREATE UNIQUE INDEX IF NOT EXISTS ux_signal_param_version_no "
+        "ON signal_param_version(signal_kind, version)"
+    ))
+    conn.execute(text(
+        "CREATE UNIQUE INDEX IF NOT EXISTS ux_signal_param_version_hash "
+        "ON signal_param_version(signal_kind, params_hash)"
+    ))
+    if _dialect_is_pg(conn):
+        conn.execute(text("""
+            CREATE OR REPLACE FUNCTION signal_param_version_immutable() RETURNS trigger AS $$
+            BEGIN
+              RAISE EXCEPTION 'signal_param_version is append-only';
+            END;
+            $$ LANGUAGE plpgsql
+        """))
+        conn.execute(text("DROP TRIGGER IF EXISTS trg_param_version_immutable ON signal_param_version"))
+        conn.execute(text(
+            "CREATE TRIGGER trg_param_version_immutable BEFORE UPDATE OR DELETE "
+            "ON signal_param_version FOR EACH STATEMENT EXECUTE FUNCTION signal_param_version_immutable()"
+        ))
+    else:
+        for op in ("UPDATE", "DELETE"):
+            conn.execute(text(
+                f"CREATE TRIGGER IF NOT EXISTS trg_param_version_{op} BEFORE {op} "
+                "ON signal_param_version BEGIN SELECT RAISE(ABORT, 'append-only'); END"
+            ))
+
+
+def _m265_signal_governance_metric(conn: Connection) -> None:
+    """P2b：治理观测（滚动样本外 / 漂移 / 前向影子 / 有无 AI 对照）。
+
+    一行一个 (快照日, 指标种类, 信号, horizon, arm)。样本不足行照存但数值列为 NULL；
+    `verdict` 只表达观测状态，读取端不得据此自动改状态或权重。
+    """
+    if not _has_table(conn, "signal_governance_metric"):
+        pk = "SERIAL PRIMARY KEY" if _dialect_is_pg(conn) else "INTEGER PRIMARY KEY AUTOINCREMENT"
+        conn.execute(text(f"""
+CREATE TABLE signal_governance_metric (
+  id {pk},
+  as_of_date VARCHAR(8) NOT NULL,
+  metric_kind VARCHAR(16) NOT NULL,
+  signal_kind VARCHAR(64) NOT NULL,
+  horizon INTEGER NOT NULL DEFAULT 0,
+  arm VARCHAR(32) NOT NULL DEFAULT '',
+  param_version_id INTEGER,
+  window_start VARCHAR(8),
+  window_end VARCHAR(8),
+  n_days INTEGER NOT NULL DEFAULT 0,
+  n_slots INTEGER NOT NULL DEFAULT 0,
+  n_control_slots INTEGER NOT NULL DEFAULT 0,
+  value_pct DOUBLE PRECISION,
+  control_pct DOUBLE PRECISION,
+  delta_pct DOUBLE PRECISION,
+  ci_low DOUBLE PRECISION,
+  ci_high DOUBLE PRECISION,
+  win_rate DOUBLE PRECISION,
+  control_win_rate DOUBLE PRECISION,
+  verdict VARCHAR(24) NOT NULL DEFAULT 'insufficient',
+  pit_ok INTEGER NOT NULL DEFAULT 0,
+  insufficient INTEGER NOT NULL DEFAULT 0,
+  detail_json TEXT NOT NULL DEFAULT '{{}}',
+  algorithm VARCHAR(48) NOT NULL DEFAULT '',
+  computed_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+)
+"""))
+    conn.execute(text(
+        "CREATE UNIQUE INDEX IF NOT EXISTS ux_signal_governance_metric_key "
+        "ON signal_governance_metric(as_of_date, metric_kind, signal_kind, horizon, arm)"
+    ))
+    conn.execute(text(
+        "CREATE INDEX IF NOT EXISTS ix_signal_governance_metric_kind "
+        "ON signal_governance_metric(metric_kind, as_of_date DESC)"
+    ))
+
+
+def _m266_signal_shadow_run(conn: Connection) -> None:
+    """P2b：前向影子账（只登记、只结算，不影响生产权重）。
+
+    唯一键 (signal_id, horizon)：同一信号同一持有期只登记一次；
+    `param_version_id` 冻结了入账时的参数版本，事后不能借新版本改口径。
+    """
+    if not _has_table(conn, "signal_shadow_run"):
+        pk = "SERIAL PRIMARY KEY" if _dialect_is_pg(conn) else "INTEGER PRIMARY KEY AUTOINCREMENT"
+        conn.execute(text(f"""
+CREATE TABLE signal_shadow_run (
+  id {pk},
+  run_date VARCHAR(8) NOT NULL,
+  signal_kind VARCHAR(64) NOT NULL,
+  symbol VARCHAR(16) NOT NULL,
+  horizon INTEGER NOT NULL,
+  signal_id BIGINT,
+  param_version_id INTEGER,
+  cohort VARCHAR(24) NOT NULL DEFAULT 'verified',
+  status VARCHAR(16) NOT NULL DEFAULT 'pending',
+  gross_ret DOUBLE PRECISION,
+  exec_ret DOUBLE PRECISION,
+  win INTEGER,
+  eval_day VARCHAR(8),
+  eval_unknown_reason VARCHAR(64),
+  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  evaluated_at TIMESTAMP
+)
+"""))
+    conn.execute(text(
+        "CREATE UNIQUE INDEX IF NOT EXISTS ux_signal_shadow_signal_horizon "
+        "ON signal_shadow_run(signal_id, horizon)"
+    ))
+    conn.execute(text(
+        "CREATE INDEX IF NOT EXISTS ix_signal_shadow_status ON signal_shadow_run(status)"
+    ))
+    conn.execute(text(
+        "CREATE INDEX IF NOT EXISTS ix_signal_shadow_run_date ON signal_shadow_run(run_date)"
+    ))
+
+
+def _m267_signal_lifecycle(conn: Connection) -> None:
+    """P2b：信号生命周期当前态 + 只追加审批审计。
+
+    状态只能经「发起提案 → 审批」两步变更；事件表被库级触发器钉成 append-only，
+    因此审批人与时点不可事后改写。初始登记按 observe 落库，并写明「非审批授予」。
+    """
+    if not _has_table(conn, "signal_lifecycle_state"):
+        conn.execute(text("""
+CREATE TABLE signal_lifecycle_state (
+  subject_key VARCHAR(64) PRIMARY KEY,
+  state VARCHAR(16) NOT NULL DEFAULT 'observe',
+  since TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_by VARCHAR(64) NOT NULL DEFAULT '',
+  note TEXT NOT NULL DEFAULT ''
+)
+"""))
+    if not _has_table(conn, "signal_lifecycle_event"):
+        pk = "SERIAL PRIMARY KEY" if _dialect_is_pg(conn) else "INTEGER PRIMARY KEY AUTOINCREMENT"
+        conn.execute(text(f"""
+CREATE TABLE signal_lifecycle_event (
+  id {pk},
+  subject_key VARCHAR(64) NOT NULL,
+  event_type VARCHAR(16) NOT NULL,
+  from_state VARCHAR(16),
+  to_state VARCHAR(16),
+  proposal_id INTEGER,
+  reason TEXT NOT NULL DEFAULT '',
+  evidence_json TEXT NOT NULL DEFAULT '{{}}',
+  actor_id VARCHAR(64) NOT NULL DEFAULT '',
+  actor_role VARCHAR(32) NOT NULL DEFAULT '',
+  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+)
+"""))
+    conn.execute(text(
+        "CREATE INDEX IF NOT EXISTS ix_signal_lifecycle_event_subject "
+        "ON signal_lifecycle_event(subject_key, id DESC)"
+    ))
+    conn.execute(text(
+        "CREATE INDEX IF NOT EXISTS ix_signal_lifecycle_event_proposal "
+        "ON signal_lifecycle_event(proposal_id)"
+    ))
+    if _dialect_is_pg(conn):
+        conn.execute(text("""
+            CREATE OR REPLACE FUNCTION signal_lifecycle_event_immutable() RETURNS trigger AS $$
+            BEGIN
+              RAISE EXCEPTION 'signal_lifecycle_event is append-only';
+            END;
+            $$ LANGUAGE plpgsql
+        """))
+        conn.execute(text("DROP TRIGGER IF EXISTS trg_lifecycle_event_immutable ON signal_lifecycle_event"))
+        conn.execute(text(
+            "CREATE TRIGGER trg_lifecycle_event_immutable BEFORE UPDATE OR DELETE "
+            "ON signal_lifecycle_event FOR EACH STATEMENT EXECUTE FUNCTION signal_lifecycle_event_immutable()"
+        ))
+    else:
+        for op in ("UPDATE", "DELETE"):
+            conn.execute(text(
+                f"CREATE TRIGGER IF NOT EXISTS trg_lifecycle_event_{op} BEFORE {op} "
+                "ON signal_lifecycle_event BEGIN SELECT RAISE(ABORT, 'append-only'); END"
+            ))
+    # 初始登记：既有系统信号只标「观察」，不冒充审批后的正式状态。
+    for kind in ("resonance3", "gs_cross", "demon_pool", "ambush_candidate",
+                 "bdqk_confirm", "bdqk_suppress"):
+        conn.execute(text(
+            "INSERT INTO signal_lifecycle_state (subject_key, state, updated_by, note) "
+            "SELECT :k, 'observe', 'migration:267', "
+            "'初始登记：既有系统信号未走治理审批，仅观察；不自动授予正式状态' "
+            "WHERE NOT EXISTS (SELECT 1 FROM signal_lifecycle_state WHERE subject_key=:k)"
+        ), {"k": kind})
+        conn.execute(text(
+            "INSERT INTO signal_lifecycle_event "
+            "(subject_key, event_type, from_state, to_state, reason, actor_id, actor_role) "
+            "SELECT :k, 'seed', NULL, 'observe', '初始登记（非审批）', 'migration:267', 'system' "
+            "WHERE NOT EXISTS (SELECT 1 FROM signal_lifecycle_event "
+            "WHERE subject_key=:k AND event_type='seed')"
+        ), {"k": kind})
+
+
 def _m260_fact_observation_columns(conn: Connection) -> None:
     """行情/网关观测列（2026-12-12, P0b）。
 
@@ -8424,6 +8642,11 @@ MIGRATIONS: tuple[Migration, ...] = (
     # 同池基准增量快照(P2a): 同日同池等权配对 + 交易日聚类区间 + 成本/涨跌停口径。
     Migration(262, "signal_baseline_snapshot", _m262_signal_baseline_snapshot),
     Migration(263, "signal_candidate_pool", _m263_signal_candidate_pool),
+    # P2b 信号治理：参数版本冻结(264) / 观测指标(265) / 前向影子(266) / 生命周期审批(267)。
+    Migration(264, "signal_param_version", _m264_signal_param_version),
+    Migration(265, "signal_governance_metric", _m265_signal_governance_metric),
+    Migration(266, "signal_shadow_run", _m266_signal_shadow_run),
+    Migration(267, "signal_lifecycle", _m267_signal_lifecycle),
 )
 
 
