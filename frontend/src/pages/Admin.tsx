@@ -482,10 +482,16 @@ export default function AdminPage() {
       activeId={activeSection}
       onNav={setActiveSection}
       headerExtra={
-        <Button size="sm" variant="outline" className="h-8 shrink-0" onClick={refreshAll}>
-          <RefreshCw className="h-3.5 w-3.5" />
-          <span className="hidden sm:inline">刷新</span>
-        </Button>
+        <div className="flex items-center gap-2">
+          {/* P4a: 商业漏斗与成本看板(owner), 独立整页 */}
+          <Button size="sm" variant="outline" className="h-8 shrink-0" asChild>
+            <a href="/admin/commercial">商业漏斗</a>
+          </Button>
+          <Button size="sm" variant="outline" className="h-8 shrink-0" onClick={refreshAll}>
+            <RefreshCw className="h-3.5 w-3.5" />
+            <span className="hidden sm:inline">刷新</span>
+          </Button>
+        </div>
       }
     >
       {/* ── 邀请码管理(2026-09-19 内部使用模式) ── */}

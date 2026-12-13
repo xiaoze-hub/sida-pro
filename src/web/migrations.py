@@ -8279,6 +8279,215 @@ def _m260_fact_observation_columns(conn: Connection) -> None:
         ))
 
 
+def _p4a_pk(conn: Connection) -> str:
+    return "SERIAL PRIMARY KEY" if conn.dialect.name == "postgresql" else "INTEGER PRIMARY KEY AUTOINCREMENT"
+
+
+def _m275_growth_visit(conn: Connection) -> None:
+    """P4a：渠道匿名归因（第一触点）+ 账号**自愿**绑定。
+
+    - `anon_id` 由终端本地生成（随机 UUID），**不是**用户身份；一人多设备会得到多个 anon_id。
+    - `channel` 只记录第一触点（首访渠道），后续渠道不覆盖首触点，另存 `last_channel`。
+    - `user_id` 只有用户主动点「绑定本设备来源」才写入；绑定是单向的，不反向推断其他设备。
+    - `payment_status` 默认 `unknown`：站外购买（支付宝/WorkBuddy 兑换码）平台**看不到支付结果**，
+      禁止由「兑换成功」反推「已付款」。
+    """
+    if not _has_table(conn, "growth_visit"):
+        conn.execute(text(f"""
+CREATE TABLE growth_visit (
+  id {_p4a_pk(conn)},
+  anon_id VARCHAR(64) NOT NULL,
+  channel VARCHAR(32) NOT NULL DEFAULT 'unknown',
+  utm_source VARCHAR(64) DEFAULT '',
+  utm_medium VARCHAR(64) DEFAULT '',
+  utm_campaign VARCHAR(64) DEFAULT '',
+  ref_code VARCHAR(64) DEFAULT '',
+  landing_path VARCHAR(255) DEFAULT '',
+  surface VARCHAR(16) NOT NULL DEFAULT 'terminal',
+  first_seen TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  last_seen TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  visit_count INTEGER NOT NULL DEFAULT 1,
+  last_channel VARCHAR(32) DEFAULT '',
+  user_id VARCHAR(36),
+  bound_at TIMESTAMP,
+  payment_status VARCHAR(16) NOT NULL DEFAULT 'unknown',
+  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+)
+"""))
+    conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS ux_growth_visit_anon ON growth_visit(anon_id)"))
+    conn.execute(text("CREATE INDEX IF NOT EXISTS ix_growth_visit_channel ON growth_visit(channel, first_seen)"))
+    conn.execute(text("CREATE INDEX IF NOT EXISTS ix_growth_visit_user ON growth_visit(user_id, first_seen)"))
+
+
+def _m276_funnel_event(conn: Connection) -> None:
+    """P4a：漏斗事件（曝光 / 首次有效 / 回访 / 额度 / 购买入口 / 兑换续费）。
+
+    事件有两个来源，必须可区分（`source`）：
+      - `client`：终端主动上报（曝光、入口点击）；`server`：服务端在真实业务点落账（兑换成功等）；
+      - `derived`：刷新时从既有事实表（chat_messages / skill_usage / pro_applications /
+        pro_redeem_codes）推导出来的事实，`dedupe_key` 保证幂等。
+
+    `person_kind` 区分「账号」与「匿名设备」：**API Key 不是人**。未绑定账号的 Key 调用
+    只落 `person_kind='key'` 并被排除在人数分母之外，另在管理面单独显示「未绑定密钥调用」。
+    """
+    if not _has_table(conn, "funnel_event"):
+        conn.execute(text(f"""
+CREATE TABLE funnel_event (
+  id {_p4a_pk(conn)},
+  event_day DATE NOT NULL,
+  event VARCHAR(32) NOT NULL,
+  feature VARCHAR(48) NOT NULL DEFAULT '',
+  surface VARCHAR(16) NOT NULL DEFAULT 'terminal',
+  person_kind VARCHAR(8) NOT NULL DEFAULT 'anon',
+  person_key VARCHAR(96) NOT NULL,
+  user_id VARCHAR(36),
+  anon_id VARCHAR(64),
+  channel VARCHAR(32) NOT NULL DEFAULT 'unknown',
+  source VARCHAR(16) NOT NULL DEFAULT 'client',
+  dedupe_key VARCHAR(200) NOT NULL,
+  props_json TEXT NOT NULL DEFAULT '{{}}',
+  payment_status VARCHAR(16) NOT NULL DEFAULT 'unknown',
+  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+)
+"""))
+    conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS ux_funnel_event_dedupe ON funnel_event(dedupe_key)"))
+    conn.execute(text("CREATE INDEX IF NOT EXISTS ix_funnel_event_day_event ON funnel_event(event_day, event, surface)"))
+    conn.execute(text("CREATE INDEX IF NOT EXISTS ix_funnel_event_person ON funnel_event(person_key, event_day)"))
+
+
+def _m277_usage_cost_ledger(conn: Connection) -> None:
+    """P4a：成本账本（用户/渠道/功能/任务/模型/原因/结果/成本）。
+
+    由每日汇总从 `llm_usage`（终端）与 `skill_usage`（API/终端）派生，不重复采集 token。
+    `cost_cny IS NULL` = **未定价**（模型没有定价行），不是 0 元；`unpriced_calls` 记录其中
+    多少调用未定价，管理面必须显示「未定价用量」，禁止把未知成本折成 0 后算单位成本。
+    """
+    if not _has_table(conn, "usage_cost_ledger"):
+        conn.execute(text(f"""
+CREATE TABLE usage_cost_ledger (
+  id {_p4a_pk(conn)},
+  day DATE NOT NULL,
+  person_kind VARCHAR(8) NOT NULL DEFAULT 'anon',
+  person_key VARCHAR(96) NOT NULL,
+  user_id VARCHAR(36),
+  channel VARCHAR(32) NOT NULL DEFAULT 'unknown',
+  surface VARCHAR(16) NOT NULL DEFAULT 'terminal',
+  feature VARCHAR(48) NOT NULL DEFAULT '',
+  task VARCHAR(48) NOT NULL DEFAULT 'unknown',
+  reason VARCHAR(24) NOT NULL DEFAULT 'unknown',
+  model VARCHAR(80) NOT NULL DEFAULT 'unknown',
+  result VARCHAR(16) NOT NULL DEFAULT 'unknown',
+  calls INTEGER NOT NULL DEFAULT 0,
+  tokens_in INTEGER NOT NULL DEFAULT 0,
+  tokens_out INTEGER NOT NULL DEFAULT 0,
+  cost_cny DOUBLE PRECISION,
+  unpriced_calls INTEGER NOT NULL DEFAULT 0,
+  pricing_version VARCHAR(32) NOT NULL DEFAULT '',
+  dims_hash VARCHAR(64) NOT NULL,
+  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+)
+"""))
+    conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS ux_usage_cost_ledger_dims ON usage_cost_ledger(dims_hash)"))
+    conn.execute(text("CREATE INDEX IF NOT EXISTS ix_usage_cost_ledger_day ON usage_cost_ledger(day, surface)"))
+    conn.execute(text("CREATE INDEX IF NOT EXISTS ix_usage_cost_ledger_user ON usage_cost_ledger(user_id, day)"))
+
+
+def _m278_model_price(conn: Connection) -> None:
+    """P4a：模型单价（每百万 token，CNY）。空表 = 全部未定价，这是合法初始状态。"""
+    if not _has_table(conn, "model_price"):
+        conn.execute(text(f"""
+CREATE TABLE model_price (
+  id {_p4a_pk(conn)},
+  model_pattern VARCHAR(100) NOT NULL,
+  input_per_mtok DOUBLE PRECISION,
+  output_per_mtok DOUBLE PRECISION,
+  currency VARCHAR(8) NOT NULL DEFAULT 'CNY',
+  is_active BOOLEAN NOT NULL DEFAULT TRUE,
+  note VARCHAR(255) DEFAULT '',
+  updated_by VARCHAR(64) DEFAULT '',
+  updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+)
+"""))
+    conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS ux_model_price_pattern ON model_price(model_pattern)"))
+
+
+def _m279_plan_catalog(conn: Connection) -> None:
+    """P4a：套餐目录（价格可空 = 未定价）。不预置任何价格，避免编造收费。"""
+    if not _has_table(conn, "plan_catalog"):
+        conn.execute(text(f"""
+CREATE TABLE plan_catalog (
+  id {_p4a_pk(conn)},
+  plan_code VARCHAR(24) NOT NULL,
+  name VARCHAR(64) NOT NULL,
+  tier VARCHAR(16) NOT NULL DEFAULT 'member',
+  period_days INTEGER NOT NULL DEFAULT 30,
+  price_cny DOUBLE PRECISION,
+  currency VARCHAR(8) NOT NULL DEFAULT 'CNY',
+  quota_daily_calls INTEGER,
+  quota_daily_tokens INTEGER,
+  active BOOLEAN NOT NULL DEFAULT TRUE,
+  note VARCHAR(255) DEFAULT '',
+  updated_by VARCHAR(64) DEFAULT '',
+  updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+)
+"""))
+    conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS ux_plan_catalog_code ON plan_catalog(plan_code)"))
+
+
+def _m280_intent_value_assignment(conn: Connection) -> None:
+    """P4a：主力意图价值实验分组（确定性哈希，同一设备/账号稳定）。
+
+    `variant='control'` 的终端隐藏「口诀解释 + 咨询 AI」这层附加叙述，**原始主力意图数值照常展示**。
+    实验只影响解释层，不影响数据与交易决策；分组是观测标签，不改变任何信号。
+    """
+    if not _has_table(conn, "intent_value_assignment"):
+        conn.execute(text(f"""
+CREATE TABLE intent_value_assignment (
+  id {_p4a_pk(conn)},
+  experiment VARCHAR(48) NOT NULL,
+  variant VARCHAR(16) NOT NULL,
+  person_kind VARCHAR(8) NOT NULL DEFAULT 'anon',
+  person_key VARCHAR(96) NOT NULL,
+  user_id VARCHAR(36),
+  anon_id VARCHAR(64),
+  assigned_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  assignment_hash VARCHAR(64) NOT NULL
+)
+"""))
+    conn.execute(text(
+        "CREATE UNIQUE INDEX IF NOT EXISTS ux_intent_value_person "
+        "ON intent_value_assignment(experiment, person_key)"
+    ))
+    conn.execute(text(
+        "CREATE INDEX IF NOT EXISTS ix_intent_value_variant "
+        "ON intent_value_assignment(experiment, variant, assigned_at)"
+    ))
+
+
+def _m281_commercial_metrics_daily(conn: Connection) -> None:
+    """P4a：八项 KPI 日快照（含分子/分母/证据档，不足即 `insufficient`，不补 0）。"""
+    if not _has_table(conn, "commercial_metrics_daily"):
+        conn.execute(text(f"""
+CREATE TABLE commercial_metrics_daily (
+  id {_p4a_pk(conn)},
+  day DATE NOT NULL,
+  surface VARCHAR(16) NOT NULL DEFAULT 'all',
+  kpi_code VARCHAR(32) NOT NULL,
+  numerator DOUBLE PRECISION,
+  denominator DOUBLE PRECISION,
+  value DOUBLE PRECISION,
+  status VARCHAR(16) NOT NULL DEFAULT 'no_data',
+  evidence_json TEXT NOT NULL DEFAULT '{{}}',
+  algorithm VARCHAR(48) NOT NULL DEFAULT 'commercial_funnel/v1',
+  computed_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+)
+"""))
+    conn.execute(text(
+        "CREATE UNIQUE INDEX IF NOT EXISTS ux_commercial_metrics_daily "
+        "ON commercial_metrics_daily(day, surface, kpi_code)"
+    ))
+
+
 def _m259_pro_redeem_codes(conn: Connection) -> None:
     """Pro 兑换码（2026-12-11）。
 
@@ -8909,6 +9118,15 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(272, "behavior_lab_run", _m272_behavior_lab_run),
     Migration(273, "behavior_lab_finding", _m273_behavior_lab_finding),
     Migration(274, "behavior_lab_reminder", _m274_behavior_lab_reminder),
+    # P4a 商业漏斗与成本：渠道匿名归因(275) / 漏斗事件(276) / 成本账本(277) /
+    # 模型单价(278) / 套餐目录(279) / 主力意图价值实验分组(280) / 八项 KPI 日快照(281)。
+    Migration(275, "growth_visit", _m275_growth_visit),
+    Migration(276, "funnel_event", _m276_funnel_event),
+    Migration(277, "usage_cost_ledger", _m277_usage_cost_ledger),
+    Migration(278, "model_price", _m278_model_price),
+    Migration(279, "plan_catalog", _m279_plan_catalog),
+    Migration(280, "intent_value_assignment", _m280_intent_value_assignment),
+    Migration(281, "commercial_metrics_daily", _m281_commercial_metrics_daily),
 )
 
 

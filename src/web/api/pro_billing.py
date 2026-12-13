@@ -558,6 +558,21 @@ def redeem_pro_code(
     from src.core import pro_redeem
 
     out = pro_redeem.redeem(db, body.code, user)
+    # P4a 商业漏斗：兑换/续费是服务端确切知道的事实，直接落一条事件（不推断付款）。
+    try:
+        from src.core import commercial_funnel as cf
+        from src.db.session import get_write_engine
+
+        cf.record_flow_event(
+            get_write_engine(),
+            event=("renew" if out.get("was_pro") else "redeem"),
+            user_id=user.id,
+            feature="pro",
+            dedupe_key=f"server:redeem:pro:code:{out['code']}",
+            props={"days": out.get("days"), "channel": out.get("channel") or ""},
+        )
+    except Exception:  # noqa: BLE001 - 归因失败不能影响兑换本身
+        pass
     try:
         from src.web.api.audit import log_audit
 

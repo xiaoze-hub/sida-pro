@@ -17,6 +17,7 @@ import { currentIdentity, scopedKey, useApiQuery, useIdentityScope } from '@/hoo
 import NotifyChannelsSection from '@/components/profile/NotifyChannelsSection'
 import SessionDevicesSection from '@/components/profile/SessionDevicesSection'
 import DataPrivacySection from '@/components/profile/DataPrivacySection'
+import ChannelBindingSection from '@/components/profile/ChannelBindingSection'
 import LearningReferenceSection from '@/components/profile/LearningReferenceSection'
 import { useI18n } from '@/hooks/useI18n'
 
@@ -550,6 +551,7 @@ export function Profile() {
 
         </SectionPanel>
         <SectionPanel id="privacy">        {/* ④½ 数据与隐私(2026-10-23): 导出/注销此前有后端无前端 */}
+        <ChannelBindingSection />
         <section className="analysis-section">
           <DataPrivacySection key={identity} username={profile?.username} />
         </section>

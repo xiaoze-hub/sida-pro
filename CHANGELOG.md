@@ -1,5 +1,38 @@
 ## [未发布]
 
+### feat-商业漏斗与成本 P4a：渠道匿名归因、转化漏斗、成本账本与八项 KPI（2026-12-13）
+
+- 新增迁移 275–281（7 张表）：`growth_visit`（首访渠道 + 账号**自愿**绑定，绑定前的匿名历史不
+  改写、按账号合并计数）、`funnel_event`（曝光/首次有效/回访/额度/购买入口/兑换/续费，客户端
+  与派生事实分源、同日同人去重）、`usage_cost_ledger`（用户/渠道/功能/任务/原因/模型/结果/成本，
+  未定价用量单独计数）、`model_price`、`plan_catalog`、`intent_value_assignment`、
+  `commercial_metrics_daily`。
+- **API 与终端分开**：`surface=api|terminal|all` 显式选择，不悄悄混算；**Key 不等于人**：未绑定
+  账号的密钥调用只计次数（`person_kind='key'`），不进人数分母，管理面单列「未绑定密钥调用」。
+- **付费不可见标未知**：站外（支付宝/WorkBuddy）只卖兑换码，不读取也不推断支付结果；
+  `payment_status` 默认 `unknown`，套餐收入/毛利恒为 `unknown`，由兑换成功反推「已付款」被禁止；
+  定价留空 = 未定价，成本 `NULL` + `unpriced_calls>0`，单位有效成本标 `partial/unknown` 而非 0。
+- **主力意图价值实验**：`/api/telemetry/experiment` 确定性哈希 50/50 分组；对照组仅隐藏解释层
+  （口诀 + 咨询 AI 入口），原始主力意图数值照常展示，信号与数据零改动；`DarkFlowCard` 真接到
+  分组并如实标注「对照组」，样本 <30/组只显示人数不比较转化率。
+- 数据/口径：成本账本由既有 `llm_usage`/`skill_usage` 汇总（不重复采集 token）；漏斗首次有效
+  与额度由 `chat_messages`/`skill_usage`(2xx+ok / 429)、购买入口由 `pro_applications`、兑换由
+  `pro_redeem_codes` 派生（幂等），回访由 `growth_visit.visit_count>=2` 派生；八项 KPI
+  （证据完整/按时/可验证/失效延迟/样本外增量/行为改善/留存/单位有效成本）每项带分子分母与状态，
+  分母为 0 或证据不达标一律 `insufficient/no_data`，不补 0。
+- 入口：匿名遥测 `POST /api/telemetry/{visit,events,experiment,bind}`（前三项免 CSRF 并写明原因，
+  `bind` 仍需 CSRF/Bearer）；管理面 `GET/PUT /api/admin/commercial/*`（`require_owner` + 中间件
+  `manage_settings` 双保险）；前端新增 owner 页 `/admin/commercial`（八项 KPI/漏斗/账本/套餐/
+  实验/定价维护），个人中心「数据与隐私」新增**可选**绑定按钮；每日 19:00
+  `commercial-funnel-daily` 汇总（注册在 `leader_services.py`，失败不抛，可手动重建）。
+- 验证：`tests/test_commercial_funnel.py` 16 项（迁移幂等、首触点不覆盖、自愿绑定排他、
+  客户端事件白名单与敏感键擦除、Key 不计人、未定价成本、样本不足不出数、member/匿名 403/401、
+  owner 200、refresh 幂等）全绿；隔离 PG 16（本地临时实例）实跑迁移 275–281、事务内 DDL 回滚后
+  7 表全消失、重跑幂等、核心 `refresh` 真跑通；`test_pro_redeem`/`test_pro_application_flow`/
+  CSRF/管理面前缀等 68 项通过；迁移连续性三处钉子同步到 281；`tsc`/`pnpm build`/`ui:check` 8 项
+  与新增 vitest 5 项通过。未验项：生产真实流量下的漏斗/成本数字尚未积累（机制上线后才开始长），
+  `/admin/commercial` 的生产登录态截图与手机端真机走查待发布卡执行（本卡只做本地构建与规则门禁）。
+
 ### chore-v0.11.79 发布元数据（2026-12-13）
 
 同步 VERSION 与中英文 README 徽章。P3 整合个人行为实验室、决策时光机及实时 K 线兼容修复。

@@ -869,6 +869,20 @@ app.include_router(
     tags=["admin-free-tier"],
     dependencies=protected,
 )
+# 商业漏斗与成本(P4a, 2026-12-13):
+# ① /api/telemetry/* 匿名遥测 —— 落地页首访也要能归因, 故不加 protected;
+#    只接受受控事件词表, 登录态由服务端解析, 不信任客户端自称账号。
+# ② /api/admin/commercial/* owner-only —— 端点内 require_owner + 中间件
+#    /api/admin → manage_settings 双保险。
+from src.web.api import commercial as commercial_api
+
+app.include_router(commercial_api.router, prefix="/api", tags=["commercial-telemetry"])
+app.include_router(
+    commercial_api.admin_router,
+    prefix="/api",
+    tags=["commercial-admin"],
+    dependencies=protected,
+)
 # 决策合成(2026-09-08 方向2): 三信号 → 动手/看看/别碰 + 一行理由
 app.include_router(
     decision.router,

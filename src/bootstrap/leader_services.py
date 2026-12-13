@@ -1503,6 +1503,18 @@ def _register_all(app=None) -> None:
     except Exception as e:
         logger.error(f"同池基准增量 cron 注册失败: {e}")
 
+    # 商业漏斗与成本(P4a, 2026-12-13): 每日 19:00 汇总派生事件/成本账本/八项 KPI。
+    # 只写本卡新表, 幂等; 失败不抛, 管理面仍可手动 POST /api/admin/commercial/refresh。
+    try:
+        from src.core.commercial_funnel import register_cron as _register_commercial
+
+        if _register_commercial(rt.scheduler.scheduler):
+            logger.info("商业漏斗日汇总 cron 已注册 (每日 19:00)")
+        else:
+            logger.warning("商业漏斗 cron 注册未生效(调度器不可用)")
+    except Exception as e:
+        logger.error(f"商业漏斗 cron 注册失败: {e}")
+
     # GDPR 用户数据物理清除(P3, 2026-09-18): 每日 03:20 清除软删除满 30 天的账号
     try:
         from src.web.api.user_data import purge_expired_deletions
