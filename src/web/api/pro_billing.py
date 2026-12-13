@@ -297,10 +297,39 @@ def list_tiers(db: Session = Depends(get_db)) -> dict:
 
     from src.web.api.skills_gateway import PRO_CONTACT_WECHAT
 
+    # P4b(2026-12-13): 能力分层（查询/持续跟踪/个人复盘/决策与资金/API）。
+    # 只给**声明档位 + 兼容标记**，不含价格；可用性按「我的能力」API 现算。
+    try:
+        from src.core import capability_tiers as ct
+
+        cap_rows = [
+            {
+                "code": row["code"],
+                "name": row["name"],
+                "group": row["group"],
+                "kind": row["kind"],
+                "tier": row["tier"],
+                "free_allowance": row["free_allowance"],
+                # 声明 Pro、但 member 当前仍长期开放 = 兼容存量（试用不算，页面如实标注）
+                "legacy_compat": row["tier"] == "pro" and row["effective"]["member"]["source"]
+                in ("legacy_compat", "legacy_quota"),
+            }
+            for row in ct.matrix(db)
+        ]
+        cap_groups = [g for g in ct.GROUP_ORDER if any(c["group"] == g for c in cap_rows)]
+    except Exception:  # noqa: BLE001 —— 目录读不到就如实缺省，不编能力清单
+        cap_rows, cap_groups = [], []
+
     return {
         "tiers": rows,
         "member_limits": limits,
         "billing_enabled": False,
+        "capabilities": cap_rows,
+        "capability_groups": cap_groups,
+        "capabilities_note": (
+            "免费层是只读查询；Pro 含持续跟踪、个人复盘与高阶 API。"
+            "标「兼容存量」的能力当前对免费账号仍开放，收紧需管理员显式调整。"
+        ),
         "pro_contact": {
             "wechat": PRO_CONTACT_WECHAT,
             "purchase_note": (

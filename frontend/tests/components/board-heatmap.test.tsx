@@ -130,7 +130,8 @@ describe('BoardHeatmap 板块热力图', () => {
       await screen.findByRole('button', { name: '平盘 2' })
       const surface = () => mocks.setOption.mock.calls.filter(([, full]) => full).at(-1)?.[0]
         .series[0].levels[1].upperLabel.backgroundColor
-      expect(lastTreemapData().map(group => group.name)).toEqual(['平盘 · 2', '缺行情 · 1'])
+      // ECharts 选项是在数据就绪后的下一帧提交，直接断言会与渲染赛跑（CI 分片下偶发空数组）。
+      await waitFor(() => expect(lastTreemapData().map(group => group.name)).toEqual(['平盘 · 2', '缺行情 · 1']))
       expect(surface()).toBe('hsl(225, 35%, 97%)')
       root.style.setProperty('--s2', '226 20% 18%')
       await waitFor(() => expect(surface()).toBe('hsl(226, 20%, 18%)'))
