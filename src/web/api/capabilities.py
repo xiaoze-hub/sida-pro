@@ -99,4 +99,6 @@ def put_capabilities(
         "config": cfg,
         "capabilities": ct.matrix(db),
         "gaps": ct.gap_report(db),
+        "groups": list(ct.GROUP_ORDER),
+        "note": "覆盖已保存；清空即回到目录声明口径（兼容存量默认行为）。",
     }
