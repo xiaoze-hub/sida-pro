@@ -18,8 +18,8 @@ function GroupList({ row, otherItems }: { row: TierRow; otherItems: Set<string> 
   </div>)}</div>
 }
 
-/** 能力分层：免费=只读查询；Pro=持续跟踪/个人复盘/决策与高阶 API。
- *  兼容存量项（声明 Pro 但当前对免费账号仍开放）如实标注，不假装已收紧。 */
+// 能力分层：免费=只读查询；Pro=持续跟踪/个人复盘/决策与高阶 API。
+// 兼容存量项（声明 Pro 但当前对免费账号仍开放）如实标注，不假装已收紧。
 function CapabilityList({ caps, groups, mine }: { caps: CapabilityRow[]; groups: string[]; mine: CapabilitiesMe | null }) {
   return <div className="space-y-6">{groups.map(group => <div key={group}>
     <h3 className="text-[14px] font-semibold">{group}</h3>
