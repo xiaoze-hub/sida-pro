@@ -134,7 +134,7 @@ export function CapabilityTierSection() {
       </div>
 
       <div>
-        <p className="text-[14px] font-medium">不可改档（商业权限）</p>
+        <p className="text-[14px] font-medium">目录锁定、不可运行时改档（含全部商业权限）</p>
         <div className="mt-2 flex flex-wrap gap-2">{locked.map(row => <StatusChip key={row.code} tone="neutral">{row.name} · {row.tier === 'pro' ? 'Pro' : '免费'}</StatusChip>)}</div>
       </div>
       <p className="text-[12px] leading-6 text-muted-foreground">{data.note}</p>
