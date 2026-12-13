@@ -1,5 +1,17 @@
 ## [未发布]
 
+### release-v0.11.80（2026-12-13 P4a 商业漏斗与成本）
+
+- 增长：匿名首访归因（首触渠道不被覆盖、last_channel 单独更新）、设备自愿绑定一次、
+  漏斗六级（首访→首次有效→额度→购买入口→兑换→回流），客户端事件白名单 + 三层 PII 拦截。
+- 成本：`usage_cost_ledger` 按人/键分账，未定价模型标 `cost_cny=NULL` + `unpriced_calls`，
+  总成本与单位有效成本在存在未定价用量时如实标 partial，不把未知当 0。
+- 八项 KPI 一律带分子/分母/状态：空库或样本不足返回 `null` + `insufficient/no_data`，页面显示「样本不足」。
+- 套餐经济性**不推算收入**：无支付对账 → 收入与毛利恒 `unknown`（兑换成功 ≠ 已付款）。
+- 迁移 275–281；交易日/每日 18:55 在 leader 注册路径刷新；管理面 owner 可读、member 403、匿名 401。
+- 主线复核：自带 16 条 + 主线 5 条反例（身份键、值级 PII、空库 KPI、收入不可推算、未定价成本为 null）
+  合计 21 passed，前端 telemetry 5 + ui:check 8/8 + build 通过；修掉 props 明文 IP/UA 落库一处。
+
 ### fix-商业漏斗：客户端 props 里的 IP/UA 等身份信息一律不落库（2026-12-13）
 
 - 主线复核抓到的反例：客户端在事件 `props` 里带 `ip` / `client_ip` / `remote_addr` / `user_agent`，
