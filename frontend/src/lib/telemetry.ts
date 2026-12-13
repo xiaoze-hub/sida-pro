@@ -218,8 +218,11 @@ export async function getIntentVariant(): Promise<IntentVariant | null> {
       body: JSON.stringify({ anon_id: getAnonId(), experiment: 'main_intent_value_v1' }),
     })
     if (!res.ok) return null
-    const json = (await res.json()) as { variant?: string }
-    return json?.variant === 'control' ? 'control' : json?.variant === 'exposed' ? 'exposed' : null
+    // 响应是统一信封 { code, success, data: { variant } }：读顶层 variant 恒为 undefined，
+    // 结果所有人都会被当成「分组未知」并按 exposed 渲染，对照组照样看到解释层 —— 实验形同虚设。
+    const json = (await res.json()) as { data?: { variant?: string }; variant?: string }
+    const variant = json?.data?.variant ?? json?.variant
+    return variant === 'control' ? 'control' : variant === 'exposed' ? 'exposed' : null
   } catch {
     return null
   }
@@ -227,17 +230,32 @@ export async function getIntentVariant(): Promise<IntentVariant | null> {
 
 /** 用户主动绑定本设备渠道来源（个人中心按钮）。失败返回结构化原因，不抛。 */
 export async function bindDevice(): Promise<{ ok: boolean; reason?: string; message?: string }> {
+  // 手动点按钮的请求必须有上限：无超时时网络一慢，按钮就永远停在「绑定中…」，
+  // 用户既看不到成功也看不到失败，只能刷新页面重来。
+  const ctrl = typeof AbortController === 'function' ? new AbortController() : null
+  const timer = ctrl ? setTimeout(() => ctrl.abort(), 12000) : undefined
   try {
     const res = await fetch('/api/telemetry/bind', {
       method: 'POST',
       credentials: 'include',
+      signal: ctrl ? ctrl.signal : undefined,
       headers: { 'Content-Type': 'application/json', ...authHeader() },
       body: JSON.stringify({ anon_id: getAnonId() }),
     })
-    const json = (await res.json().catch(() => ({}))) as Record<string, unknown>
-    if (res.ok && json?.ok) return { ok: true }
-    return { ok: false, message: String(json?.detail || json?.message || '绑定失败') }
-  } catch {
-    return { ok: false, message: '网络异常，稍后再试' }
+    const json = (await res.json().catch(() => ({}))) as {
+      ok?: boolean
+      data?: { ok?: boolean }
+      message?: string
+    }
+    // 同 getIntentVariant：成功标志在信封的 data 里，读顶层 json.ok 会把成功当失败，
+    // 用户点了按钮却看不到「已绑定」，会反复点。
+    const ok = json?.data?.ok ?? json?.ok
+    if (res.ok && ok) return { ok: true }
+    return { ok: false, message: String(json?.message || '绑定失败') }
+  } catch (err) {
+    const aborted = err instanceof Error && err.name === 'AbortError'
+    return { ok: false, message: aborted ? '绑定超时，请稍后再试' : '网络异常，稍后再试' }
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
   }
 }
