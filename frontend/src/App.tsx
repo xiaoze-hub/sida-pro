@@ -88,6 +88,8 @@ const FactorICPage = lazyWithRetry(() => import('@/pages/FactorIC'), 'factor-ic-
 const LandingPage = lazyWithRetry(() => import('@/pages/Landing'), 'landing-page')
 // Admin 管理后台(2026-09-16): owner 专属 — 用户/Key/用量/Pro 审核
 const AdminPage = lazyWithRetry(() => import('@/pages/Admin'), 'admin-page')
+// 商业漏斗与成本(P4a, 2026-12-13): owner 专属 — 渠道归因/漏斗/成本/八项 KPI
+const CommercialFunnelPage = lazyWithRetry(() => import('@/pages/CommercialFunnel'), 'commercial-funnel-page')
 import LogsModal from '@sida/biz-ui/components/logs-modal'
 import NotificationBell from '@sida/biz-ui/components/notification-bell'
 import ChatWidget from '@/components/ChatWidget'
@@ -102,6 +104,8 @@ import { pushAlert } from '@sida/biz-ui/lib/alert-bus'
 import { CapabilityPill } from '@/components/DataCapabilities'
 import { getJwtRole, isDemoUser, isGuestUser } from '@/lib/jwt'
 import { normalizeType } from '@/lib/workbench-tabs'
+// P4a 商业漏斗: 匿名首访归因 + 页面曝光（不记内容/不绑账号，失败静默）。
+import { featureOfPath, trackEvent, trackVisit } from '@/lib/telemetry'
 import { isNavItemActive } from '@/lib/nav-active'
 // P0 共享导航元数据(2026-11-07): 桌面侧栏 / 移动底栏+更多 / 命令面板 / 页签标题 / 老 URL
 // 全部从同一份表派生 —— 不再在 App.tsx 手写 navItems/分组/可见性/override 清单。
@@ -226,6 +230,15 @@ function App() {
   const { mode, setMode, theme, toggleTheme } = useTheme()
   const { t } = useI18n()
   const location = useLocation()
+  // P4a 遥测：每次会话首访归因 + 路由级曝光（同一人同一天后端去重）。
+  useEffect(() => {
+    trackVisit(location.pathname)
+    // 只在挂载时归因一次；路由切换不重复计访问
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+  useEffect(() => {
+    trackEvent('exposure', featureOfPath(location.pathname))
+  }, [location.pathname])
   // 身份生命周期(2026-11-08): 跨标签页换号/登出时壳层也要跟着重算 —— `useMyPermissions(getToken())`
   // 与 `getJwtRole()` 都是在本层求值的; 只在 RequireAuth 里订阅的话, 重建出来的侧栏/导航仍带着
   // 上一个账号的权限集。同一账号换发 token 时 userId 不变, 页签与页面状态不受影响。
@@ -760,6 +773,8 @@ function App() {
               <Route path="/etf-watch" element={<EtfWatchPage />} />
               {/* Admin 管理后台(2026-09-16): PermGuard(manage_users) + 后端 require_owner 双重 */}
               <Route path="/admin" element={<PermGuard perm="manage_users" myPerms={myPerms}><AdminPage /></PermGuard>} />
+              {/* 商业漏斗与成本(P4a): owner-only 看板, 与 /admin 同一权限点 */}
+              <Route path="/admin/commercial" element={<PermGuard perm="manage_users" myPerms={myPerms}><CommercialFunnelPage /></PermGuard>} />
               {/* 安全审计 2026-09-15: /analysis 详情页原本无权限守卫, 补 PermGuard */}
               <Route path="/analysis/:symbol/:date" element={<PermGuard perm="view_reports" myPerms={myPerms}><AnalysisDetailPage /></PermGuard>} />
               {/* 老 URL 兼容(§4.3 收纳 / 个股工作台三合一): 静态别名由 LEGACY_ALIASES 生成,

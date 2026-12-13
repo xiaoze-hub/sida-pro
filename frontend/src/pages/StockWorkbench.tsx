@@ -39,6 +39,8 @@ import {
 import { reportViewOnce } from '@/lib/copilot/viewstate'
 import { safePrice } from '@/lib/format'
 import { useBackTarget, type NavBackState } from '@/lib/nav-back'
+// P4a 商业漏斗: K 线真出数才算首次有效, 并上报行情时滞样本(只发数字)。
+import { trackEvent, trackFirstEffective } from '@/lib/telemetry'
 // v2.1 §12: 事件图标的数据源健康裁决(不可用 → K线上灰显, 悬停标"数据源不可用")
 import { useSourceHealth } from '@/hooks/useSourceHealth'
 import { useStockNames } from '@/hooks/useStockNames'
@@ -480,6 +482,18 @@ export default function StockWorkbench() {
   useEffect(() => {
     setRangeStats(null)
   }, [symbol, type, MARKET, periodFromUrl])
+  /**
+   * P4a 商业漏斗：K 线真出数（`rangeStats` 非空）才算「首次有效」与行情时滞样本。
+   * 时滞 = 现在 − 区间末根 K 线日期（秒），只上报数字，不带证券代码/价格。
+   */
+  useEffect(() => {
+    if (type !== 'stock' || !rangeStats?.to) return
+    const last = new Date(`${rangeStats.to}T00:00:00+08:00`).getTime()
+    if (!Number.isFinite(last)) return
+    const lagS = Math.max(0, Math.round((Date.now() - last) / 1000))
+    trackEvent('exposure', 'chart', { lag_s: lagS })
+    trackFirstEffective('chart', { lag_s: lagS })
+  }, [type, rangeStats?.to])
   /**
    * 发布「当前这张图」给参谋（`lib/copilot/chart-context` 仓库）。
    *

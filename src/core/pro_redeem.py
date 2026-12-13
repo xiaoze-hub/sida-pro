@@ -133,6 +133,10 @@ def redeem(db: Session, raw_code: str, user: User) -> dict[str, Any]:
     if days <= 0:  # pragma: no cover - 建码时已拦
         raise HTTPException(400, "兑换码有效天数异常，请联系客服")
 
+    # P4a 商业漏斗：兑换前是否已是 Pro/owner —— 只用于区分「兑换」与「续费」事实，
+    # **不**推断支付结果（站外渠道是否真付款，平台看不到）。
+    was_pro = (user.role or "").strip().lower() in ("owner", "pro")
+
     now = db_now_naive()
     # 续费叠加：从当前最晚到期时间往后加，不吞掉剩余时长
     base = now
@@ -171,6 +175,7 @@ def redeem(db: Session, raw_code: str, user: User) -> dict[str, Any]:
         "role": user.role,
         "keys_upgraded": len(existing),
         "daily_limit": conn_limit,
+        "was_pro": was_pro,
     }
 
 

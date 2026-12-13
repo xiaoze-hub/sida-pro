@@ -581,6 +581,13 @@ CSRF_EXEMPT_PREFIXES = (
     # 2026-09-24 修: POST /api/guest-key 是「游客自动领 key」端点, 同上无凭证前调用,
     # 复用 _check_key_register_rate IP 限流防刷。
     "/api/guest-key",
+    # P4a(2026-12-13) 匿名漏斗遥测: 首访归因发生在**登录之前**(落地页), 此时没有 csrf cookie;
+    # 不放行 ⇒ 所有首访上报恒 403「CSRF token 缺失」, 渠道漏斗从第一格就是空的。
+    # 安全性: 三个端点只写匿名设备台账, 不读任何用户数据, 也不改账号归属(服务端每日去重);
+    # /api/telemetry/bind **不在此列** —— 它改账号归属, 仍须 CSRF/Bearer。
+    "/api/telemetry/visit",
+    "/api/telemetry/events",
+    "/api/telemetry/experiment",
 )
 
 
