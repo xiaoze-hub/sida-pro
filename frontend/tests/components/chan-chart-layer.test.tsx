@@ -658,7 +658,8 @@ describe('KlineChart 缠论分型图层', () => {
     fireEvent.click(screen.getByTestId('chan-retry'))
     await waitFor(() => expect(chanLegendPhase()).toBe('ready'), { timeout: 5000 })
     expect(calls).toBe(2)
-    expect(chanMarkers()).toHaveLength(2)
+    // 标记在图例就绪后的下一帧才落到图表上；CI 分片偶发同帧读到空数组。
+    await waitFor(() => expect(chanMarkers()).toHaveLength(2), { timeout: 5000 })
   })
 
   it('409: 界面上给出"重读图表"动作, 点击才重取主数据并跟随新摘要再请求(不自动无限重试)', async () => {
@@ -696,7 +697,8 @@ describe('KlineChart 缠论分型图层', () => {
     const urls = H.calls.filter((u) => u.includes('/chan-structure'))
     expect(urls).toHaveLength(2)
     expect(urls[1]).toContain(`snapshot=${DIGEST_A}`) // 跟着重新取到的摘要再请求
-    expect(chanMarkers()).toHaveLength(2)
+    // 标记在图例就绪后的下一帧才落到图表上；CI 分片偶发同帧读到空数组。
+    await waitFor(() => expect(chanMarkers()).toHaveLength(2), { timeout: 5000 })
   })
 
   it('非法日历日期(2026-02-30)不归一到 03-02: 分型脏行丢弃, 绝不画到别的柱子上', async () => {
@@ -726,7 +728,7 @@ describe('KlineChart 缠论分型图层', () => {
 
     const legend = screen.getByTestId('chan-legend')
     expect(legend.textContent).toContain('脏行 1 个已丢弃')
-    expect(chanMarkers().map((m) => m.chanDay)).toEqual(['2026-03-05'])
+    await waitFor(() => expect(chanMarkers().map((m) => m.chanDay)).toEqual(['2026-03-05']), { timeout: 5000 })
     expect(chanMarkers().some((m) => m.chanDay === '2026-03-02')).toBe(false)
   })
 
@@ -777,7 +779,8 @@ describe('KlineChart 缠论分型图层', () => {
     fireEvent.click(toggle)
     await waitFor(() => expect(chanLegendPhase()).toBe('ready'), { timeout: 5000 })
     expect(calls).toBe(3)
-    expect(chanMarkers()).toHaveLength(2)
+    // 标记在图例就绪后的下一帧才落到图表上；CI 分片偶发同帧读到空数组。
+    await waitFor(() => expect(chanMarkers()).toHaveLength(2), { timeout: 5000 })
   })
 })
 
