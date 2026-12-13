@@ -1,5 +1,17 @@
 ## [未发布]
 
+### fix-商业漏斗：客户端 props 里的 IP/UA 等身份信息一律不落库（2026-12-13）
+
+- 主线复核抓到的反例：客户端在事件 `props` 里带 `ip` / `client_ip` / `remote_addr` / `user_agent`，
+  `_clean_props` 只按键名子串拦 `token|phone|email...`，**这四类键名一个都没命中**，
+  原始 IP 与 UA 被原样写进 `funnel_event.props`。模块自己声明的是「匿名归因、不存明文 IP」。
+- 改为三层拦截：①子串命中（凭证/联系方式/证件/支付/社交身份/地址/设备号）；
+  ②**精确键名**（`ip`/`ua`/`qq`/`gps`/`lat`/`lon`/`referer`/`client_ip`/`remote_addr`/`user_agent`/
+  `x_forwarded_for` 等，短键名用子串会误伤 `description`、`relate` 这类正常字段）；
+  ③**值级兜底**：键名正常但值里出现 IPv4、邮箱、大陆手机号，同样整条丢弃。
+- 回归：新增 `tests/test_commercial_props_privacy.py` 5 条（四类身份键、值级 PII、空库 KPI 全 null、
+  套餐收入恒 unknown、未定价模型成本为 null 而非 0），与既有 16 条合计 21 passed；前端 5 + ui:check 8/8 + build 通过。
+
 ### feat-商业漏斗与成本 P4a：渠道匿名归因、转化漏斗、成本账本与八项 KPI（2026-12-13）
 
 - 新增迁移 275–281（7 张表）：`growth_visit`（首访渠道 + 账号**自愿**绑定，绑定前的匿名历史不

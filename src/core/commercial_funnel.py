@@ -108,9 +108,27 @@ KPI_DEFS: tuple[dict[str, str], ...] = (
 
 _ANON_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 _SLUG_RE = re.compile(r"[^a-z0-9_.:\-]+")
-_PRIVATE_KEY_RE = re.compile(r"(token|secret|password|passwd|phone|mobile|email|id_card|身份证|手机)", re.I)
+_PRIVATE_KEY_RE = re.compile(
+    # 子串命中即丢弃：凭证、联系方式、证件、支付、社交身份、地址
+    r"(token|secret|password|passwd|phone|mobile|email|id_card|身份证|手机"
+    r"|bank|card|ssn|passport|license|wechat|weixin|openid|unionid|address|device_id|imei|mac)",
+    re.I,
+)
+# 精确命中即丢弃：键名太短（ip/ua/qq/gps），用子串会误伤 description/relate 这类正常字段
+_PRIVATE_EXACT_KEYS = frozenset({
+    "ip", "ua", "qq", "gps", "lat", "lon", "lng", "latitude", "longitude",
+    "referer", "referrer", "client_ip", "remote_ip", "remote_addr", "user_agent",
+    "x_forwarded_for", "x-real-ip", "forwarded",
+})
 _MAX_PROPS = 2000
 _MAX_EVENTS = 50
+# 值级兜底：即使键名正常（如 params/note），值里出现 IP、邮箱、手机号也不落库
+_LOOKS_LIKE_PII = re.compile(
+    r"(\b\d{1,3}(?:\.\d{1,3}){3}\b"          # IPv4
+    r"|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"  # 邮箱
+    r"|\b1[3-9]\d{9}\b)",                    # 大陆手机号
+    re.I,
+)
 
 
 # ── 基础工具 ────────────────────────────────────────────────────────────────
@@ -153,7 +171,10 @@ def _clean_props(props: Any) -> str:
     out: dict[str, Any] = {}
     for k, v in list(props.items())[:30]:
         key = str(k)[:40]
-        if _PRIVATE_KEY_RE.search(key):
+        if key.strip().lower() in _PRIVATE_EXACT_KEYS or _PRIVATE_KEY_RE.search(key):
+            continue
+        if isinstance(v, str) and _LOOKS_LIKE_PII.search(v):
+            # 值里塞 IP/邮箱/手机号也当敏感处理（键名正常不代表值是安全的）
             continue
         if isinstance(v, bool) or isinstance(v, (int, float)):
             out[key] = v
