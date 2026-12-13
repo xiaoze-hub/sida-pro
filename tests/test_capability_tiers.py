@@ -153,6 +153,8 @@ def test_gap_report_lists_legacy_open_items(db):
     assert kinds.get("tracking.alert") == "legacy_open"
     # 免费查询不该被报成缺口
     assert "query.quote" not in kinds
+    # API 能力按 Key 档位判定，不参与账号档位差异（否则会误报 free_missing）
+    assert not any(code.startswith("api.") for code in kinds), kinds
 
 
 # ── ③ 覆盖：只允许 review/tracking，且非法值必须拒绝 ────────────────
@@ -402,6 +404,18 @@ def test_public_tiers_exposes_capabilities_without_price(session_factory):
     # 兼容存量必须显式标注
     lab = next(x for x in data["capabilities"] if x["code"] == "review.behavior_lab")
     assert lab["legacy_compat"] is True
+
+
+def test_api_capabilities_are_judged_by_key_tier_not_login_role():
+    """API 能力与登录角色无关：无 Key 上下文时 allowed=None（按 Key 档位），不是「未开通」。"""
+    me = ct.capabilities_for_user(_u("owner", "o"), None)
+    api_rows = {row["code"]: row for row in me["capabilities"] if row["kind"] == "api"}
+    assert api_rows["api.free_query"]["allowed"] is None
+    assert api_rows["api.free_query"]["source"] == "api_key_tier"
+    # 给了 Key 档位就按档位比较：free 能查只读，pro 研究接口要 pro
+    assert ct.decide_for_user(_u("owner", "o"), "api.free_query", None, api_tier="free")["allowed"] is True
+    assert ct.decide_for_user(_u("owner", "o"), "api.pro_research", None, api_tier="free")["allowed"] is False
+    assert ct.decide_for_user(_u("owner", "o"), "api.pro_research", None, api_tier="pro")["allowed"] is True
 
 
 def test_capabilities_for_user_has_no_cross_account_state():

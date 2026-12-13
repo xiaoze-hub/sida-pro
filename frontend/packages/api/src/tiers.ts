@@ -61,8 +61,9 @@ export interface MyCapability {
   name: string
   group: string
   tier: string
-  allowed: boolean
-  /** role / trial / legacy_compat / legacy_quota / override_* / denied */
+  /** null = 该能力按 API Key 档位判定，与登录身份无关（不谎报未开通） */
+  allowed: boolean | null
+  /** role / trial / legacy_compat / legacy_quota / override_* / api_key_tier / denied */
   source: string
   trial_remaining: number | null
   legacy_compat: boolean

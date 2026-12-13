@@ -34,7 +34,7 @@ function CapabilityList({ caps, groups, mine }: { caps: CapabilityRow[]; groups:
           </div>
           <div className="flex shrink-0 flex-wrap items-center gap-2">
             {cap.tier === 'free' ? <StatusChip tone="success">免费</StatusChip> : <StatusChip tone="info">Pro</StatusChip>}
-            {my && <StatusChip tone={my.allowed ? 'success' : 'neutral'}>{my.allowed ? (my.source === 'trial' && my.trial_remaining !== null ? `试用 · 今日剩 ${my.trial_remaining} 次` : '当前可用') : '未开通'}</StatusChip>}
+            {my && <StatusChip tone={my.allowed === null ? 'neutral' : my.allowed ? 'success' : 'neutral'}>{my.allowed === null ? '按 API Key 档位' : my.allowed ? (my.source === 'trial' && my.trial_remaining !== null ? `试用 · 今日剩 ${my.trial_remaining} 次` : '当前可用') : '未开通'}</StatusChip>}
           </div>
         </li>
       })}

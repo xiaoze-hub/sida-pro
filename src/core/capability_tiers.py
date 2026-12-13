@@ -304,9 +304,14 @@ def _decide(cap: Capability, role: str | None, db, api_tier: str | None,
             out.update(allowed=True, source="override_pro")
         return out
 
-    # 外部 API：按 Key 档位比较（未提供档位 = 不判定为可用，交回网关自己的 401/402）
+    # 外部 API：按 Key 档位比较，**与登录角色无关**。没有 Key 档位上下文时
+    # 不判成「被拒绝」，而是明确交回网关（source=api_key_tier），避免把「需要用 Key 判断」
+    # 误报成「免费账号缺能力」。
     if cap.access == "api_tier":
-        rank_max = _API_TIER_RANK.get(str(api_tier or ""), -1)
+        if api_tier is None:
+            out.update(allowed=False, source="api_key_tier")
+            return out
+        rank_max = _API_TIER_RANK.get(str(api_tier), -1)
         need = _API_TIER_RANK.get(cap.api_min_tier or "free", 0)
         if rank_max >= need:
             out.update(allowed=True, source="api_tier")
@@ -402,6 +407,10 @@ def gap_report(db=None) -> list[dict[str, Any]]:
     """
     out: list[dict[str, Any]] = []
     for row in matrix(db):
+        if row["kind"] == "api":
+            # API 能力按 Key 档位判定，不参与「账号档位」差异报告（否则会把
+            # 「需要 Key 档位上下文」误报成免费账号缺能力）。
+            continue
         member = row["effective"]["member"]
         # 试用(member 每天 N 次)不算「兼容存量」；这里只报真正长期开放的差异
         if row["tier"] == "pro" and member["source"] in ("legacy_compat", "legacy_quota"):
@@ -424,9 +433,11 @@ def capabilities_for_user(user, db=None, *, api_tier: str | None = None) -> dict
     for cap in sorted(CAPABILITIES, key=lambda c: (GROUP_ORDER.index(c.group)
                                                    if c.group in GROUP_ORDER else 99, c.code)):
         d = _decide(cap, getattr(user, "role", None), db, api_tier, overrides)
+        # API 能力没有 Key 档位上下文时 allowed=None（前端显示「按 Key 档位」，不谎报未开通）
+        allowed: bool | None = None if d["source"] == "api_key_tier" else d["allowed"]
         items.append({
             "code": cap.code, "name": cap.name, "group": cap.group, "kind": cap.kind,
-            "tier": cap.tier, "allowed": d["allowed"], "source": d["source"],
+            "tier": cap.tier, "allowed": allowed, "source": d["source"],
             "free_allowance": cap.free_allowance, "trial_remaining": d["trial_remaining"],
             "legacy_compat": d["legacy_compat"], "note": cap.note,
         })
