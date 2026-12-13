@@ -1,5 +1,11 @@
 ## [未发布]
 
+### test-热力图主题用例改为 waitFor 断言（2026-12-13）
+
+- `board-heatmap.test.tsx` 主题切换用例：ECharts 选项在数据就绪后的下一帧才提交，
+  原直接断言在 CI 分片下偶发拿到空 treemap 数据（本分支 shard 3/4 一次假红）；
+  改为 `waitFor` 轮询，断言内容不变，本地单文件 26 项通过。
+
 ### feat-能力分层 P4b：免费查询 / Pro 持续跟踪·个人复盘·API（2026-12-13）
 
 - 新增 `src/core/capability_tiers.py`：**唯一一份能力目录**（14 项，分「查询 / 持续跟踪 / 个人复盘 /
