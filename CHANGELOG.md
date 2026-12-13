@@ -1,5 +1,25 @@
 ## [未发布]
 
+### release-v0.12.0（2026-12-13 P4b 能力分层与全程终验）
+
+- 能力目录 14 项（查询 / 持续跟踪 / 个人复盘 / 决策与资金 / API 接口），判定复用
+  `permissions` + `free_tier` + `skills_gateway.OPEN_SKILLS`，不另立一套口径。
+- **兼容存量**：`review.behavior_lab` 记为 `legacy_free`、`tracking.alert` 记为 `legacy_quota`，
+  目录口径为 Pro 但当前继续开放，`gaps` 与前端显式标注「兼容存量」，不假装已收紧。
+- API：`GET /api/capabilities`（登录，逐项 `allowed/source/trial_remaining/legacy_compat`）、
+  `GET|PUT /api/admin/capabilities`（中间件 + `require_owner` 双保险，写操作进 `audit_logs`）、
+  `/api/tiers` 能力清单与分组（**仍无任何金额字段**）。
+- 改档护栏：只允许 `tracking.*` / `review.*` 覆盖；商业权限点（机会/三指标/暗盘/L2/竞价池）
+  写入直接 400，配置存 `app_settings.capability_tier_config`，30s 热生效，清空回目录口径。
+- 真实入口接通：`/api/behavior-lab` 挂 `require_capability("review.behavior_lab")`——
+  默认 200，owner 收紧为 pro 后 member 403 + `pro_guide`，清空后恢复（专项用例）。
+- 前端：`/tiers` 能力分层区（免费/Pro/兼容存量 + 登录后当前可用/试用剩余）与
+  系统设置 →「能力分层」owner 面板；浅/深/390px 真浏览器复核。
+- 合规：`docs/capability-tiers.md`、`docs/compliance/data-and-model-licensing.md`
+  （行情再分发、投顾边界、模型授权人工审核清单）；未新增售卖渠道/价格/开通方式。本阶段无新迁移。
+- 门禁与稳定性：pytest 四片、vitest 四片、coverage ratchet、tsc/ui:check/build 全绿；
+  修掉 CI 分片两处同帧竞态假红（热力图主题断言、缠论标记断言改 `waitFor`，断言内容不变）。
+
 ### fix-测试：热力图分组的断言改为等待画布选项就绪，消除 CI 分片偶发空数组（2026-12-13）
 
 - PR #103 首次门禁里 `Frontend Vitest shard 3/4` 偶发红：`BoardHeatmap` 用例断言分组名时
