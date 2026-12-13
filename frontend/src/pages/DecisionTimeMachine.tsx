@@ -8,7 +8,7 @@ import KlineChart from '@sida/biz-ui/components/KlineChart'
 import { Button } from '@sida/base-ui/components/ui/button'
 import { StatusChip } from '@sida/base-ui/components/ui/status-chip'
 import PageHeader from '@/components/PageHeader'
-import { safeFixed, safeInt, safePercent } from '@/lib/format'
+import { safeFixed, safeInt, safePercent, toAmount } from '@/lib/format'
 
 /**
  * P3b 决策时光机 —— 历史逐日回放终端（2026-12-13）。
@@ -56,6 +56,7 @@ type Layer = {
   unprovable: number
   visible_policy: string
   note: string
+  include_current?: boolean
   has_as_of_row?: boolean
   caveats?: string[]
   journal?: {
@@ -115,7 +116,7 @@ const DEFAULT_TASK = 'market'
 function stateChip(state: string, revised: boolean) {
   if (revised) return <StatusChip tone="warning">回溯修订</StatusChip>
   if (state === 'pit') return <StatusChip tone="success">当时可见</StatusChip>
-  if (state === 'recorded') return <StatusChip tone="neutral">写库可证</StatusChip>
+  if (state === 'recorded') return <StatusChip tone="neutral">仅有记录</StatusChip>
   if (state === 'current_state') return <StatusChip tone="warning">当前态·非PIT</StatusChip>
   return <StatusChip tone="neutral">可见性未知</StatusChip>
 }
@@ -134,11 +135,11 @@ function layerShortLabel(pillar: string) {
 function buildMarkers(frame: Frame, task: Task): Marker[] {
   const out: Marker[] = []
   const seen = new Set<string>()
-  const pillars = (task.layer_order.length ? task.layer_order : frame.layer_order).filter((p) => p !== 'quote')
+  const pillars = [...new Set([...task.layer_order, ...frame.layer_order])].filter((p) => p !== 'quote' && p !== 'position')
   for (const pillar of pillars) {
     const layer = frame.layers[pillar]
     if (!layer) continue
-    for (const item of layer.items.slice(-6)) {
+    for (const item of layer.items.slice(-6).reverse()) {
       let text = ''
       if (pillar === 'signal') text = `信·${item.label}`.slice(0, 24)
       else if (pillar === 'plan') text = `计划·${item.label}`.slice(0, 24)
@@ -146,8 +147,8 @@ function buildMarkers(frame: Frame, task: Task): Marker[] {
       else if (pillar === 'ai') text = `AI·${item.label}`.slice(0, 24)
       else if (pillar === 'capital') {
         const net = item.values?.net_inflow
-        text = net == null ? '资金·无数据' : `资金·${net > 0 ? '+' : ''}${safeInt(net / 10000)}万`
-      } else if (pillar === 'position') text = `持仓·${item.label}`.slice(0, 24)
+        text = net == null ? '资金·无数据' : `资金·${toAmount(net)}`
+      }
       if (!text) continue
       const key = `${item.date}|${text}`
       if (seen.has(key)) continue
@@ -155,21 +156,30 @@ function buildMarkers(frame: Frame, task: Task): Marker[] {
       out.push({ date: item.date, label: text, tone: 'neutral', source: item.source })
     }
   }
-  return out.slice(-24)
+  return out.sort((a, b) => a.date.localeCompare(b.date))
 }
 
 export default function DecisionTimeMachinePage() {
   const [params, setParams] = useSearchParams()
   const symbol = (params.get('symbol') || '').trim()
-  const asOf = (params.get('as_of') || '').trim()
+  const asOf = (params.get('as_of') || '').trim().replace(/^(\d{4})(\d{2})(\d{2})$/, '$1-$2-$3')
   const taskId = params.get('task') || DEFAULT_TASK
 
   const [symbolInput, setSymbolInput] = useState(symbol)
   const [calendar, setCalendar] = useState<Calendar | null>(null)
-  const [frame, setFrame] = useState<Frame | null>(null)
+  const [includeCurrent, setIncludeCurrent] = useState(false)
+  const [loaded, setFrame] = useState<Frame | null>(null)
+  // 路由切换当帧立即隔离上一日、上一标的及已关闭的当前态对照。
+  const frame = loaded?.symbol === symbol && loaded.as_of === asOf &&
+    (includeCurrent || !loaded.layers.position?.include_current) ? loaded : null
   const [state, setState] = useState<'idle' | 'loading' | 'ready' | 'error'>('idle')
   const [message, setMessage] = useState('')
   const [playing, setPlaying] = useState(false)
+  const [drawnDay, setDrawnDay] = useState('')
+  const onReplayReady = useCallback((day: string, hasBars: boolean) => {
+    setDrawnDay(hasBars ? day : '')
+    if (!hasBars) setPlaying(false)
+  }, [])
 
   const patch = useCallback(
     (next: Record<string, string | null>) => {
@@ -183,6 +193,8 @@ export default function DecisionTimeMachinePage() {
     [params, setParams],
   )
 
+  useEffect(() => { setSymbolInput(symbol) }, [symbol])
+
   // 日历：换标的就重取；没有 as_of 时默认落到最新一个已落库交易日
   useEffect(() => {
     if (!symbol) {
@@ -194,6 +206,7 @@ export default function DecisionTimeMachinePage() {
       .then((c) => {
         if (!alive) return
         setCalendar(c)
+        if (!c.last) setMessage('该标的暂无已落库日线')
         if (!asOf && c.last) patch({ as_of: c.last })
       })
       .catch((e) => {
@@ -208,16 +221,19 @@ export default function DecisionTimeMachinePage() {
 
   // 单帧
   useEffect(() => {
+    setDrawnDay('')
     if (!symbol || !asOf) {
       setFrame(null)
       setState('idle')
       return
     }
     let alive = true
+    setFrame(null)
     setState('loading')
     setMessage('')
     fetchAPI<Frame>(
-      `/time-machine/frame?symbol=${encodeURIComponent(symbol)}&as_of=${encodeURIComponent(asOf)}&lookback=120&include_backfilled=1`,
+      `/time-machine/frame?symbol=${encodeURIComponent(symbol)}&as_of=${encodeURIComponent(asOf)}&lookback=120&include_backfilled=1&include_current=${includeCurrent}`,
+      { cacheMode: 'reload' },
     )
       .then((f) => {
         if (!alive) return
@@ -233,9 +249,9 @@ export default function DecisionTimeMachinePage() {
     return () => {
       alive = false
     }
-  }, [symbol, asOf])
+  }, [symbol, asOf, includeCurrent])
 
-  const days = useMemo(() => calendar?.days || [], [calendar])
+  const days = useMemo(() => calendar?.symbol === symbol ? calendar.days : [], [calendar, symbol])
   const idx = days.indexOf(asOf)
   const canPrev = idx > 0
   const canNext = idx >= 0 && idx < days.length - 1
@@ -252,32 +268,39 @@ export default function DecisionTimeMachinePage() {
   // 连播：只在有下一日时前进，到头自动停（不循环，避免把"未来又回到过去"混淆）
   useEffect(() => {
     if (!playing) return
-    if (!canNext) {
+    if (!canNext || state === 'error') {
       setPlaying(false)
       return
     }
+    // 切日后旧帧立即失效，必须等待新帧和对应 K 线都已就绪，不能当成播放结束。
+    if (!frame || drawnDay !== asOf || state !== 'ready') return
     const t = window.setTimeout(() => step(1), 1400)
     return () => window.clearTimeout(t)
-  }, [playing, canNext, step])
+  }, [playing, canNext, step, state, frame, drawnDay, asOf])
 
   const task: Task | undefined = useMemo(
     () => frame?.tasks.find((t) => t.id === taskId) || frame?.tasks[0],
     [frame, taskId],
   )
 
-  const markers = useMemo(() => (frame && task ? buildMarkers(frame, task) : []), [frame, task])
-
-  const costLines = useMemo(() => {
-    const items = frame?.layers.position?.items || []
-    return items
-      .filter((i) => typeof i.cost_price === 'number' && i.cost_price > 0)
-      .map((i) => ({ price: Number(i.cost_price), title: '当前成本(非PIT)' }))
-  }, [frame])
+  const evidence = useMemo(() => (frame && task ? buildMarkers(frame, task) : []), [frame, task])
+  const markers = useMemo(() => {
+    // 每根柱只留最高优先级的短标；同日其他证据在图下按优先级列出。
+    const grouped = new Map<string, Marker>()
+    const trading = new Set(frame?.layers.quote?.bars?.map((b) => b.date))
+    for (const m of evidence) {
+      if (!trading.has(m.date) || grouped.has(m.date)) continue
+      grouped.set(m.date, { ...m, label: m.label.startsWith('AI') ? 'AI' : m.label[0] })
+    }
+    return [...grouped.values()]
+  }, [frame, evidence])
 
   const onSubmit = (e: FormEvent) => {
     e.preventDefault()
     const next = symbolInput.trim().toUpperCase()
     if (!next) return
+    setMessage('')
+    setIncludeCurrent(false)
     patch({ symbol: next, as_of: null })
   }
 
@@ -291,10 +314,10 @@ export default function DecisionTimeMachinePage() {
   }, [frame, task])
 
   return (
-    <div className="mx-auto flex w-full max-w-[1600px] flex-col gap-3 px-1 py-3 md:px-2">
+    <div className="flex w-full min-w-0 flex-col gap-3 py-3">
       <PageHeader
         title="决策时光机"
-        description="回放某一天收盘时屏幕上真实可见的证据：未来已隐藏，回溯修订单独标注。四任务共用同一条时间轴。"
+        description="以北京时间日末为界。日线为当前前复权，非当时价格快照；仅有记录与回溯修订单独标注。四任务共用同一条时间轴。"
         metadata={
           frame ? (
             <>
@@ -319,7 +342,7 @@ export default function DecisionTimeMachinePage() {
               variant="ghost"
               size="sm"
               onClick={() => setPlaying((p) => !p)}
-              disabled={!days.length}
+              disabled={!playing && (!canNext || !frame || drawnDay !== asOf)}
               title={playing ? '暂停' : '逐日播放'}
             >
               {playing ? <Pause className="h-4 w-4" /> : <Play className="h-4 w-4" />}
@@ -356,7 +379,8 @@ export default function DecisionTimeMachinePage() {
             aria-label="回放日"
             disabled={!days.length}
           >
-            {!days.length && <option value="">暂无交易日</option>}
+            {asOf && !days.includes(asOf) && <option value={asOf}>{asOf}（不在日历窗口）</option>}
+            {!days.length && !asOf && <option value="">暂无交易日</option>}
             {[...days].reverse().map((d) => (
               <option key={d} value={d}>
                 {d}
@@ -364,7 +388,11 @@ export default function DecisionTimeMachinePage() {
             ))}
           </select>
         </label>
-        {calendar && (
+        <label className="flex min-h-8 items-center gap-2 text-[12px]">
+          <input type="checkbox" checked={includeCurrent} onChange={(e) => setIncludeCurrent(e.target.checked)} />
+          另看当前持仓与观察池（不入历史图）
+        </label>
+        {calendar?.symbol === symbol && (
           <span className="text-[12px] text-muted-foreground">
             已落库 {calendar.count} 个交易日（{calendar.first} ~ {calendar.last}）· {calendar.basis}
           </span>
@@ -378,14 +406,18 @@ export default function DecisionTimeMachinePage() {
         </div>
       )}
 
-      {symbol && (
+      {symbol && !asOf && <p role="status">{message || '正在读取回放日历…'}</p>}
+      {symbol && asOf && (
         <>
           {/* 主画布：K 线 ≥80% 屏宽（独占整行，无侧栏卡片压图） */}
-          <section className="w-full md:-mr-8" aria-label="回放 K 线主画布">
+          {frame && <section className="-mx-4 min-w-0 md:-ml-4 md:-mr-5" aria-label="回放 K 线主画布">
             <KlineChart
+              key={`${symbol}:${asOf}`}
               symbol={symbol}
+              instrument="stock"
               market="CN"
-              asOf={asOf || undefined}
+              asOf={asOf}
+              onReplayReady={onReplayReady}
               height={540}
               initialDays={120}
               initialInterval="1d"
@@ -405,13 +437,27 @@ export default function DecisionTimeMachinePage() {
               supportPressure={[]}
               activitySeries={[]}
               replayMarkers={markers}
-              costLines={costLines}
+              darkPoolSeries={[]}
             />
+            <div className="px-4 text-[12px] md:px-2">
+              {markers.length > 0 && (
+                <details className="py-1">
+                  <summary className="cursor-pointer text-foreground">图上证据 · {markers.length} 日（同日仅标优先层，展开查看明细）</summary>
+                  {[...markers].reverse().map((m) => (
+                    <div key={m.date} className="flex gap-3 py-1">
+                      <span className="shrink-0 tabular-nums">{m.date}</span>
+                      <span>{evidence.filter((e) => e.date === m.date).map((e) => e.label).join(' · ')}</span>
+                    </div>
+                  ))}
+                </details>
+              )}
             <p className="mt-1 text-[12px] text-muted-foreground">
+              {frame.layers.quote?.bars?.slice(-1)[0]?.date !== asOf && <strong>回放日无日线，末根日期 {frame.layers.quote?.bars?.slice(-1)[0]?.date ?? '无数据'}。 </strong>}
               图上只画回放帧里的证据记号（信号/计划/事件/资金/AI），不画任何"最新态"图层；
               记号只落在该日期真有日线的柱子上，周末/停牌不贴邻柱。
             </p>
-          </section>
+            </div>
+          </section>}
 
           {state === 'loading' && (
             <div className="flex items-center gap-2 border-y border-border py-3 text-[12px] text-muted-foreground">
@@ -508,18 +554,18 @@ export default function DecisionTimeMachinePage() {
 
               {/* 图层（按任务优先级排序，K 线永远第一） */}
               <section className="flex w-full flex-col">
-                {orderedLayers.map((layer) => (
+                {orderedLayers.map((layer, rank) => (
                   <article key={layer.pillar} className="border-b border-border py-2">
                     <header className="flex flex-wrap items-center gap-2 text-[12px]">
                       <span className="font-semibold">
                         {layerShortLabel(layer.pillar)} · {layer.label}
                       </span>
-                      <span className="text-[12px] text-muted-foreground">优先级 {layer.priority}</span>
+                      <span className="text-[12px] text-muted-foreground">优先级 {rank + 1}</span>
                       <StatusChip tone={layer.available ? 'neutral' : 'warning'}>
                         {layer.available ? `${layer.count} 条` : '无数据'}
                       </StatusChip>
                       <span className="text-[12px] text-muted-foreground">
-                        当时可见 {layer.pit_count} · 写库可证 {layer.recorded_count} · 隐藏未来 {layer.hidden_future} ·
+                        当时可见 {layer.pit_count} · 仅有记录 {layer.recorded_count} · 隐藏未来 {layer.hidden_future} ·
                         不可证 {layer.unprovable}
                       </span>
                     </header>
@@ -535,7 +581,7 @@ export default function DecisionTimeMachinePage() {
                     )}
                     {layer.pillar === 'position' && layer.journal && (
                       <p className="text-[12px] text-muted-foreground">
-                        PIT 持仓（已授权交割单）：{layer.journal.reason}
+                        已授权交割单：{layer.journal.reason}
                         {layer.journal.available
                           ? ` · 净 ${safeInt(layer.journal.net_quantity)} 股（买 ${safeInt(layer.journal.buy_quantity)} / 卖 ${safeInt(layer.journal.sell_quantity)}）`
                           : ''}
@@ -557,9 +603,9 @@ export default function DecisionTimeMachinePage() {
                             </tr>
                           </thead>
                           <tbody>
-                            {layer.items.slice(-12).map((item) => (
+                            {layer.items.slice(-12).reverse().map((item) => (
                               <tr key={item.id} className="border-t border-border align-top">
-                                <td className="whitespace-nowrap py-1 pr-2 tabular-nums">{item.date}</td>
+                                <td className="whitespace-nowrap py-1 pr-2 tabular-nums">{item.state === 'current_state' ? '当前' : item.date}</td>
                                 <td className="max-w-[220px] py-1 pr-2">{item.label}</td>
                                 <td className="max-w-[420px] py-1 pr-2 text-muted-foreground">{item.detail}</td>
                                 <td className="whitespace-nowrap py-1 pr-2">{stateChip(item.state, item.revised)}</td>

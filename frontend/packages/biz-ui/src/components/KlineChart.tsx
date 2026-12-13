@@ -555,6 +555,7 @@ export default function KlineChart(props: {
    * 不传 = 原来的实时行为，零变化。
    */
   asOf?: string
+  onReplayReady?: (day: string, hasBars: boolean) => void
   /**
    * 回放记号（P3b）：信号/计划/事件落在**该日 K 线**上的纯文字记号。
    * 与 `annotationMarkers` 的区别：这些不是 `kline_annotations` 行（没有 annotationId/actionId），
@@ -812,6 +813,7 @@ export default function KlineChart(props: {
    * 这个开关), 否则又会把个股数据画回指数上。
    */
   const indexChart = props.instrument === 'index'
+  const noLiveLayers = indexChart || !!props.asOf
   /**
    * 周期按钮: **一律不给分钟档**(2026-11-07 后端契约收口)。
    *
@@ -820,7 +822,7 @@ export default function KlineChart(props: {
    * 现在后端改为 400 显式拒绝(无分钟K 源), 前端同步下线按钮: 不发必然失败的请求,
    * 也不让用户误以为在看分钟K。分钟数据将来接入图表源时, 在此按端点/周期逐条放开。
    */
-  const intervalOptions = INTERVAL_OPTIONS.filter((o) => DAY_BUCKETS.includes(o.key))
+  const intervalOptions = INTERVAL_OPTIONS.filter((o) => props.asOf ? o.key === '1d' : DAY_BUCKETS.includes(o.key))
   // 父组件/历史链接把分钟周期塞进来时一律钳回日 K —— 后端没有任何分钟K 源, 发出去只会拿到 400
   useEffect(() => {
     if (!DAY_BUCKETS.includes(interval)) setInterval('1d')
@@ -880,6 +882,10 @@ export default function KlineChart(props: {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string>('')
   const [dataLen, setDataLen] = useState(0)
+  const { asOf: replayDay, onReplayReady } = props
+  useEffect(() => {
+    if (replayDay && !loading) onReplayReady?.(replayDay, dataLen > 0)
+  }, [replayDay, loading, dataLen, onReplayReady])
   const [freshness, setFreshness] = useState<{
     date: string
     source?: string
@@ -893,7 +899,7 @@ export default function KlineChart(props: {
    * (与情景关键位同一套受控口径)。
    */
   const [chanLocalOn, setChanLocalOn] = useState(false)
-  const showChanLayer = props.layersVisible?.chan ?? chanLocalOn
+  const showChanLayer = !props.asOf && (props.layersVisible?.chan ?? chanLocalOn)
   /**
    * 子图层开关(2026-11-18): **线段** 与 **操作口径中枢** 各自独立、默认关。
    *
@@ -1035,7 +1041,7 @@ export default function KlineChart(props: {
   const ownLines = props.supportPressure === undefined
   const ownActivity = props.activitySeries === undefined
   // 指数图不发个股图层请求(见 `indexChart` 头注): 整层都不需要 summary
-  const needLayer = !indexChart && (ownGs || ownFund || ownEvents || ownLines || ownActivity)
+  const needLayer = !noLiveLayers && (ownGs || ownFund || ownEvents || ownLines || ownActivity)
   // v2.1 §10.2④: 可视区间(订阅只注册一次, 结果落 state 再由纯函数算统计)
   const [visibleRange, setVisibleRange] = useState<{ from: number; to: number } | null>(null)
   // 统计回调走 latest-ref: 父组件内联箭头函数身份每帧变, 进 deps 会造成重复上报
@@ -1922,7 +1928,7 @@ export default function KlineChart(props: {
   const showPatternLayer = props.layersVisible?.pattern !== false
   const [patternMarks, setPatternMarks] = useState<PatternMark[] | null>(null)
   useEffect(() => {
-    if (indexChart || !ownPatterns || !showPatternLayer || !props.symbol) {
+    if (noLiveLayers || !ownPatterns || !showPatternLayer || !props.symbol) {
       setPatternMarks(null)
       return
     }
@@ -1945,7 +1951,7 @@ export default function KlineChart(props: {
       cancelled = true
       window.clearTimeout(timer)
     }
-  }, [props.symbol, props.market, ownPatterns, showPatternLayer, indexChart])
+  }, [props.symbol, props.market, ownPatterns, showPatternLayer, noLiveLayers])
 
   // ── 威科夫量价结构标注自取(本土三层滤网 P1) ─────────────────────────
   // 数据源: GET /klines/{symbol}/wyckoff(与主图 /klines/{symbol} 同源同口径, 标注与 K 线对齐)。
@@ -1965,7 +1971,7 @@ export default function KlineChart(props: {
    */
   const [wyckoffMarks, setWyckoffMarks] = useState<PatternMark[] | null>(null)
   useEffect(() => {
-    if (indexChart || !ownWyckoff || !showWyckoffLayer || !props.symbol) {
+    if (noLiveLayers || !ownWyckoff || !showWyckoffLayer || !props.symbol) {
       setWyckoffMarks(null)
       return
     }
@@ -1988,7 +1994,7 @@ export default function KlineChart(props: {
       cancelled = true
       window.clearTimeout(timer)
     }
-  }, [props.symbol, props.market, ownWyckoff, showWyckoffLayer, indexChart])
+  }, [props.symbol, props.market, ownWyckoff, showWyckoffLayer, noLiveLayers])
 
   // ── 情景关键位自取(2026-10-22) ───────────────────────────────────────────────
   // 数据源: GET /klines/{symbol}/scenario(后端情景矩阵, 与 chat 工具同一套计算)。
@@ -2008,7 +2014,7 @@ export default function KlineChart(props: {
         : scenarioLocalOn
   const [scenarioData, setScenarioData] = useState<ScenarioMatrixResponse | null>(null)
   useEffect(() => {
-    if (indexChart || !ownScenario || !showScenarioLayer || !props.symbol) {
+    if (noLiveLayers || !ownScenario || !showScenarioLayer || !props.symbol) {
       setScenarioData(null)
       return
     }
@@ -2024,7 +2030,7 @@ export default function KlineChart(props: {
       cancelled = true
       window.clearTimeout(timer)
     }
-  }, [props.symbol, props.market, ownScenario, showScenarioLayer, indexChart])
+  }, [props.symbol, props.market, ownScenario, showScenarioLayer, noLiveLayers])
 
   // ── 图表说明自取(2026-10-14 看图决策产品件): 逐标记「为什么在那」 ─────────────
   // 数据源: GET /klines/{symbol}/chart-notes(后端与图层标记**单一事实源**)。
@@ -2037,7 +2043,7 @@ export default function KlineChart(props: {
     zoneNote: ChartNote | null
   } | null>(null)
   useEffect(() => {
-    if (indexChart || !ownChartNotes || !showExplainLayer || !props.symbol) {
+    if (noLiveLayers || !ownChartNotes || !showExplainLayer || !props.symbol) {
       setChartNotesData(null)
       return
     }
@@ -2060,7 +2066,7 @@ export default function KlineChart(props: {
       cancelled = true
       window.clearTimeout(timer)
     }
-  }, [props.symbol, props.market, ownChartNotes, showExplainLayer, indexChart])
+  }, [props.symbol, props.market, ownChartNotes, showExplainLayer, noLiveLayers])
 
   // ── 决策先锋辅助指标自取(2026-10-10): 趋势操盘线 + 牛熊线 ─────────────────
   // 与形态标注同策略: 父传优先(own* 布尔, 原子化)、错峰不发抢主图、取不到显式降级(不编造)。
@@ -2072,8 +2078,8 @@ export default function KlineChart(props: {
   const [trendLineData, setTrendLineData] = useState<TrendLineData | null>(null)
   const [niuxiongData, setNiuxiongData] = useState<NiuxiongData | null>(null)
   useEffect(() => {
-    const wantTrend = !indexChart && ownTrendLine && showTrendLineLayer && !!props.symbol && props.market === 'CN'
-    const wantNx = !indexChart && ownNiuxiong && showNiuxiongLayer && !!props.symbol && props.market === 'CN'
+    const wantTrend = !noLiveLayers && ownTrendLine && showTrendLineLayer && !!props.symbol && props.market === 'CN'
+    const wantNx = !noLiveLayers && ownNiuxiong && showNiuxiongLayer && !!props.symbol && props.market === 'CN'
     if (!wantTrend && !wantNx) {
       setTrendLineData(null)
       setNiuxiongData(null)
@@ -2098,7 +2104,7 @@ export default function KlineChart(props: {
       cancelled = true
       window.clearTimeout(timer)
     }
-  }, [props.symbol, props.market, ownTrendLine, ownNiuxiong, showTrendLineLayer, showNiuxiongLayer, indexChart])
+  }, [props.symbol, props.market, ownTrendLine, ownNiuxiong, showTrendLineLayer, showNiuxiongLayer, noLiveLayers])
 
   // ── 分时突破「突/积」提示条自取(2026-10-10) ────────────────────────────────
   // 缺输入时后端显式 `available=false` + reasons → 前端**照实展示降级文案**(不编造信号)。
@@ -2127,7 +2133,7 @@ export default function KlineChart(props: {
   const ownDarkPool = props.darkPoolSeries === undefined
   const [darkPoolFetched, setDarkPoolFetched] = useState<DarkPoolPoint[] | null>(null)
   useEffect(() => {
-    const want = !indexChart && ownDarkPool && !!props.symbol && props.market === 'CN' && subchart === 'dark_pool'
+    const want = !noLiveLayers && ownDarkPool && !!props.symbol && props.market === 'CN' && subchart === 'dark_pool'
     if (!want) {
       setDarkPoolFetched(null)
       return
@@ -2150,7 +2156,7 @@ export default function KlineChart(props: {
       cancelled = true
       window.clearTimeout(timer)
     }
-  }, [props.symbol, props.market, ownDarkPool, subchart, indexChart])
+  }, [props.symbol, props.market, ownDarkPool, subchart, noLiveLayers])
 
   // 有效图层值: 父传优先 → 自取 → 稳定空数组(fetch 用回调整体覆盖, 不用偏函数风格)
   // 指数图: 这些图层**一律为空**(见 `indexChart` 头注: 后端图层端点没有指数口径, symbol
@@ -2760,7 +2766,7 @@ export default function KlineChart(props: {
         const k = dayKey(b.time)
         if (k !== null) barDays.add(k)
       }
-      const neutral = readChartTheme().neutral
+      const neutral = readAccentPrimary()
       for (const m of props.replayMarkers) {
         if (!m || typeof m.date !== 'string' || !m.label) continue
         const time = fundBarTime(m.date, '1d') as Time
@@ -2771,8 +2777,8 @@ export default function KlineChart(props: {
           position: 'aboveBar' as const,
           color: m.tone === 'down' ? sc.down : m.tone === 'up' ? sc.up : neutral,
           shape: 'circle' as const,
-          size: 1,
-          text: m.label.slice(0, 24),
+          size: 0.45,
+          text: m.label,
           replaySource: m.source || '',
         } as unknown as SeriesMarker<Time>)
       }
@@ -3038,7 +3044,7 @@ export default function KlineChart(props: {
       }
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [effEvents, effPriceLines, effCostLines, effFundFlow, effActivitySeries, subchart, props.kindsVisible, props.priceLinesVisible, props.layersVisible, effGsSignals, effPatterns, effWyckoff, effTrendLine, effNiuxiong, effDarkPool, effScenarioLines, showScenarioLayer, props.reviewLevel, interval, props.sourceReady, effTradeMarkers, effAnnotationMarkers, dataLen, intent, props.symbol, props.market, showChanLayer, chanMarkers])
+  }, [effEvents, effPriceLines, effCostLines, effFundFlow, effActivitySeries, subchart, props.kindsVisible, props.priceLinesVisible, props.layersVisible, effGsSignals, effPatterns, effWyckoff, effTrendLine, effNiuxiong, effDarkPool, effScenarioLines, showScenarioLayer, props.reviewLevel, interval, props.sourceReady, effTradeMarkers, effAnnotationMarkers, dataLen, intent, props.symbol, props.market, showChanLayer, chanMarkers, props.asOf, props.replayMarkers])
 
   // ── L1 趋势均线 (MA5/10/20/60 + 牛马线) + L5 副图 (摆子: 缩放/十字光标/选段 已由上层 effect 生效) ──
   // 设计稿 §5: L1 均线灰阶 + 牛蓝/马橙, 受 layers.trend 开关; L5 副图受 subchart 切换。
@@ -3243,7 +3249,7 @@ export default function KlineChart(props: {
         {props.subchart === undefined &&
           // 指数图: 「活跃度」来自个股 summary、「暗盘资金」来自个股 pool-flow-series ——
           // 两个副图都没有指数口径(见 `indexChart` 头注), 直接不给开关, 免得点了永远是空档。
-          SUBCHART_OPTS.filter(([k]) => !indexChart || (k !== 'activity' && k !== 'dark_pool')).map(([k, label]) => {
+          SUBCHART_OPTS.filter(([k]) => props.asOf ? k === 'vol' || k === 'macd' : !indexChart || (k !== 'activity' && k !== 'dark_pool')).map(([k, label]) => {
           const active = subchart === k
           const disabled = (k === 'active_ratio' || k === 'phase')
           return (
@@ -3278,7 +3284,7 @@ export default function KlineChart(props: {
         )}
         <span aria-hidden className="mx-1 h-4 w-px bg-border" />
         {/* 筹码分布来自个股 summary(`main_accumulation_chips`), 指数图无该口径 → 不给入口 */}
-        {!indexChart && (
+        {!noLiveLayers && (
           <button
             type="button"
             onClick={() => {

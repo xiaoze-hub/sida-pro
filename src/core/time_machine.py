@@ -14,21 +14,17 @@
 - `signal`   决策假设（`decision_hypothesis`）+ 只追加证据事件（`decision_evidence_event`）
 - `plan`     事前计划（`behavior_lab_plan`，用户隔离）
 - `ai`       AI 分析（`analysis_history`）
-- `position` 持仓 / 观察池（当前态，明确标 `pit=false`；已授权交割单可重建当日持仓）
+- `position` 持仓 / 观察池（当前态，明确标 `pit=false`；仅统计已授权成交净变动）
 
 ## 六条诚实纪律（每条都有反例测试）
 
 1. **未来一律不出现在 `items` 里**：可见时间晚于 `as_of 23:59:59` 的行**不返回**，
    只在 `hidden_future` 计数里出现。`quote` 层额外给 `future_bars`（被截掉的根数）。
-2. **「当时可见」与「回溯补录」分开**：有真实可见时间且 ≤ 截点 → `state='pit'`；
-   没有可见时间、只有写库时间且 ≤ 截点 → `state='recorded'`（可见性**不可证**，
-   只说「写库时间早于回放日」）；两者都没有 → 不进 `items`，计入 `unprovable`。
-3. **回放日后被改写的行要标出来**：`updated_at`（或 `last_event_at`）晚于截点 →
-   `revised=true` + `revised_at`，并说明「当前字段值可能已不是当时的值」。
-   本模块**不重建历史版本**（库里没有版本表），只如实标注。
-4. **持仓/观察池没有历史快照**：`positions` / `stocks` 是当前态，一律 `pit=false`，
-   给 `current_state_reason`。只有**用户已授权的交割单**能按成交日期重建当日持仓
-   （`journal` 段，`pit=true`，证据=逐笔授权记录）。
+2. 有可见时间且不晚于截点才标 pit；前复权日线及缺采集时刻的资金快照仅为
+   `recorded`（可核对业务日的现存记录，不证明历史版本）。
+3. 信号按可见的追加事件重算，后续改写只标 revised；无法还原的事后修改报告隐藏。
+4. 持仓、观察池只在显式对照时返回，`pit=false`；严格校验本人、用途、批次、逐笔授权。
+   截至回放日的授权成交只表示净变动，并非完整历史持仓。
 5. **缺数据就是缺**：某一层当天没有行 → `available=false` + `missing_reason`，
    **绝不补 0**（0 是有效观测值）。
 6. **口径随数据走**：资金类是 TQ L2（不在 tick/eastmoney4/ths 三档内）→
@@ -36,24 +32,24 @@
 
 ## 不复权 vs 前复权（价格口径的可回溯修订）
 
-`klines` 主序列是 `source='tencent' adjust='qfq'`（前复权）。前复权按**当前**口径重算：
-回放区间内若发生除权除息，历史柱的**绝对价格**与当时屏幕上看到的不同（涨跌幅与形态不变）。
+`klines` 主序列是 `TQ 优先、腾讯补缺 adjust='qfq'`（前复权）。前复权按**当前**口径重算：
+回放区间内若发生除权除息，历史柱的**绝对价格**与当时屏幕上看到的不同。
 `quote.revision_check` 用同日 `adjust='none'`（新浪不复权）收盘价与 qfq 收盘价对比，
-把这件事量化：一致 → 「当日未发生复权差异」；不一致 → 「当时可见价是 X，当前前复权价是 Y」。
+只量化口径差异，不据此推断修订原因或屏幕历史版本。
 拿不到不复权分区就写 `unknown`，不猜。
 """
 from __future__ import annotations
 
-import logging
 from datetime import date as _date
 from datetime import datetime, timedelta
-from typing import Any, Iterable
+from typing import Any
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import text
 from sqlalchemy.engine import Engine
 
-logger = logging.getLogger(__name__)
 
+_CN = ZoneInfo("Asia/Shanghai")
 FRAME_VERSION = "time_machine_v1"
 
 #: 截点后缀：回放日当天 23:59:59（收盘后才知道的东西都算「当日可见」）
@@ -61,7 +57,7 @@ _CUT_SUFFIX = " 23:59:59"
 
 # ── 状态字面量 ────────────────────────────────────────────────────────────────
 STATE_PIT = "pit"                 # 有真实可见时间，且早于截点
-STATE_RECORDED = "recorded"       # 只有写库时间可证（当时是否可见不可证）
+STATE_RECORDED = "recorded"       # 仅有记录，无法证明当时所见版本
 STATE_CURRENT = "current_state"   # 当前态，非历史快照（持仓/观察池）
 STATE_UNKNOWN = "unknown"
 
@@ -193,67 +189,61 @@ def _epoch_day(ts: Any) -> str | None:
     if f is None:
         return None
     try:
-        return datetime.fromtimestamp(f).strftime("%Y-%m-%d")
+        return datetime.fromtimestamp(f, _CN).strftime("%Y-%m-%d")
     except (OverflowError, OSError, ValueError):
         return None
 
 
 def _has_table(engine: Engine, name: str) -> bool:
-    try:
-        from sqlalchemy import inspect
+    from sqlalchemy import inspect
 
-        return inspect(engine).has_table(name)
-    except Exception:  # noqa: BLE001
-        return False
+    return inspect(engine).has_table(name)
 
 
 def _fetch(engine: Engine, sql: str, params: dict[str, Any] | None = None) -> list[Any]:
-    try:
-        with engine.connect() as conn:
-            return list(conn.execute(text(sql), params or {}).fetchall())
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("时光机查询失败(%s): %s", sql.split()[1:3], type(exc).__name__)
-        return []
+    # 真正的数据库故障交给只读入口返回 503，不伪装为缺行。
+    with engine.connect() as conn:
+        return list(conn.execute(text(sql), params or {}).fetchall())
 
 
-def _classify(visible_basis: str | None, as_of: str) -> tuple[str | None, bool]:
-    """可见性判定 → (state, is_future)。
-
-    - basis 有值且 ≤ 截点 → (pit, False)
-    - basis 有值且 > 截点 → (None, True)  —— 未来，调用方只计数不返回
-    - basis 为空 → (None, False)         —— 不可证，调用方计入 unprovable
-    """
-    d = normalize_day(visible_basis)
-    if d is None:
-        if visible_basis:
-            # 有值但不是日期（如脏数据）→ 同样不可证
-            return None, False
-        return None, False
-    return (STATE_PIT, False) if d <= as_of else (None, True)
+def _fmt_amount(value: float | None) -> str:
+    if value is None:
+        return "无数据"
+    return f"{value / 1e8:+.2f} 亿" if abs(value) >= 1e8 else f"{value / 1e4:+.2f} 万"
 
 
-# ── 交易日历 ──────────────────────────────────────────────────────────────────
+def _display(value: Any, unit: str = "") -> str:
+    return f"{value}{unit}" if value is not None else "无数据"
+
+
+def replay_rows(engine: Engine, symbol: str, market: str, as_of: str, limit: int) -> list[Any]:
+    """日历、证据、图表共用一个有界日线窗口；同日优先 TQ，不混入未过质检的柱。"""
+    limit = max(1, min(int(limit), 1000))
+    start = _date.fromisoformat(as_of) - timedelta(days=limit * 2 + 40)
+    rows = _fetch(
+        engine,
+        "SELECT ts, open, high, low, close, volume, quality_flag, source FROM klines "
+        "WHERE symbol=:s AND market=:m AND period='1d' AND source IN ('tq','tencent') "
+        "AND adjust='qfq' AND quality_flag=1 AND ts >= :start AND ts <= :cut "
+        "ORDER BY ts DESC, CASE WHEN source='tq' THEN 0 ELSE 1 END LIMIT :n",
+        {"s": symbol, "m": market, "start": start.isoformat(), "cut": _cutoff(as_of), "n": limit * 2},
+    )
+    by_day: dict[str, Any] = {}
+    for row in rows:
+        day = normalize_day(row[0])
+        if day and day <= as_of and (day not in by_day or row[7] == 'tq'):
+            by_day[day] = row
+    return list(reversed(list(by_day.values())[:limit]))
+
 
 def trading_days(engine: Engine, symbol: str, market: str = "CN", limit: int = 400) -> dict:
     """该标的**已落库日线**的交易日（升序，最后一日 ≤ 今天）。
 
     只证明「我们库里有这一天的日线」，不证明交易所当日开市（停牌股也会缺）。
     """
-    today = datetime.now().strftime("%Y-%m-%d")
-    rows = _fetch(
-        engine,
-        "SELECT DISTINCT ts FROM klines "
-        "WHERE symbol=:s AND market=:m AND period='1d' AND source='tencent' "
-        "  AND adjust='qfq' AND ts <= :cut "
-        "ORDER BY ts DESC LIMIT :n",
-        {"s": symbol, "m": market, "cut": f"{today} 23:59:59", "n": int(limit)},
-    )
-    days: list[str] = []
-    for r in rows:
-        d = normalize_day(r[0])
-        if d and d not in days:
-            days.append(d)
-    days.reverse()
+    today = datetime.now(_CN).strftime("%Y-%m-%d")
+    rows = replay_rows(engine, symbol, market, today, limit)
+    days = [normalize_day(row[0]) for row in rows]
     return {
         "symbol": symbol,
         "market": market,
@@ -261,7 +251,7 @@ def trading_days(engine: Engine, symbol: str, market: str = "CN", limit: int = 4
         "count": len(days),
         "first": days[0] if days else None,
         "last": days[-1] if days else None,
-        "basis": "klines(tencent/qfq) 已落库日线；不等于交易所日历（停牌/缺数日同样缺）",
+        "basis": "klines(TQ优先、腾讯补缺/qfq) 已落库日线；不等于交易所日历（停牌/缺数日同样缺）",
         "today": today,
     }
 
@@ -270,15 +260,9 @@ def trading_days(engine: Engine, symbol: str, market: str = "CN", limit: int = 4
 
 def _quote_layer(engine: Engine, symbol: str, market: str, as_of: str, lookback: int) -> dict:
     cut = _cutoff(as_of)
-    rows = _fetch(
-        engine,
-        "SELECT ts, open, high, low, close, volume, quality_flag FROM klines "
-        "WHERE symbol=:s AND market=:m AND period='1d' AND source='tencent' AND adjust='qfq' "
-        "  AND ts <= :cut ORDER BY ts DESC LIMIT :n",
-        {"s": symbol, "m": market, "cut": cut, "n": int(lookback) + 1},
-    )
+    rows = replay_rows(engine, symbol, market, as_of, lookback)
     bars: list[dict[str, Any]] = []
-    for r in reversed(rows):
+    for r in rows:
         d = normalize_day(r[0])
         if not d or d > as_of:
             continue
@@ -290,26 +274,27 @@ def _quote_layer(engine: Engine, symbol: str, market: str, as_of: str, lookback:
                 "low": _round(r[3]),
                 "close": _round(r[4]),
                 "volume": _num(r[5]),
+                "source": r[7],
                 "quality_flag": int(r[6]) if r[6] is not None else None,
             }
         )
 
     future = _fetch(
         engine,
-        "SELECT COUNT(*) FROM klines "
-        "WHERE symbol=:s AND market=:m AND period='1d' AND source='tencent' "
-        "  AND adjust='qfq' AND ts > :cut",
-        {"s": symbol, "m": market, "cut": cut},
+        "SELECT COUNT(DISTINCT ts) FROM klines "
+        "WHERE symbol=:s AND market=:m AND period='1d' AND source IN ('tq','tencent') AND quality_flag=1 "
+        "  AND adjust='qfq' AND ts > :cut AND ts <= :today",
+        {"s": symbol, "m": market, "cut": cut, "today": _cutoff(datetime.now(_CN).date().isoformat())},
     )
     future_bars = int(future[0][0]) if future else 0
 
-    # 不复权分区（新浪）：证明「当时屏幕上的绝对价」
+    # 新浪不复权分区只供核对价差，不能证明旧版屏幕内容。
     raw_rows = _fetch(
         engine,
         "SELECT ts, close FROM klines "
-        "WHERE symbol=:s AND market=:m AND period='1d' AND adjust='none' AND ts <= :cut "
+        "WHERE symbol=:s AND market=:m AND period='1d' AND source='sina' AND adjust='none' AND ts BETWEEN :start AND :cut "
         "ORDER BY ts DESC LIMIT :n",
-        {"s": symbol, "m": market, "cut": cut, "n": int(lookback) + 1},
+        {"s": symbol, "m": market, "cut": cut, "start": bars[0]["date"] if bars else as_of, "n": lookback},
     )
     raw_close: dict[str, float] = {}
     for r in raw_rows:
@@ -327,11 +312,11 @@ def _quote_layer(engine: Engine, symbol: str, market: str, as_of: str, lookback:
         "changed": None,
         "note": "",
     }
-    if bars and bars[-1]["close"] is not None:
+    if bars and bars[-1]["date"] == as_of and bars[-1]["close"] is not None:
         as_of_close = bars[-1]["close"]
         revision["as_of_close"] = as_of_close
         then_close = raw_close.get(as_of)
-        if then_close is not None and as_of_close:
+        if then_close and as_of_close:
             diff_pct = (float(as_of_close) - float(then_close)) / float(then_close) * 100.0
             revision.update(
                 {
@@ -345,8 +330,8 @@ def _quote_layer(engine: Engine, symbol: str, market: str, as_of: str, lookback:
                 f"回放日不复权收盘 {round(float(then_close), 2)} 元 / 当前前复权收盘 "
                 f"{as_of_close} 元，差 {round(diff_pct, 3)}% —— "
                 + (
-                    "该标的在回放日后发生过除权除息：历史柱按当前口径重算，"
-                    "绝对价格与当时屏幕所见不同（涨跌幅/形态不受影响）。"
+                    "价格口径存在差异，可能来自除权除息或数据源差异，"
+                    "无法据此还原历史版本。"
                     if abs(diff_pct) > _REVISION_EPS_PCT
                     else "两者一致，回放日价格未见复权修订。"
                 )
@@ -371,12 +356,13 @@ def _quote_layer(engine: Engine, symbol: str, market: str, as_of: str, lookback:
             {
                 "id": f"bar:{b['date']}",
                 "date": b["date"],
-                "at": f"{b['date']} 15:00:00",
-                "state": STATE_PIT,
-                "revised": bool(revision.get("changed")) and b["date"] >= (bars[0]["date"] if bars else ""),
+                "at": None,
+                "state": STATE_RECORDED,
+                "revised": bool(raw_close.get(b["date"]) and b["close"] is not None
+                                and abs(b["close"] / raw_close[b["date"]] - 1) * 100 > _REVISION_EPS_PCT),
                 "label": f"收盘 {b['close']}",
                 "detail": f"开 {b['open']} / 高 {b['high']} / 低 {b['low']} / 量 {b['volume']}",
-                "source": "klines(tencent/qfq)",
+                "source": f"klines({b['source']}/qfq)",
                 "caliber": "price",
             }
         )
@@ -389,10 +375,10 @@ def _quote_layer(engine: Engine, symbol: str, market: str, as_of: str, lookback:
         "missing_reason": "" if bars else f"{as_of} 之前没有已落库日线（不回退到联网补造历史）",
         "items": items,
         "count": len(items),
-        "pit_count": len(items),
-        "recorded_count": 0,
+        "pit_count": 0,
+        "recorded_count": len(items),
         "unknown_count": 0,
-        "hidden_future": 0,
+        "hidden_future": future_bars,
         "unprovable": 0,
         "visible_policy": "日线 ts ≤ 回放日 23:59:59（未来一根都不返回）",
         "bars": bars,
@@ -400,7 +386,7 @@ def _quote_layer(engine: Engine, symbol: str, market: str, as_of: str, lookback:
         "future_bars": future_bars,
         "price_basis": {
             "adjust": "qfq",
-            "source": "tencent",
+            "source": sorted({b["source"] for b in bars}),
             "then_visible_adjust": "none",
             "then_visible_source": "sina",
             "then_visible_coverage": coverage,
@@ -433,14 +419,14 @@ def _capital_layer(engine: Engine, symbol: str, as_of: str) -> dict:
         "SELECT trade_date, captured_at, turnover_rate, volume_ratio, commission_ratio, "
         "       chg_pct, zjl, zjl_hb, total_buy_vol, total_sell_vol, l2_tick_num, "
         "       consecutive_limit_days, limit_up_amount, source "
-        "FROM more_info_daily WHERE symbol=:s AND trade_date <= :d "
+        "FROM more_info_daily WHERE market='CN' AND symbol=:s AND trade_date <= :d "
         "ORDER BY trade_date DESC LIMIT :n",
         {"s": symbol, "d": as_of, "n": _CAPITAL_DAYS},
     )
     items: list[dict[str, Any]] = []
     future_rows = _fetch(
         engine,
-        "SELECT COUNT(*) FROM more_info_daily WHERE symbol=:s AND trade_date > :d",
+        "SELECT COUNT(*) FROM more_info_daily WHERE market='CN' AND symbol=:s AND trade_date > :d",
         {"s": symbol, "d": as_of},
     )
     hidden = int(future_rows[0][0]) if future_rows else 0
@@ -467,18 +453,20 @@ def _capital_layer(engine: Engine, symbol: str, as_of: str) -> dict:
         if basis > as_of:
             hidden += 1
             continue
-        zjl = _num(r[6])
+        # TQ Zjl_HB 单位万元；Zjl 是另一字段，不可替代。
+        hb = _num(r[7])
+        zjl = hb * 10000 if hb is not None else None
         items.append(
             {
                 "id": f"capital:{d}",
                 "date": d,
-                "at": f"{d} 15:05:00" if state == STATE_PIT else None,
+                "at": datetime.fromtimestamp(float(r[1]), _CN).strftime("%Y-%m-%d %H:%M:%S") if captured_day else None,
                 "state": state,
                 "revised": False,
-                "label": "主力净流入 " + (f"{zjl / 1e4:.0f} 万" if zjl is not None else "无数据"),
+                "label": "主力净流入 " + _fmt_amount(zjl),
                 "detail": (
-                    f"换手 {_round(r[2])}% / 量比 {_round(r[3])} / 委比 {_round(r[4])} / "
-                    f"涨幅 {_round(r[5])}% / 主动买 {_num(r[8])} 股 / 主动卖 {_num(r[9])} 股"
+                    f"换手 {_display(_round(r[2]), '%')} / 量比 {_display(_round(r[3]))} / 委比 {_display(_round(r[4]))} / "
+                    f"涨幅 {_display(_round(r[5]), '%')} / 总买量 {_display(_num(r[8]), ' 股')} / 总卖量 {_display(_num(r[9]), ' 股')}"
                 ),
                 "values": {
                     "turnover_rate": _round(r[2]),
@@ -486,16 +474,16 @@ def _capital_layer(engine: Engine, symbol: str, as_of: str) -> dict:
                     "commission_ratio": _round(r[4]),
                     "chg_pct": _round(r[5]),
                     "net_inflow": _round(zjl),
-                    "net_inflow_hb": _round(r[7]),
+                    "net_inflow_hb": _round(zjl),
                     "total_buy_vol": _num(r[8]),
                     "total_sell_vol": _num(r[9]),
                     "l2_tick_num": _num(r[10]),
                     "consecutive_limit_days": int(r[11]) if r[11] is not None else None,
-                    "limit_up_amount": _round(r[12]),
+                    "limit_up_amount": _round(float(r[12]) * 10000) if r[12] is not None else None,
                 },
                 "source": str(r[13] or "tq_more_info"),
                 "caliber": "unknown",
-                "caliber_note": _CAPITAL_CALIBER["direction_semantics"],
+                "direction_semantics": _CAPITAL_CALIBER["direction_semantics"],
             }
         )
     items.reverse()
@@ -525,7 +513,7 @@ def _capital_layer(engine: Engine, symbol: str, as_of: str) -> dict:
 
 # ── 图层：事件（新闻/公告 + 图注）────────────────────────────────────────────
 
-def _event_layer(engine: Engine, symbol: str, as_of: str, market: str = "CN") -> dict:
+def _event_layer(engine: Engine, symbol: str, as_of: str, market: str, user_id: str) -> dict:
     code = symbol_code(symbol)
     items: list[dict[str, Any]] = []
     hidden = 0
@@ -536,7 +524,7 @@ def _event_layer(engine: Engine, symbol: str, as_of: str, market: str = "CN") ->
         rows = _fetch(
             engine,
             "SELECT id, source, title, publish_time, symbols, importance FROM news_cache "
-            "WHERE CAST(symbols AS TEXT) LIKE :pat AND publish_time <= :cut "
+            "WHERE CAST(symbols AS TEXT) LIKE :pat AND publish_time <= :cut AND created_at <= :cut "
             "ORDER BY publish_time DESC LIMIT :n",
             {"pat": f'%"{code}"%', "cut": cut, "n": _EVENT_MAX * 2},
         )
@@ -544,7 +532,7 @@ def _event_layer(engine: Engine, symbol: str, as_of: str, market: str = "CN") ->
         future_rows = _fetch(
             engine,
             "SELECT COUNT(*) FROM news_cache "
-            "WHERE CAST(symbols AS TEXT) LIKE :pat AND publish_time > :cut",
+            "WHERE CAST(symbols AS TEXT) LIKE :pat AND (publish_time > :cut OR created_at > :cut)",
             {"pat": f'%"{code}"%', "cut": cut},
         )
         hidden += int(future_rows[0][0]) if future_rows else 0
@@ -564,7 +552,7 @@ def _event_layer(engine: Engine, symbol: str, as_of: str, market: str = "CN") ->
                     "state": STATE_PIT,
                     "revised": False,
                     "label": str(r[2] or "")[:80],
-                    "detail": f"来源 {r[1]} / 重要度 {r[4]}",
+                    "detail": f"来源 {r[1]} / 重要度 {r[5]}",
                     "kind": "news",
                     "importance": int(r[5] or 0),
                     "source": str(r[1] or "news"),
@@ -572,19 +560,19 @@ def _event_layer(engine: Engine, symbol: str, as_of: str, market: str = "CN") ->
                 }
             )
 
-    if _has_table(engine, "kline_annotations"):
+    if user_id and _has_table(engine, "kline_annotations"):
         rows = _fetch(
             engine,
             "SELECT id, ts, label, note, source, color, created_at, price FROM kline_annotations "
-            "WHERE symbol=:s AND market=:m AND created_at <= :cut "
+            "WHERE user_id=:u AND instrument='stock' AND period='1d' AND symbol=:s AND market=:m AND created_at <= :cut "
             "ORDER BY created_at DESC LIMIT :n",
-            {"s": code, "m": market, "cut": cut, "n": _EVENT_MAX},
+            {"u": user_id, "s": code, "m": market, "cut": cut, "n": _EVENT_MAX},
         )
         future_rows = _fetch(
             engine,
             "SELECT COUNT(*) FROM kline_annotations "
-            "WHERE symbol=:s AND market=:m AND created_at > :cut",
-            {"s": code, "m": market, "cut": cut},
+            "WHERE user_id=:u AND instrument='stock' AND period='1d' AND symbol=:s AND market=:m AND created_at > :cut",
+            {"u": user_id, "s": code, "m": market, "cut": cut},
         )
         hidden += int(future_rows[0][0]) if future_rows else 0
         for r in rows:
@@ -630,7 +618,7 @@ def _event_layer(engine: Engine, symbol: str, as_of: str, market: str = "CN") ->
         "unknown_count": 0,
         "hidden_future": hidden,
         "unprovable": unprovable,
-        "visible_policy": "news.publish_time / kline_annotations.created_at ≤ 回放日 23:59:59",
+        "visible_policy": "新闻发布与入库时间 / kline_annotations.created_at ≤ 回放日 23:59:59",
         "note": "只按可见时间过滤；新闻正文不做摘要改写。",
     }
 
@@ -654,9 +642,9 @@ def _signal_layer(engine: Engine, symbol: str, as_of: str, user_id: str) -> dict
         "SELECT id, hypothesis_key, scope, signal_kind, symbol, trade_date, status, "
         "       status_reason, deadline, supporting, counter, first_seen_at, first_seen_state, "
         "       last_event_at, revision, created_at, updated_at "
-        "FROM decision_hypothesis WHERE symbol IN (:sym, :code) AND trade_date <= :d "
+        "FROM decision_hypothesis WHERE scope IN ('system', :scope) AND symbol IN (:sym, :code) AND trade_date <= :d "
         "ORDER BY trade_date DESC, id DESC LIMIT :n",
-        {"sym": symbol, "code": code, "d": as_of, "n": _SIGNAL_MAX * 2},
+        {"scope": f"user:{user_id}" if user_id else "system", "sym": symbol, "code": code, "d": as_of, "n": _SIGNAL_MAX * 2},
     )
     scopes = {"system"}
     if user_id:
@@ -665,8 +653,8 @@ def _signal_layer(engine: Engine, symbol: str, as_of: str, user_id: str) -> dict
     future_rows = _fetch(
         engine,
         "SELECT COUNT(*) FROM decision_hypothesis "
-        "WHERE symbol IN (:sym, :code) AND trade_date > :d",
-        {"sym": symbol, "code": code, "d": as_of},
+        "WHERE scope IN ('system', :scope) AND symbol IN (:sym, :code) AND trade_date > :d",
+        {"scope": f"user:{user_id}" if user_id else "system", "sym": symbol, "code": code, "d": as_of},
     )
     hidden_init = int(future_rows[0][0]) if future_rows else 0
 
@@ -679,7 +667,7 @@ def _signal_layer(engine: Engine, symbol: str, as_of: str, user_id: str) -> dict
             # 别人的个人假设不进这一帧（连计数都不进）
             continue
         created = _day_key(r[15])
-        basis = _day_key(r[11]) or created
+        basis = max(_day_key(r[11]) or "", created) if created else None
         if basis is None:
             unprovable += 1
             continue
@@ -691,14 +679,15 @@ def _signal_layer(engine: Engine, symbol: str, as_of: str, user_id: str) -> dict
         events = _fetch(
             engine,
             "SELECT event_type, visible_at, recorded_at FROM decision_evidence_event "
-            "WHERE hypothesis_id=:h ORDER BY seq ASC",
-            {"h": hid},
+            "WHERE hypothesis_id=:h AND scope=:scope ORDER BY seq ASC",
+            {"h": hid, "scope": scope},
         )
         support = counter = ev_hidden = 0
         status_at = "open"
         status_basis = ""
         for e in events:
-            ev_basis = _day_key(e[1]) or _day_key(e[2])
+            recorded = _day_key(e[2])
+            ev_basis = max(_day_key(e[1]) or "", recorded) if recorded else None
             if ev_basis is None:
                 continue
             if ev_basis > as_of:
@@ -720,19 +709,16 @@ def _signal_layer(engine: Engine, symbol: str, as_of: str, user_id: str) -> dict
             {
                 "id": f"hypothesis:{hid}",
                 "date": normalize_day(r[5]) or basis,
-                "at": (r[11] or str(r[15]))[:19] if (r[11] or r[15]) else None,
+                "at": str(r[11] or r[15])[:19] if (r[11] or r[15]) else None,
                 "state": state,
                 "revised": bool(revised_at),
-                "revised_at": revised_at,
                 "label": f"{r[3] or 'signal'} · {status_at}",
                 "detail": (
                     f"截至回放日：正证据 {support} 条 / 反证据 {counter} 条"
                     + (f"；期限 {r[8]}" if r[8] else "；无期限")
                     + (f"；状态依据 {status_basis}" if status_basis else "")
-                    + (f"；{r[7]}" if r[7] else "")
                 ),
                 "status_at_as_of": status_at,
-                "status_latest": str(r[6] or ""),
                 "support": support,
                 "counter": counter,
                 "scope": scope,
@@ -755,7 +741,7 @@ def _signal_layer(engine: Engine, symbol: str, as_of: str, user_id: str) -> dict
         "hidden_future": hidden,
         "unprovable": unprovable,
         "visible_policy": (
-            "first_seen_at（拿不到则 created_at）≤ 回放日；"
+            "首见及登记日均不晚于回放日；"
             "正/反证据只数可见时间 ≤ 回放日的追加事件，状态按这些事件重算"
         ),
         "note": (
@@ -778,26 +764,28 @@ def _plan_layer(engine: Engine, symbol: str, as_of: str, user_id: str) -> dict:
         "SELECT id, symbol, name, plan_kind, entry_low, entry_high, stop_loss, target_price, "
         "       max_hold_days, max_chase_pct, position_pct, valid_from, valid_to, note, status, "
         "       declared_at, created_at, cancelled_at "
-        "FROM behavior_lab_plan WHERE user_id=:u ORDER BY id DESC LIMIT 200",
-        {"u": user_id},
+        "FROM behavior_lab_plan WHERE user_id=:u AND (symbol=:code OR symbol LIKE :suffix) "
+        "ORDER BY id DESC",
+        {"u": user_id, "code": code, "suffix": f"{code}.%"},
     )
     items: list[dict[str, Any]] = []
     hidden = 0
-    items_all = 0
     for r in rows:
         if symbol_code(r[1]) != code:
             continue
-        basis = _day_key(r[15]) or _day_key(r[16])
+        created = _day_key(r[16])
+        declared = _day_key(r[15])
+        basis = max(created, declared) if created and declared else None
         if basis is None:
             continue
         if basis > as_of:
             hidden += 1
             continue
         valid_from = normalize_day(r[11]) or basis
-        if valid_from > as_of and basis > as_of:
-            hidden += 1
+        cancelled = _day_key(r[17])
+        if r[14] != "active" and not cancelled:
             continue
-        items_all += 1
+        status = "cancelled" if cancelled and cancelled <= as_of else "active"
         items.append(
             {
                 "id": f"plan:{r[0]}",
@@ -807,8 +795,8 @@ def _plan_layer(engine: Engine, symbol: str, as_of: str, user_id: str) -> dict:
                 "revised": False,
                 "label": f"{r[2] or r[3]}（{r[3]}）",
                 "detail": (
-                    f"买区 {r[4]}~{r[5]} / 防守 {r[6]} / 目标 {r[7]} / "
-                    f"限期 {r[11]}~{r[12]}"
+                    f"买区 {_display(r[4])}~{_display(r[5])} / 防守 {_display(r[6])} / 目标 {_display(r[7])} / "
+                    f"限期 {_display(r[11])}~{_display(r[12])}"
                     + (f" / {r[13]}" if r[13] else "")
                 ),
                 "plan_kind": r[3],
@@ -818,7 +806,7 @@ def _plan_layer(engine: Engine, symbol: str, as_of: str, user_id: str) -> dict:
                 "target_price": _num(r[7]),
                 "valid_from": valid_from,
                 "valid_to": normalize_day(r[12]),
-                "status": r[14],
+                "status": status,
                 "source": "behavior_lab_plan",
                 "caliber": "user_declared",
             }
@@ -837,7 +825,7 @@ def _plan_layer(engine: Engine, symbol: str, as_of: str, user_id: str) -> dict:
         "unknown_count": 0,
         "hidden_future": hidden,
         "unprovable": 0,
-        "visible_policy": "declared_at（拿不到则 created_at）≤ 回放日 23:59:59，且只读本人 user_id",
+        "visible_policy": "declared_at 和 created_at 均≤ 回放日 23:59:59，且只读本人 user_id",
         "note": "计划是用户自己声明的，不是系统建议；本模块不据此下单。",
     }
 
@@ -850,10 +838,11 @@ def _ai_layer(engine: Engine, symbol: str, as_of: str, user_id: str) -> dict:
     code = symbol_code(symbol)
     rows = _fetch(
         engine,
-        "SELECT id, agent_name, stock_symbol, analysis_date, title, status, created_at, user_id "
-        "FROM analysis_history WHERE analysis_date <= :d "
+        "SELECT id, agent_name, stock_symbol, analysis_date, title, status, created_at, user_id, updated_at "
+        "FROM analysis_history WHERE analysis_date <= :d AND user_id=:u "
+        "AND stock_symbol IN (:sym, :code, '*') "
         "ORDER BY analysis_date DESC, id DESC LIMIT :n",
-        {"d": as_of, "n": 400},
+        {"u": user_id or None, "sym": symbol, "code": code, "d": as_of, "n": 400},
     )
     items: list[dict[str, Any]] = []
     hidden = 0
@@ -863,13 +852,13 @@ def _ai_layer(engine: Engine, symbol: str, as_of: str, user_id: str) -> dict:
         if sym not in (symbol, code, "*"):
             continue
         owner = str(r[7] or "")
-        if owner and user_id and owner != user_id:
+        if owner and owner != user_id:
             continue
         created = _day_key(r[6])
         if not created:
             unprovable += 1
             continue
-        if created > as_of:
+        if created > as_of or (_day_key(r[8]) or created) > as_of:
             # 正文写的是回放日之前的事，但生成时间在回放日之后 → 当时看不到
             hidden += 1
             continue
@@ -908,19 +897,20 @@ def _ai_layer(engine: Engine, symbol: str, as_of: str, user_id: str) -> dict:
 
 # ── 图层：持仓 / 观察池 ──────────────────────────────────────────────────────
 
-def _position_layer(engine: Engine, symbol: str, as_of: str, user_id: str, last_close: float | None) -> dict:
+def _position_layer(engine: Engine, symbol: str, as_of: str, user_id: str, last_close: float | None,
+                    *, include_current: bool, allow_lab: bool) -> dict:
     if not user_id:
         return _empty_layer("position", "未识别账号，不读取任何个人持仓")
     code = symbol_code(symbol)
     items: list[dict[str, Any]] = []
     caveats: list[str] = []
 
-    if _has_table(engine, "positions") and _has_table(engine, "stocks"):
+    if include_current and _has_table(engine, "positions") and _has_table(engine, "stocks"):
         rows = _fetch(
             engine,
             "SELECT p.id, p.cost_price, p.quantity, p.defense_price, p.invested_amount, "
             "       s.symbol, s.name FROM positions p JOIN stocks s ON s.id = p.stock_id "
-            "WHERE p.user_id=:u",
+            "WHERE p.user_id=:u AND s.user_id=:u AND s.market='CN'",
             {"u": user_id},
         )
         for r in rows:
@@ -939,7 +929,7 @@ def _position_layer(engine: Engine, symbol: str, as_of: str, user_id: str, last_
                     "revised": False,
                     "label": f"{r[6] or r[5]} 持仓 {r[2]} 股",
                     "detail": (
-                        f"成本 {cost} / 回放日收盘 {last_close} / 浮动 {pnl_pct}%"
+                        f"当前成本 {_display(cost)} / 回放日收盘 {_display(last_close)} / 假设对比 {_display(pnl_pct, '%')}"
                         + (f" / 防守线 {r[3]}" if r[3] is not None else " / 未设防守线")
                     ),
                     "cost_price": cost,
@@ -953,15 +943,27 @@ def _position_layer(engine: Engine, symbol: str, as_of: str, user_id: str, last_
             )
         caveats.append("持仓表是当前态，没有历史版本：回放日是否已持有、当时数量与成本均无法证明。")
 
-    # 已授权交割单可以重建「截至回放日」的持仓（唯一可证 PIT 的持仓来源）
+    # 只汇总授权范围内的变动，不假定期初余额为零。
     journal = {"available": False, "pit": False, "net_quantity": None,
                "buy_quantity": None, "sell_quantity": None, "trades": 0, "reason": ""}
-    if _has_table(engine, "trade_journal_trade"):
+    if not allow_lab:
+        journal["reason"] = "无行为实验室权限，不读取交割单"
+    elif all(_has_table(engine, table) for table in (
+        "trade_journal_trade", "trade_journal_import", "trade_journal_consent",
+    )):
+        from src.core.behavior_lab.consent import CONSENT_SCOPE
+
+        # 在同一条 SELECT 内校验账号、原批次、用途、现行授权与历史时点。
         rows = _fetch(
             engine,
-            "SELECT symbol, side, quantity FROM trade_journal_trade "
-            "WHERE user_id=:u AND authorized=1 AND trade_date <= :d",
-            {"u": user_id, "d": as_of},
+            "SELECT t.symbol, t.side, t.quantity FROM trade_journal_trade t "
+            "JOIN trade_journal_import b ON b.id=t.import_id AND b.user_id=t.user_id "
+            "JOIN trade_journal_consent c ON c.id=b.consent_id AND c.user_id=b.user_id "
+            "WHERE t.user_id=:u AND t.authorized=1 AND t.trade_date <= :d "
+            "AND b.status='authorized' AND b.revoked_at IS NULL "
+            "AND c.scope=:scope AND c.revoked_at IS NULL AND c.granted_at <= b.authorized_at "
+            "AND b.authorized_at <= :cut AND b.created_at <= :cut AND t.created_at <= :cut",
+            {"u": user_id, "d": as_of, "scope": CONSENT_SCOPE, "cut": _cutoff(as_of)},
         )
         # 交割单代码带交易所后缀（600000.SH），与裸码比对前必须归一化，
         # 否则「明明有授权成交，却判成无法重建持仓」。
@@ -976,7 +978,7 @@ def _position_layer(engine: Engine, symbol: str, as_of: str, user_id: str, last_
                 "sell_quantity": sell,
                 "net_quantity": buy - sell,
                 "trades": len(rows),
-                "reason": "按本人已授权交割单重建（逐笔授权可回查）",
+                "reason": "已授权成交净变动，不代表完整持仓或期初余额",
             }
         else:
             journal["reason"] = "没有截至回放日的已授权交割单（或未授权），无法重建当时持仓"
@@ -984,10 +986,10 @@ def _position_layer(engine: Engine, symbol: str, as_of: str, user_id: str, last_
         journal["reason"] = "交割单表不存在（迁移 270 未应用），无法重建当时持仓"
 
     watch: list[dict[str, Any]] = []
-    if _has_table(engine, "stocks"):
+    if include_current and _has_table(engine, "stocks"):
         rows = _fetch(
             engine,
-            "SELECT id, symbol, name FROM stocks WHERE user_id=:u LIMIT 500",
+            "SELECT id, symbol, name FROM stocks WHERE user_id=:u AND market='CN'",
             {"u": user_id},
         )
         for r in rows:
@@ -1003,7 +1005,7 @@ def _position_layer(engine: Engine, symbol: str, as_of: str, user_id: str, last_
         "label": PILLAR_LABEL["position"],
         "priority": PILLAR_ORDER["position"],
         "available": available,
-        "missing_reason": "" if available else "该标的既不在当前持仓/观察池，也没有已授权交割单",
+        "missing_reason": "" if available else "无可见记录；当前持仓与观察池须另行开启对照",
         "items": items,
         "count": len(items),
         "pit_count": 0,
@@ -1012,12 +1014,13 @@ def _position_layer(engine: Engine, symbol: str, as_of: str, user_id: str, last_
         "hidden_future": 0,
         "unprovable": 0,
         "visible_policy": (
-            "持仓/观察池是当前态（pit=false）；只有已授权交割单可按成交日期重建净持仓"
+            "持仓/观察池是当前态（pit=false）；仅统计已授权成交净变动"
         ),
         "journal": journal,
+        "include_current": include_current,
         "watchlist": watch,
         "caveats": caveats,
-        "note": "不会把「今天的持仓」画成「那一天就持有」；PIT 持仓只认已授权交割单。",
+        "note": "不会把「今天的持仓」画成「那一天就持有」；授权成交仅代表已确认部分的净变动。",
     }
 
 
@@ -1034,14 +1037,15 @@ def _market_context(engine: Engine, as_of: str) -> dict:
         rows = _fetch(
             engine,
             "SELECT trade_date, code, name, close, prev_close FROM index_daily "
-            "WHERE code='000001' ORDER BY trade_date DESC LIMIT 40",
+            "WHERE code='000001' AND market='CN' AND trade_date <= :d ORDER BY trade_date DESC LIMIT 40",
+            {"d": as_of},
         )
         seq = []
         for r in rows:
             d = normalize_day(r[0])
             if d and d <= as_of:
                 seq.append((d, _num(r[3]), _num(r[4])))
-        if seq:
+        if seq and seq[0][0] == as_of and seq[0][1] is not None:
             seq.reverse()
             closes = [c for _, c, _ in seq if c is not None]
             close = closes[-1] if closes else None
@@ -1069,8 +1073,8 @@ def _market_context(engine: Engine, as_of: str) -> dict:
             engine,
             "SELECT trade_date, limit_up_count, broken_count, break_rate_pct, "
             "       limit_up_max_streak, phase_label, source FROM market_replay_daily "
-            "WHERE market='CN' AND trade_date <= :d ORDER BY trade_date DESC LIMIT 5",
-            {"d": compact_day(as_of)},
+            "WHERE market='CN' AND trade_date=:d AND quality='ok' AND created_at <= :cut",
+            {"d": compact_day(as_of), "cut": _cutoff(as_of)},
         )
         for r in rows:
             d = normalize_day(r[0])
@@ -1087,7 +1091,7 @@ def _market_context(engine: Engine, as_of: str) -> dict:
                 }
                 break
         if out["breadth"] is None:
-            out["notes"].append("market_replay_daily 在回放日及之前没有行（不补 0）")
+            out["notes"].append("market_replay_daily 回放日无完整可见快照（不补 0）")
     else:
         out["notes"].append("market_replay_daily 表不存在，涨停宽度 unavailable")
 
@@ -1110,7 +1114,7 @@ def _alerts(
 ) -> list[dict[str, Any]]:
     alerts: list[dict[str, Any]] = []
     bars = quote.get("bars") or []
-    last_close = bars[-1]["close"] if bars else None
+    last_close = bars[-1]["close"] if bars and bars[-1]["date"] == as_of else None
     prev_close = bars[-2]["close"] if len(bars) > 1 else None
     pct = None
     if last_close is not None and prev_close:
@@ -1122,20 +1126,20 @@ def _alerts(
                 "id": "price-swing",
                 "level": "warn" if abs(pct) < 9.5 else "risk",
                 "kind": "price",
-                "text": f"回放日振幅较大：较前收 {pct:+.2f}%（{prev_close} → {last_close}）",
+                "text": f"回放日涨跌幅较大：较前收 {pct:+.2f}%（{prev_close} → {last_close}）",
                 "evidence": {"date": as_of, "prev_close": prev_close, "close": last_close,
-                             "source": "klines(tencent/qfq)"},
+                             "source": "klines(TQ优先、腾讯补缺/qfq)"},
             }
         )
 
     cap_items = capital.get("items") or []
-    if not cap_items:
+    if not capital.get("has_as_of_row"):
         alerts.append(
             {
                 "id": "capital-missing",
                 "level": "info",
                 "kind": "gap",
-                "text": "回放日没有资金快照行：不补 0，资金面按「无数据」处理",
+                "text": capital.get("missing_reason") or "回放日没有资金快照行：不补 0，资金面按「无数据」处理",
                 "evidence": {"date": as_of, "layer": "capital"},
             }
         )
@@ -1145,21 +1149,22 @@ def _alerts(
         if today and prev:
             a = (today.get("values") or {}).get("net_inflow")
             b = (prev.get("values") or {}).get("net_inflow")
-            if a is not None and b is not None and (a > 0) != (b > 0):
+            if a is not None and b is not None and a * b < 0:
                 alerts.append(
                     {
                         "id": "capital-flip",
                         "level": "warn",
                         "kind": "capital",
-                        "text": f"主力净额方向与前一日相反（{b} → {a}，TQ L2 口径，非逐笔方向）",
+                        "text": f"主力净额符号较上一条快照变化（{_fmt_amount(b)} → {_fmt_amount(a)}，TQ L2 口径，非逐笔方向）",
                         "evidence": {"date": as_of, "prev": prev["date"],
-                                     "caliber": "unknown", "source": "more_info_daily"},
+                                     "caliber": "unknown", "direction_semantics": _CAPITAL_CALIBER["direction_semantics"],
+                                     "source": "more_info_daily"},
                     }
                 )
 
     new_signals = [
         i for i in (signals.get("items") or [])
-        if i["date"] == as_of and not i.get("revised")
+        if i["date"] == as_of
     ]
     if new_signals:
         alerts.append(
@@ -1185,6 +1190,8 @@ def _alerts(
 
     if last_close is not None:
         for p in plans.get("items") or []:
+            if p["status"] != "active":
+                continue
             if p.get("valid_from") and p["valid_from"] > as_of:
                 continue
             if p.get("valid_to") and as_of > p["valid_to"]:
@@ -1299,7 +1306,7 @@ def _tasks(frame: dict[str, Any], alerts: list[dict[str, Any]]) -> list[dict[str
     ai = frame["layers"]["ai"]
     positions = frame["layers"]["position"]
     market = frame["market_context"]
-    last_close = quote["bars"][-1]["close"] if quote.get("bars") else None
+    last_close = quote["revision_check"]["as_of_close"]
 
     def st(ok: bool, warn: bool = False) -> str:
         if ok:
@@ -1314,11 +1321,12 @@ def _tasks(frame: dict[str, Any], alerts: list[dict[str, Any]]) -> list[dict[str
 
     idx = market.get("index")
     breadth = market.get("breadth")
+    today_events = [i for i in events["items"] if i["date"] == frame["as_of"]]
     market_items = [
         item(
             "指数位置（上证综指收盘 / MA5 / MA20）",
             st(bool(idx)),
-            f"{idx['close']} / MA5 {idx['ma5']} / MA20 {idx['ma20']}" if idx else "无指数数据",
+            f"{idx['close']} / MA5 {_display(idx['ma5'])} / MA20 {_display(idx['ma20'])}" if idx else "无指数数据",
         ),
         item(
             "涨停宽度与炸板率",
@@ -1335,8 +1343,8 @@ def _tasks(frame: dict[str, Any], alerts: list[dict[str, Any]]) -> list[dict[str
         ),
         item(
             "当日可见事件",
-            st(bool(events.get("count"))),
-            f"{events.get('count', 0)} 条（未来 {events.get('hidden_future', 0)} 条已隐藏）",
+            st(bool(today_events)),
+            f"{len(today_events)} 条（未来 {events.get('hidden_future', 0)} 条已隐藏）",
         ),
     ]
 
@@ -1359,18 +1367,18 @@ def _tasks(frame: dict[str, Any], alerts: list[dict[str, Any]]) -> list[dict[str
         ),
         item(
             "回放日事件催化",
-            st(bool(events.get("count"))),
-            f"{events.get('count', 0)} 条",
+            st(bool(today_events)),
+            f"{len(today_events)} 条",
         ),
     ]
 
     journal = positions.get("journal") or {}
     position_items = [
         item(
-            "当时的持仓（PIT）",
+            "截至当日的授权成交",
             st(bool(journal.get("available"))),
             (
-                f"已授权交割单净持仓 {journal.get('net_quantity')} 股（买 {journal.get('buy_quantity')} / "
+                f"已授权交割单净变动 {journal.get('net_quantity')} 股（买 {journal.get('buy_quantity')} / "
                 f"卖 {journal.get('sell_quantity')}）"
                 if journal.get("available") else (journal.get("reason") or "无法重建")
             ),
@@ -1379,8 +1387,7 @@ def _tasks(frame: dict[str, Any], alerts: list[dict[str, Any]]) -> list[dict[str
             "当前持仓成本（非 PIT）",
             st(bool(positions.get("items"))),
             (
-                f"成本 {positions['items'][0]['cost_price']} / 回放日收盘 {last_close} / "
-                f"浮动 {positions['items'][0].get('pnl_pct')}%"
+                "；".join(row["detail"] for row in positions["items"])
                 if positions.get("items") else "该标的当前不在持仓"
             ),
         ),
@@ -1396,11 +1403,14 @@ def _tasks(frame: dict[str, Any], alerts: list[dict[str, Any]]) -> list[dict[str
         ),
     ]
 
+    if not positions.get("include_current"):
+        position_items = [position_items[0], position_items[-1]]
+
     review_items = [
         item(
             "价格与成交量（回放日）",
-            st(bool(quote.get("bars"))),
-            f"收盘 {last_close} / {quote.get('bar_count')} 根已加载 / 未来 {quote.get('future_bars')} 根已隐藏",
+            st(last_close is not None),
+            f"收盘 {_display(last_close)} / {quote.get('bar_count')} 根已加载 / 未来 {quote.get('future_bars')} 根已隐藏",
         ),
         item(
             "AI 分析（按生成时刻）",
@@ -1469,29 +1479,34 @@ def build_frame(
     lookback_days: int = 120,
     user_id: str = "",
     include_backfilled: bool = False,
+    include_current: bool = False,
+    allow_lab: bool = True,
+    allow_l2: bool = True,
 ) -> dict:
     """装配回放日的一帧证据。
 
     `include_backfilled=True` **不会**把未来行塞进 `items`（那会破坏「隐藏未来」）；
-    它只把「写库时间晚于回放日、但业务日期 ≤ 回放日」的行单独放进各层
-    `backfilled[]`，并清点条数，供复盘时明确区分「当时可见」与「后来补录」。
+    仅提供隐藏的行数，不返回未来内容。
     """
     day = normalize_day(as_of)
-    if not day:
+    if not day or day > datetime.now(_CN).date().isoformat():
         raise ValueError(f"as_of 不是合法日期: {as_of!r}")
     sym = str(symbol or "").strip().upper()
-    if not sym:
-        raise ValueError("symbol 不能为空")
+    if market != "CN" or not (sym.isascii() and sym.isdigit() and len(sym) == 6):
+        raise ValueError("回放仅支持六位 A 股代码")
     lookback = max(5, min(int(lookback_days or 120), 1000))
 
     quote = _quote_layer(engine, sym, market, day, lookback)
-    last_close = quote["bars"][-1]["close"] if quote.get("bars") else None
-    capital = _capital_layer(engine, sym, day)
-    events = _event_layer(engine, sym, day, market)
+    last_close = quote["revision_check"]["as_of_close"]
+    capital = (_capital_layer(engine, sym, day) if allow_l2
+               else _empty_layer("capital", "无 L2 权限，不读取资金快照"))
+    events = _event_layer(engine, sym, day, market, user_id)
     signals = _signal_layer(engine, sym, day, user_id)
-    plans = _plan_layer(engine, sym, day, user_id)
+    plans = (_plan_layer(engine, sym, day, user_id) if allow_lab
+             else _empty_layer("plan", "无行为实验室权限，不读取个人计划"))
     ai = _ai_layer(engine, sym, day, user_id)
-    positions = _position_layer(engine, sym, day, user_id, last_close)
+    positions = _position_layer(engine, sym, day, user_id, last_close,
+                                include_current=include_current, allow_lab=allow_lab)
     market_ctx = _market_context(engine, day)
 
     layers = {
@@ -1537,7 +1552,7 @@ def build_frame(
         "as_of": day,
         "cutoff": _cutoff(day),
         "lookback_days": lookback,
-        "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "generated_at": datetime.now(_CN).strftime("%Y-%m-%d %H:%M:%S"),
         "layers": layers,
         "layer_order": [x["pillar"] for x in order],
         "hidden_total": hidden_total,
@@ -1548,8 +1563,8 @@ def build_frame(
         "tasks": [],
         "honesty": {
             "future_hidden": "可见时间晚于回放日的行一律不返回，只计数",
-            "revised_flagged": "回放日之后被改写的行标 revised + revised_at（不重建历史版本）",
-            "current_state": "持仓/观察池是当前态，pit=false；PIT 持仓只认已授权交割单",
+            "revised_flagged": "回放日之后被改写的行标 revised（不重建历史版本）",
+            "current_state": "持仓/观察池是当前态，pit=false；授权成交仅代表已确认部分的净变动",
             "missing_not_zero": "缺数据写 available=false / missing_reason，绝不补 0",
             "price_basis": quote.get("revision_check", {}).get("note", ""),
         },

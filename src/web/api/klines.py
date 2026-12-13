@@ -1,7 +1,7 @@
 import logging
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
 import concurrent.futures
@@ -616,13 +616,15 @@ def _normalize_as_of(raw: str | None) -> str | None:
 
     传了非法值一律 400（不静默忽略）：否则用户以为在看历史，实际拿到实时序列。
     """
-    if raw is None or str(raw).strip() == "":
+    if raw is None:
         return None
     s = str(raw).strip()
     if len(s) == 8 and s.isdigit():
         s = f"{s[:4]}-{s[4:6]}-{s[6:8]}"
     try:
-        d = date.fromisoformat(s[:10])
+        d = date.fromisoformat(s)
+        if s != d.isoformat():
+            raise ValueError
     except ValueError as exc:
         raise HTTPException(400, "as_of 必须是 YYYY-MM-DD 或 YYYYMMDD") from exc
     today = datetime.now(ZoneInfo(_APP_TZ)).date()
@@ -638,10 +640,7 @@ def get_klines(
     days: int = 60,
     interval: str = "1d",
     instrument: Literal["auto", "stock", "index"] = "auto",
-    as_of: str | None = Query(
-        None,
-        description="P3b 回放日（YYYY-MM-DD）：严格截断到该日收盘，未来一根不返回；只读已落库日线，不联网补造历史",
-    ),
+    as_of: str | None = None,
 ):
     """K 线主数据（60s 缓存 + 同 key 单飞，防图表轮询风暴打爆取数链）。
 
@@ -662,8 +661,10 @@ def get_klines(
         hit = _kl_cache.get(key)          # 双重检查：等锁期间别人可能已算完
         if hit and _time.time() - hit[0] < _KL_TTL_S:
             return hit[1]
-        data = (_get_klines_uncached(symbol, market, days, interval, as_of=as_of_day) if instrument == "auto"
-                else _get_klines_uncached(symbol, market, days, interval, instrument=instrument, as_of=as_of_day))
+        options: dict[str, str] = {} if instrument == "auto" else {"instrument": instrument}
+        if as_of_day:
+            options["as_of"] = as_of_day
+        data = _get_klines_uncached(symbol, market, days, interval, **options)
         # 2026-11-17: 日线响应挂内容摘要(与每根 OHLC/顺序绑定), 供只读分型端点
         # `GET /{symbol}/chan-structure` 校验"算的是不是这张图"。仅 1d 生效。
         attach_snapshot_digest(data)
@@ -688,6 +689,8 @@ def _get_klines_uncached(
     from src.web.api.market import MARKET_INDICES
 
     is_index = instrument == "index" or (instrument == "auto" and any(idx["symbol"] == symbol for idx in MARKET_INDICES))
+    if is_index and as_of:
+        raise HTTPException(400, "回放仅支持已落库的个股日线，不请求实时指数")
     if is_index:
         # 云服务器东财必失败(502) → 直接腾讯K线,避免每次白等 10s 超时
         import logging
@@ -765,13 +768,6 @@ def _get_klines_uncached(
                 for b in bars
             ]
             klines = _aggregate_klines(raw, interval)
-            if as_of:
-                # 回放模式: 只保留该日及之前; 窗口外没有就是没有, 不拿相邻日凑
-                klines = [k for k in klines if str(getattr(k, "date", ""))[:10] <= as_of]
-                if not klines:
-                    raise RuntimeError(
-                        f"回放日 {as_of} 之前的指数日线不在供应商窗口内（不回退补造）"
-                    )
             body = {
                 "symbol": symbol,
                 "market": market_code.value,
@@ -780,10 +776,6 @@ def _get_klines_uncached(
                 "klines": _serialize_klines(klines),
                 "is_index": True,
             }
-            if as_of:
-                body["as_of"] = as_of
-                body["caliber_note"] = "回放模式: 指数日线按供应商返回窗口截断到 as_of"
-                return body
             # 指数同口径(2026-10-12): 末根为今日 → 标 live(+ partial 视交易时段)
             idx_state, idx_meta = _annotate_index_today(klines, interval, market_code)
             if idx_state:
@@ -804,7 +796,7 @@ def _get_klines_uncached(
             raise HTTPException(503, f"指数K线不可用({symbol}): {e}")
 
     # 1. 优先查 PG klines hypertable(快, ~70ms)
-    pg_klines, pg_asof = _pg_klines(symbol, market_code, days, as_of=as_of)
+    pg_klines, pg_asof = _pg_klines(symbol, market_code, days, **({"as_of": as_of} if as_of else {}))
     if pg_klines is not None:
         klines = _aggregate_klines(pg_klines, interval)
         if as_of:
@@ -822,7 +814,7 @@ def _get_klines_uncached(
                 "klines": _serialize_klines(klines),
                 "source": "pg_klines_hypertable",
                 "as_of": as_of,
-                "asof": as_of,
+                "asof": pg_asof,
                 "is_index": False,
                 "replay": True,
                 "today_bar": "missing",
@@ -885,8 +877,8 @@ def _pg_klines(symbol: str, market_code, days: int, as_of: str | None = None):
     命中且厚度足够(≥min(30,days))且新鲜返回 (KlineData 列表, asof日期串),
     否则 (None, None) → 联网。
 
-    `as_of`（P3b 回放）：窗口改成 `[as_of-days, as_of 23:59:59]`，跳过"陈旧快照"
-    新鲜度判定（历史本来就旧），厚度门槛降到 5 根；查不到返回 (None, None)，
+    `as_of`（P3b 回放）：与证据帧共用 TQ 优先的历史窗口，跳过"陈旧快照"
+    新鲜度判定（历史本来就旧），厚度门槛降到 1 根；查不到返回 (None, None)，
     调用方对回放**不回退联网**（联网只会拿到今天的口径，等于事后重算）。
 
     2026-09-07 P2 陈旧快照 failover: 最新 bar 早于今天-12天(覆盖春节级长假)
@@ -897,7 +889,7 @@ def _pg_klines(symbol: str, market_code, days: int, as_of: str | None = None):
     前端图表/下游指标必须吃前复权序列, 严禁混入 none 原始价(0.7 勘查的
     混存污染形态)。旧库无 adjust 列时查询异常 → (None, None) → 联网。
     """
-    from datetime import datetime, time as _time_cls, timedelta, timezone
+    from datetime import datetime, timedelta, timezone
 
     from sqlalchemy import text
 
@@ -905,29 +897,13 @@ def _pg_klines(symbol: str, market_code, days: int, as_of: str | None = None):
         from src.web.database import engine as _engine
 
         if as_of:
-            try:
-                end = datetime.combine(
-                    date.fromisoformat(as_of), _time_cls(23, 59, 59)
-                )
-            except ValueError:
-                return None, None
-            cutoff = end - timedelta(days=days)
+            from src.core.time_machine import replay_rows
+            from src.db.session import get_write_engine
+
+            rows = replay_rows(get_write_engine(), symbol, market_code.value, as_of, days)
         else:
-            end = None
             cutoff = datetime.now(timezone.utc) - timedelta(days=days)
-        with _engine.connect() as conn:
-            if end is not None:
-                rows = conn.execute(
-                    text(
-                        "SELECT ts, open, high, low, close, volume "
-                        "FROM klines "
-                        "WHERE symbol=:s AND market=:m AND period='1d' AND source='tencent' "
-                        "  AND adjust='qfq' AND ts >= :c AND ts <= :e "
-                        "ORDER BY ts ASC"
-                    ),
-                    {"s": symbol, "m": market_code.value, "c": cutoff, "e": end},
-                ).fetchall()
-            else:
+            with _engine.connect() as conn:
                 rows = conn.execute(
                     text(
                         "SELECT ts, open, high, low, close, volume "
@@ -973,7 +949,9 @@ def _pg_klines(symbol: str, market_code, days: int, as_of: str | None = None):
                 return None, None  # 陈旧快照 → 联网(与 TQ 陈旧快照同策略)
             return klines, asof
         return None, None
-    except Exception:
+    except Exception as exc:
+        if as_of:
+            raise HTTPException(503, "历史日线读取失败") from exc
         return None, None
 
 
