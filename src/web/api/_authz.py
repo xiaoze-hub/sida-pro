@@ -36,7 +36,7 @@ def require_capability(code: str) -> Callable[..., None]:
     """返回一个 FastAPI 依赖：校验当前用户对「能力目录」里的某项能力有权使用。
 
     与 `require_perm` 的区别：能力码是产品语言（`review.behavior_lab` /
-    `tracking.price_alert`），判定仍落到 `core.capability_tiers` →
+    `tracking.alert`），判定仍落到 `core.capability_tiers` →
     `permissions` / `free_tier`，所以不会出现第二套口径。
     """
 

@@ -141,16 +141,16 @@ def test_legacy_review_is_open_by_default_but_marked_compat():
 
 
 def test_price_alert_keeps_free_quota_for_member():
-    m = ct.decide_for_user(_u("member"), "tracking.price_alert", None)
+    m = ct.decide_for_user(_u("member"), "tracking.alert", None)
     assert m["allowed"] is True and m["source"] == "legacy_quota"
-    p = ct.decide_for_user(_u("pro"), "tracking.price_alert", None)
+    p = ct.decide_for_user(_u("pro"), "tracking.alert", None)
     assert p["allowed"] is True and p["source"] == "role"
 
 
 def test_gap_report_lists_legacy_open_items(db):
     kinds = {row["code"]: row["kind"] for row in ct.gap_report(db)}
     assert kinds.get("review.behavior_lab") == "legacy_open"
-    assert kinds.get("tracking.price_alert") == "legacy_open"
+    assert kinds.get("tracking.alert") == "legacy_open"
     # 免费查询不该被报成缺口
     assert "query.quote" not in kinds
 
@@ -165,8 +165,8 @@ def test_override_pro_denies_member_and_allows_pro(db):
 
 
 def test_override_free_can_open_a_pro_tracking_capability(db):
-    ct.save_config(db, {"tracking.price_alert": "free"}, actor="owner")
-    out = ct.decide_for_user(_u("member"), "tracking.price_alert", db)
+    ct.save_config(db, {"tracking.alert": "free"}, actor="owner")
+    out = ct.decide_for_user(_u("member"), "tracking.alert", db)
     assert out["allowed"] is True and out["source"] == "override_free"
     assert out["tier"] == "free"
 

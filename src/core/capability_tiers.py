@@ -106,7 +106,7 @@ CAPABILITIES: tuple[Capability, ...] = (
                perm="view_quotes", note="历史逐日只读回放（P3b），严格隐藏未来"),
 
     # ── 持续跟踪：Pro 不限；免费账号保留既有额度（兼容存量）────────────
-    Capability("tracking.price_alert", "价格预警", "持续跟踪", "tracking", "pro", "quota",
+    Capability("tracking.alert", "价格预警", "持续跟踪", "tracking", "pro", "quota",
                free_allowance="免费账号条数上限见「账户方案」实时值",
                overridable=True, note="规则创建走 permissions.check_alert_quota；Pro 不限条数"),
 

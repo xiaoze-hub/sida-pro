@@ -71,7 +71,7 @@
 ## 6. 兼容存量权益（验收线）
 
 1. 默认配置下，P4b 上线前后**同一账号的可用能力集合不变**（`override` 默认为空）。
-2. `review.behavior_lab` / `tracking.price_alert` 在 `gaps` 里显式标 `legacy_open`，
+2. `review.behavior_lab` / `tracking.alert` 在 `gaps` 里显式标 `legacy_open`，
    页面标「兼容存量」，不假装已收紧。
 3. 收费与开通链路零改动：`plan_catalog`、兑换码、人工开通、`PRO_CONTACT_WECHAT` 均未触碰；
    `/api/tiers` 仍无价格字段。

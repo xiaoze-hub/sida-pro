@@ -6,7 +6,7 @@
   决策与资金 / API 接口」），每项指回真实判定——`permissions` 权限点与免费档试用、`free_tier`
   额度、`skills_gateway.OPEN_SKILLS` 档位；不另立一套口径。
 - **兼容存量**：默认配置不回收任何已有访问。个人行为实验室（`review.behavior_lab`）与价格预警
-  （`tracking.price_alert`）目录口径为 Pro，但当前分别按 `legacy_free` / `legacy_quota` 继续开放，
+  （`tracking.alert`）目录口径为 Pro，但当前分别按 `legacy_free` / `legacy_quota` 继续开放，
   在 `gaps` 与前端显式标「兼容存量」，不假装已收紧。
 - **API**：`GET /api/capabilities`（登录，逐项 `allowed/source/trial_remaining/legacy_compat`）、
   `GET/PUT /api/admin/capabilities`（owner，矩阵 + 差异 + 运行时覆盖，中间件 + `require_owner` 双保险，
