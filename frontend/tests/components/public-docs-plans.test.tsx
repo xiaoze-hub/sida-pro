@@ -6,7 +6,7 @@ import Tiers from '@/pages/Tiers'
 import Developers from '@/pages/Developers'
 import { COMMUNITY_REPOSITORY, PROJECT_REPOSITORY } from '@/lib/product-links'
 
-const api = vi.hoisted(() => ({ fetchTiers: vi.fn(), fetchProApplyStatus: vi.fn(), applyPro: vi.fn(), isAuthenticated: vi.fn(), fetchAPI: vi.fn(), getMyPermissions: vi.fn(), getToken: vi.fn() }))
+const api = vi.hoisted(() => ({ fetchTiers: vi.fn(), fetchProApplyStatus: vi.fn(), applyPro: vi.fn(), isAuthenticated: vi.fn(), fetchAPI: vi.fn(), getMyPermissions: vi.fn(), getToken: vi.fn(), fetchCapabilities: vi.fn() }))
 vi.mock('@sida/api', () => api)
 vi.mock('@/hooks/useI18n', () => ({ useI18n: () => ({ t: (key: string) => key === 'developers.title' ? '开发者文档' : key }) }))
 const tiers = {
@@ -31,6 +31,8 @@ beforeEach(() => {
   api.applyPro.mockResolvedValue({ status: 'pending' })
   api.fetchAPI.mockResolvedValue(catalog)
   api.getMyPermissions.mockResolvedValue({ role: 'member' })
+  // P4b: 档位页登录后会读「我的能力」；未登录路径不应被它阻塞。
+  api.fetchCapabilities.mockResolvedValue({ role: 'member', groups: [], capabilities: [] })
   localStorage.clear()
 })
 afterEach(() => { cleanup(); vi.unstubAllGlobals() })
