@@ -1,5 +1,15 @@
 ## [未发布]
 
+### test-能力分层主线独立反例：整条路由门禁 / 脏配置 / 兼容存量边界（2026-12-13）
+
+- 新增 `tests/test_capability_tiers_review.py` 3 条反例（终验写，独立于阶段自带用例）：
+  ①owner 收紧 `review.behavior_lab` 后，`/api/behavior-lab` 下 `consent/imports/plans/latest`
+  **四个读端点全部** 403 + `pro_guide`（防止只挡一个端点做成假门禁），pro 账号不被误挡；
+  ②绕过 PUT 直接往 `app_settings` 写脏 JSON 把 `decision.dark` 改成 free —— 配置层过滤生效，
+  商业权限点仍按既有口径（免费账号走试用），不因脏配置被打开；
+  ③收紧个人复盘不牵连查询类与价格预警（`legacy_quota` 仍 200，`legacy_compat=true`）。
+- 本地 3 passed。
+
 ### release-v0.11.81（2026-12-13 P4b 能力分层与全程终验）
 
 - 能力目录 14 项（查询 / 持续跟踪 / 个人复盘 / 决策与资金 / API 接口），判定复用
