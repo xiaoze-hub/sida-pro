@@ -464,8 +464,9 @@ from src.core.permissions import (  # noqa: E402
     PERM_VIEW_FORECAST,
     PERM_VIEW_QUOTE,
 )
-from src.web.api._authz import require_perm  # noqa: E402
+from src.web.api._authz import require_capability, require_perm  # noqa: E402
 from src.web.api import admin_free_tier  # noqa: E402
+from src.web.api import capabilities as capabilities_api  # noqa: E402
 from src.web.api import caliber_compare  # noqa: E402
 from src.web.api import decisions  # noqa: E402
 # 纯读行情口(2026-09-07 P1): 用户 JWT 或服务 token 双轨, 供监控/回填/Hub回调。
@@ -794,11 +795,14 @@ app.include_router(
 # P3a 个人行为实验室（交割单授权 → 行为画像 → 反事实 → 证据化提醒）。
 # 权限档跟影子账户一致（manage_shadow），并单独出现在管理区前缀表里，
 # 所以来自 /api/shadow 的旧路径与新路径判定口径相同，不存在「新入口漏判」。
+# P4b(2026-12-13): 个人复盘纳入能力分层。`review.behavior_lab` 目录口径为 Pro，
+# 但当前**兼容存量**（legacy_free，所有登录账号可用）；只有 owner 在
+# PUT /api/admin/capabilities 显式收紧后才对 member 403。
 app.include_router(
     behavior_lab.router,
     prefix="/api/behavior-lab",
     tags=["behavior-lab"],
-    dependencies=protected,
+    dependencies=protected + [Depends(require_capability("review.behavior_lab"))],
 )
 # P3b 决策时光机（历史逐日回放：行情/资金/事件/信号/计划/AI/持仓同帧，严格隐藏未来）。
 # 纯读；个人层（计划/持仓/观察池/交割单/个人假设）按 JWT 主体隔离。
@@ -881,6 +885,14 @@ app.include_router(
     commercial_api.admin_router,
     prefix="/api",
     tags=["commercial-admin"],
+    dependencies=protected,
+)
+# 能力分层(P4b, 2026-12-13): /api/capabilities 登录可读；/api/admin/capabilities
+# owner 读写（中间件 /api/admin → manage_settings + 端点 require_owner 双保险）。
+app.include_router(
+    capabilities_api.router,
+    prefix="/api",
+    tags=["capabilities"],
     dependencies=protected,
 )
 # 决策合成(2026-09-08 方向2): 三信号 → 动手/看看/别碰 + 一行理由

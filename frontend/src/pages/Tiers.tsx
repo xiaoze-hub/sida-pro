@@ -3,8 +3,8 @@ import { GithubMark } from '@/components/icons/GithubMark'
 import { usePublicSeo } from '@/hooks/use-public-seo'
 import { Link } from 'react-router-dom'
 import { ArrowRight, ArrowUpRight, Check, Loader2, Server } from 'lucide-react'
-import { applyPro, fetchProApplyStatus, fetchTiers, isAuthenticated, redeemProCode } from '@sida/api'
-import type { ProApplyStatus, TierRow, TiersResp } from '@sida/api'
+import { applyPro, fetchCapabilities, fetchProApplyStatus, fetchTiers, isAuthenticated, redeemProCode } from '@sida/api'
+import type { CapabilitiesMe, CapabilityRow, ProApplyStatus, TierRow, TiersResp } from '@sida/api'
 import { Button } from '@sida/base-ui/components/ui/button'
 import { StatusChip } from '@sida/base-ui/components/ui/status-chip'
 import PageHeader from '@/components/PageHeader'
@@ -15,6 +15,30 @@ function GroupList({ row, otherItems }: { row: TierRow; otherItems: Set<string> 
   return <div className="space-y-5">{row.groups.map(group => <div key={group.group}>
     <h4 className="mb-2 text-[12px] font-semibold text-muted-foreground">{group.group}</h4>
     <ul className="space-y-2">{group.items.map(item => <li key={item} className="flex items-start gap-2 text-[14px] leading-6"><Check size={16} className={`mt-1 shrink-0 ${otherItems.has(item) ? 'text-muted-foreground' : 'text-primary'}`} /><span>{item}</span></li>)}</ul>
+  </div>)}</div>
+}
+
+/** 能力分层：免费=只读查询；Pro=持续跟踪/个人复盘/决策与高阶 API。
+ *  兼容存量项（声明 Pro 但当前对免费账号仍开放）如实标注，不假装已收紧。 */
+function CapabilityList({ caps, groups, mine }: { caps: CapabilityRow[]; groups: string[]; mine: CapabilitiesMe | null }) {
+  return <div className="space-y-6">{groups.map(group => <div key={group}>
+    <h3 className="text-[14px] font-semibold">{group}</h3>
+    <ul className="mt-3 divide-y divide-border border-y border-border">
+      {caps.filter(cap => cap.group === group).map(cap => {
+        const my = mine?.capabilities.find(item => item.code === cap.code)
+        const hint = cap.free_allowance ?? (cap.tier === 'free' ? '免费账号可用' : 'Pro 专属')
+        return <li key={cap.code} className="flex flex-wrap items-center justify-between gap-3 py-3">
+          <div className="min-w-0">
+            <p className="text-[14px] font-medium">{cap.name}</p>
+            <p className="mt-1 text-[12px] leading-5 text-muted-foreground">{hint}{cap.legacy_compat ? ' · 当前对免费账号仍开放（兼容存量）' : ''}</p>
+          </div>
+          <div className="flex shrink-0 flex-wrap items-center gap-2">
+            {cap.tier === 'free' ? <StatusChip tone="success">免费</StatusChip> : <StatusChip tone="info">Pro</StatusChip>}
+            {my && <StatusChip tone={my.allowed ? 'success' : 'neutral'}>{my.allowed ? (my.source === 'trial' && my.trial_remaining !== null ? `试用 · 今日剩 ${my.trial_remaining} 次` : '当前可用') : '未开通'}</StatusChip>}
+          </div>
+        </li>
+      })}
+    </ul>
   </div>)}</div>
 }
 
@@ -35,6 +59,8 @@ export default function Tiers() {
   const [redeemBusy, setRedeemBusy] = useState(false)
   const [redeemMsg, setRedeemMsg] = useState('')
   const [copied, setCopied] = useState(false)
+  // 我的能力（登录后读取；失败不阻塞档位展示，也不编造「可用」）
+  const [mine, setMine] = useState<CapabilitiesMe | null>(null)
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -51,6 +77,12 @@ export default function Tiers() {
     finally { setStatusLoading(false) }
   }, [])
   useEffect(() => { void load(); if (loggedIn) void loadStatus() }, [load, loadStatus, loggedIn])
+  useEffect(() => {
+    if (!loggedIn) { setMine(null); return }
+    let alive = true
+    fetchCapabilities().then(out => { if (alive) setMine(out) }).catch(() => { if (alive) setMine(null) })
+    return () => { alive = false }
+  }, [loggedIn])
 
   async function onApply() {
     if (applying) return
@@ -131,6 +163,16 @@ export default function Tiers() {
           <div className="rounded-xl bg-card p-6"><h3 className="text-[16px] font-semibold">免费账户当前额度</h3>{data.member_limits ? <dl className="mt-5 grid grid-cols-1 gap-5 sm:grid-cols-3">{[
             ['自选股', data.member_limits.watchlist_max, '只'], ['价格预警', data.member_limits.alert_max, '条'], ['每日试用', data.member_limits.trial_daily_limit, '次'],
           ].map(([label, value, unit]) => <div key={label}><dt className="text-[12px] text-muted-foreground">{label}</dt><dd className="mt-2 text-[28px] font-semibold tabular-nums">{value}<span className="ml-2 text-[14px] font-normal text-muted-foreground">{unit}</span></dd></div>)}</dl> : <p className="mt-3 text-[14px] text-muted-foreground">额度暂未提供，以管理员配置为准。</p>}<p className="mt-4 text-[12px] leading-6 text-muted-foreground">{data.limits_note}</p></div>
+          {data.capabilities && data.capabilities.length > 0 && <div className="rounded-xl bg-card p-6">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <h3 className="text-[16px] font-semibold">能力分层</h3>
+                <p className="mt-2 max-w-2xl text-[14px] leading-7 text-muted-foreground">{data.capabilities_note ?? '免费层为只读查询；Pro 含持续跟踪、个人复盘与高阶 API。'}</p>
+              </div>
+              {mine && <StatusChip tone={mine.role === 'pro' || mine.role === 'owner' ? 'success' : 'info'}>{mine.role === 'pro' || mine.role === 'owner' ? 'Pro 已开通' : '免费账户'}</StatusChip>}
+            </div>
+            <div className="mt-6"><CapabilityList caps={data.capabilities} groups={data.capability_groups ?? []} mine={mine} /></div>
+          </div>}
           <div className="rounded-xl bg-card p-6">
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div>

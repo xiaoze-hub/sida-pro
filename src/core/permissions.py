@@ -343,6 +343,18 @@ def get_trial_remaining(db: Session, user_id: str, feature: str) -> int:
     return max(0, effective_trial_limit(db) - used)
 
 
+# 2026-12-13(P4b): 能力分层目录要复用同一份试用计数, 但不应 import 私有函数。
+# 两个薄包装: 读不消费 / 消费并记审计(与 enforce_perm 内部行为一致)。
+def trial_used(db: Session, user_id: str, feature: str) -> int:
+    """读当日已用试用次数(不消费)。"""
+    return _trial_used(db, user_id, feature)
+
+
+def trial_incr(db: Session, user_id: str, feature: str) -> None:
+    """消费一次试用(内存计数 + 审计落库, 与 enforce_perm 同一实现)。"""
+    _trial_incr(db, user_id, feature)
+
+
 # ════════════════════════════════════════════════════════════════════
 # 配额检查
 # ════════════════════════════════════════════════════════════════════

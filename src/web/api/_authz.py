@@ -23,12 +23,37 @@ from typing import Callable
 from fastapi import Depends, HTTPException, Request
 from sqlalchemy.orm import Session
 
+from src.core.capability_tiers import enforce_capability
 from src.core.permissions import enforce_perm
 from src.web.api.auth import get_current_user
 from src.web.database import get_db
 from src.web.models import User
 
 logger = logging.getLogger(__name__)
+
+
+def require_capability(code: str) -> Callable[..., None]:
+    """返回一个 FastAPI 依赖：校验当前用户对「能力目录」里的某项能力有权使用。
+
+    与 `require_perm` 的区别：能力码是产品语言（`review.behavior_lab` /
+    `tracking.price_alert`），判定仍落到 `core.capability_tiers` →
+    `permissions` / `free_tier`，所以不会出现第二套口径。
+    """
+
+    def _dep(
+        request: Request,
+        user: User = Depends(get_current_user),
+        db: Session = Depends(get_db),
+    ) -> None:
+        try:
+            enforce_capability(user, code, db)
+        except HTTPException:
+            raise
+        except Exception as exc:  # noqa: BLE001 —— 判权本身出错保守拒绝
+            logger.warning("enforce_capability(%s) 异常, 保守拒绝: %r", code, exc)
+            raise HTTPException(403, f"无权限: {code}") from exc
+
+    return _dep
 
 
 def require_perm(perm: str) -> Callable[..., None]:

@@ -14,6 +14,7 @@ import { UsersSection } from './settings/UsersSection'
 import { GeneralSettingsSection } from './settings/GeneralSettingsSection'
 import { AppearanceSection } from './settings/AppearanceSection'
 import { FreeTierSection } from '@/components/settings/FreeTierSection'
+import { CapabilityTierSection } from '@/components/settings/CapabilityTierSection'
 import { PackSection } from './settings/PackSection'
 import { FeedbackSection } from './settings/FeedbackSection'
 import { AiDialogs } from './settings/AiDialogs'
@@ -40,6 +41,7 @@ export default function SettingsPage() {
       { id: 'sec-system', label: '系统参数', group: '平台管理' },
       { id: 'sec-llm-usage', label: 'AI 用量', group: '平台管理' },
       { id: 'sec-free-tier', label: '试用与限额', group: '平台管理' },
+      { id: 'sec-capability-tiers', label: '能力分层', group: '平台管理' },
       { id: 'sec-pack', label: '配置导入导出', group: '平台管理' },
       { id: 'sec-users', label: '用户管理', group: '平台管理' },
     ] : []),
@@ -65,6 +67,7 @@ export default function SettingsPage() {
             <SectionPanel id="sec-appearance"><AppearanceSection /></SectionPanel>
             {['sec-keys', 'sec-ths', 'sec-system'].includes(selected) && <GeneralSettingsSection activeId={selected} />}
             <SectionPanel id="sec-free-tier"><FreeTierSection /></SectionPanel>
+            <SectionPanel id="sec-capability-tiers"><CapabilityTierSection /></SectionPanel>
             <SectionPanel id="sec-pack"><PackSection /></SectionPanel>
             <SectionPanel id="sec-feedback"><FeedbackSection /></SectionPanel>
           </SectionWorkspace>}

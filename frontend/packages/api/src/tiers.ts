@@ -40,8 +40,46 @@ export interface ProContact {
   purchase_note: string
 }
 
+/** 能力分层（P4b）：一个可对外声明的产品能力。 */
+export interface CapabilityRow {
+  code: string
+  name: string
+  /** 查询 / 持续跟踪 / 个人复盘 / 决策与资金 / API 接口 */
+  group: string
+  kind: string
+  /** 目标档位：free | pro */
+  tier: string
+  /** 免费账号额度说明（null = 免费层无此能力） */
+  free_allowance: string | null
+  /** 声明 Pro 但当前对免费账号仍开放（兼容存量，页面如实标注） */
+  legacy_compat: boolean
+}
+
+/** 当前账号逐项能力（GET /capabilities，需登录）。 */
+export interface MyCapability {
+  code: string
+  name: string
+  group: string
+  tier: string
+  allowed: boolean
+  /** role / trial / legacy_compat / legacy_quota / override_* / denied */
+  source: string
+  trial_remaining: number | null
+  legacy_compat: boolean
+  note: string
+}
+
+export interface CapabilitiesMe {
+  role: string
+  groups: string[]
+  capabilities: MyCapability[]
+}
+
 export interface TiersResp {
   tiers: TierRow[]
+  capabilities?: CapabilityRow[]
+  capability_groups?: string[]
+  capabilities_note?: string
   pro_contact?: ProContact
   /** 免费档运行时可调上限的**实时值**; 读不到时为 null(页面如实说明, 不编数字) */
   member_limits: TierLimits | null
@@ -73,6 +111,11 @@ export interface ProApplyStatus {
 
 export function fetchTiers() {
   return fetchAPI<TiersResp>('/tiers')
+}
+
+/** 我的能力（需登录）：每项能不能用、为什么，与后端同一套判定。 */
+export function fetchCapabilities() {
+  return fetchAPI<CapabilitiesMe>('/capabilities')
 }
 
 export function applyPro(reason = '', contact = '') {

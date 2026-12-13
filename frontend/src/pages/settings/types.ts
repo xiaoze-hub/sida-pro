@@ -208,6 +208,7 @@ export const STOCK_LINK_OPTIONS: Record<string, string> = { xueqiu: '雪球' }
 export const sectionSearchHints: Record<string, string[]> = {
   'sec-appearance': ['外观', '主题', '深色', '浅色', '密度', '布局', 'Dim'],
   'sec-free-tier': ['试用', '免费', '限额', '档位', '设备数'],
+  'sec-capability-tiers': ['能力', '分层', 'Pro', '免费', '复盘', '跟踪'],
   'sec-ai': ['AI', '服务商', '模型', 'openai', 'deepseek', 'chatgpt', 'claude', 'gpt'],
   'sec-notify': ['通知', '渠道', '微信', 'pushplus', 'server酱', 'webhook', '邮箱'],
   'sec-my-services': ['BYOK', '我的服务商', '自配', 'API Key'],

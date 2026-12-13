@@ -1,5 +1,30 @@
 ## [未发布]
 
+### feat-能力分层 P4b：免费查询 / Pro 持续跟踪·个人复盘·API（2026-12-13）
+
+- 新增 `src/core/capability_tiers.py`：**唯一一份能力目录**（14 项，分「查询 / 持续跟踪 / 个人复盘 /
+  决策与资金 / API 接口」），每项指回真实判定——`permissions` 权限点与免费档试用、`free_tier`
+  额度、`skills_gateway.OPEN_SKILLS` 档位；不另立一套口径。
+- **兼容存量**：默认配置不回收任何已有访问。个人行为实验室（`review.behavior_lab`）与价格预警
+  （`tracking.price_alert`）目录口径为 Pro，但当前分别按 `legacy_free` / `legacy_quota` 继续开放，
+  在 `gaps` 与前端显式标「兼容存量」，不假装已收紧。
+- **API**：`GET /api/capabilities`（登录，逐项 `allowed/source/trial_remaining/legacy_compat`）、
+  `GET/PUT /api/admin/capabilities`（owner，矩阵 + 差异 + 运行时覆盖，中间件 + `require_owner` 双保险，
+  写操作进 `audit_logs`）；`GET /api/tiers` 增加能力清单与分组，**仍无任何金额字段**。
+- **改档护栏**：只允许 `tracking.*` / `review.*` 覆盖；商业权限点（机会/三指标/暗盘/L2/竞价池）
+  写进来直接 400，非法能力码/档位同样 400；配置存 `app_settings.capability_tier_config`，
+  30s 热生效，清空即回到目录声明口径。
+- **真实入口**：`/api/behavior-lab` 路由挂 `require_capability("review.behavior_lab")`——
+  默认 member 200，owner 收紧为 pro 后 member 403 + `pro_guide`，清空覆盖后恢复（有专项用例）。
+- 前端：`/tiers` 新增「能力分层」区（免费/Pro/兼容存量 + 登录后当前可用/试用剩余）；
+  系统设置 → 平台管理 → 「能力分层」owner 面板可视化差异、改档、保存。
+- 合规：新增 `docs/capability-tiers.md` 与 `docs/compliance/data-and-model-licensing.md`
+  （行情再分发、投顾边界、模型授权的人工审核清单）；未新增任何售卖渠道/价格/开通方式。
+- 验证：`tests/test_capability_tiers.py` 22 项（目录完整性、guest/member/pro 矩阵、试用与额度、
+  legacy 兼容、覆盖拒绝商业权限、配置脏数据回落、未知能力 fail-closed、真实 behavior-lab 门禁
+  切换、管理面 403/400/审计、公开页无金额、跨账号状态隔离）全绿；`tsc`、`ui:check` 8/8、`pnpm build` 通过。
+  未验项：多 worker 下 30s 生效窗口未做强杀进程实测；个人复盘是否正式收紧为 Pro 待用户批准。
+
 ### release-v0.11.80（2026-12-13 P4a 商业漏斗与成本）
 
 - 增长：匿名首访归因（首触渠道不被覆盖、last_channel 单独更新）、设备自愿绑定一次、
