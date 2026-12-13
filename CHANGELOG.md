@@ -1,6 +1,6 @@
 ## [未发布]
 
-### release-v0.12.0（2026-12-13 P4b 能力分层与全程终验）
+### release-v0.11.81（2026-12-13 P4b 能力分层与全程终验）
 
 - 能力目录 14 项（查询 / 持续跟踪 / 个人复盘 / 决策与资金 / API 接口），判定复用
   `permissions` + `free_tier` + `skills_gateway.OPEN_SKILLS`，不另立一套口径。
