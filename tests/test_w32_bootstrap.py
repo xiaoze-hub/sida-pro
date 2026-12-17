@@ -18,6 +18,27 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 SERVER_PY = REPO_ROOT / "server.py"
 
 
+def test_multi_worker_allows_cold_import_before_heartbeat(monkeypatch):
+    import uvicorn
+    from src.bootstrap import cli
+
+    options = {}
+    monkeypatch.setenv("WEB_WORKERS", "4")
+    monkeypatch.delenv("DEV_RELOAD", raising=False)
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kw: options.update(kw))
+    monkeypatch.setattr(uvicorn, "Config", lambda *, timeout_worker_healthcheck=5: None)
+    cli.run()
+    assert options["workers"] == 4
+    assert options["timeout_worker_healthcheck"] == 30
+
+    # 最低支持版本不识别此参数；仍应能按原进程数启动。
+    options.clear()
+    monkeypatch.setattr(uvicorn, "Config", lambda: None)
+    cli.run()
+    assert options["workers"] == 4
+    assert "timeout_worker_healthcheck" not in options
+
+
 def test_server_py_is_thin_shim_le_50_lines():
     lines = SERVER_PY.read_text(encoding="utf-8").splitlines()
     assert len(lines) <= 50, f"server.py 应 ≤50 行(shim), 实际 {len(lines)} 行"

@@ -7,8 +7,10 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
 import os
+from typing import Any
 
 logger = logging.getLogger("server")
 
@@ -22,14 +24,14 @@ def run() -> None:
     # 并发优化 2026-09-15(Skill Gateway 压测): 默认 4 worker。
     # 慢启动由 Dockerfile healthcheck start-period=90s 兜住; 内存紧张可 WEB_WORKERS=1。
     _workers = int(os.environ.get("WEB_WORKERS", "4"))
-    if _workers > 1:
-        logger.info(
-            "WEB_WORKERS=%d: 多进程并行(Skill Gateway 并发)。若启动期 Child process died, "
-            "改设 WEB_WORKERS=1 并检查 healthcheck start-period。",
-            _workers,
-        )
     _host = os.environ.get("WEB_HOST", "127.0.0.1")  # 公网须显式 0.0.0.0 + 前置反代
     import uvicorn
+
+    # spawn 重新导入应用后才响应心跳。Docker 的 start-period 不能延长主管的 5s 窗口。
+    options: dict[str, Any] = {}
+    if _workers > 1 and "timeout_worker_healthcheck" in inspect.signature(uvicorn.Config).parameters:
+        options["timeout_worker_healthcheck"] = 30
+        logger.info("WEB_WORKERS=%d: 多进程心跳超时 30s", _workers)
 
     uvicorn.run(
         "server:app",
@@ -39,4 +41,5 @@ def run() -> None:
         reload=_dev_reload,
         reload_dirs=["src"] if _dev_reload else None,
         reload_excludes=["data/*", "frontend/*", ".claude/*"] if _dev_reload else None,
+        **options,
     )
