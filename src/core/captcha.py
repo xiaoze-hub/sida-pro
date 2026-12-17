@@ -75,7 +75,7 @@ def required(*, failures: int) -> bool:
 def _secret() -> str:
     """签名密钥：`AUTH_CAPTCHA_SECRET` / `JWT_SECRET` 优先，否则复用库内 JWT secret。
 
-    **不在这里缓存**：`get_jwt_secret()` 自己带缓存、且 `secret_rotation` 轮换时会清它；
+    **不在这里缓存**：`get_jwt_secret()` 从主库读取已提交的当前密钥；
     我们再存一份副本，轮换后老 worker 会一直用旧密钥（`always` 模式下 428 到重启为止）。
     库不可用时返回**一次性的临时密钥**（不落缓存）：该次验证码大概率验不过，用户刷新即可，
     绝不因为拿不到密钥就放行。

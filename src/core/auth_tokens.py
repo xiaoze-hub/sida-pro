@@ -18,9 +18,12 @@ import secrets
 from datetime import datetime, timedelta, timezone
 
 import jwt
+from sqlalchemy import select, text
+from sqlalchemy.exc import SQLAlchemyError
 
+from src.db import session
+from src.db.dialect import insert_ignore_sql
 from src.db.models import AppSettings, User
-from src.db.session import SessionLocal
 
 logger = logging.getLogger(__name__)
 
@@ -34,55 +37,54 @@ AUD_ADMIN = "admin"
 JWT_SECRET_KEY = "jwt_secret"
 AUTH_TOKEN_VERSION_KEY = "auth_token_version"
 
-# JWT Secret 缓存
-_jwt_secret: str | None = None
+# 仅记录配置告警，不保存任何密钥或验签结果。
+_warned_short_env = False
 
 
 def invalidate_jwt_secret_cache() -> None:
-    """清空进程内 secret 缓存(密钥轮换后必须调用, 否则继续用旧值签发/验签)。"""
-    global _jwt_secret
-    _jwt_secret = None
+    """兼容旧调用方；数据库密钥已无进程级缓存。"""
+
+
+def _pinned_secret() -> str | None:
+    global _warned_short_env
+    value = os.getenv("JWT_SECRET")
+    if value and len(value.encode("utf-8")) >= 32:
+        return value
+    if value and not _warned_short_env:
+        logger.warning("JWT_SECRET 不足 32 字节，已忽略并改用主库密钥")
+        _warned_short_env = True
+    return None
+
+
+def _read_keyring() -> tuple[str, str | None]:
+    """一次主库 SELECT 取得同一提交的当前密钥和历史环，不依赖通知或 TTL。"""
+    from src.core.secret_rotation import JWT_PREVIOUS_KEY
+
+    query = select(AppSettings.key, AppSettings.value).where(
+        AppSettings.key.in_((JWT_SECRET_KEY, JWT_PREVIOUS_KEY))
+    )
+    with session.WriteSessionLocal() as db:
+        rows = dict(db.execute(query).all())
+        if JWT_SECRET_KEY not in rows:
+            # 首次启动多个 worker 可能同时读空；只认唯一约束下实际写入的值。
+            try:
+                db.execute(text(insert_ignore_sql("app_settings", ["key", "value", "description"])), {
+                    "key": JWT_SECRET_KEY, "value": secrets.token_hex(32),
+                    "description": "JWT签名密钥(自动生成)",
+                })
+                db.commit()
+            except SQLAlchemyError:
+                # 首次写入失败时，SQL 异常可能携带绑定的密钥值。
+                raise RuntimeError("JWT 当前密钥不可用") from None
+            rows = dict(db.execute(query).all())
+    if not rows.get(JWT_SECRET_KEY):
+        raise RuntimeError("JWT 当前密钥不可用")
+    return rows[JWT_SECRET_KEY], rows.get(JWT_PREVIOUS_KEY)
 
 
 def get_jwt_secret() -> str:
-    """获取当前 JWT Secret(env 优先, 否则持久化到数据库)。"""
-    global _jwt_secret
-    if _jwt_secret:
-        return _jwt_secret
-
-    # 环境变量优先(仅当长度足够)
-    env_secret = os.getenv("JWT_SECRET")
-    if env_secret:
-        # P1(audit-20260915): RFC 7518 HS256 建议 >=32 字节; 短密钥不安全,
-        # 忽略并走下方随机生成路径(既有短密钥会话将失效, 请尽快配置 32+ 字节)。
-        if len(env_secret.encode("utf-8")) >= 32:
-            _jwt_secret = env_secret
-            return _jwt_secret
-        logger.warning(
-            "JWT_SECRET 仅 %d 字节 (<32, RFC 7518 HS256 建议), 已忽略并自动生成随机密钥; "
-            "请尽快配置 32+ 字节 JWT_SECRET",
-            len(env_secret.encode("utf-8")),
-        )
-
-    # 从数据库读取或首次生成(随机 32 字节 hex 密钥)
-    db = SessionLocal()
-    try:
-        setting = db.query(AppSettings).filter(AppSettings.key == JWT_SECRET_KEY).first()
-        if setting:
-            _jwt_secret = setting.value
-        else:
-            _jwt_secret = secrets.token_hex(32)
-            db.add(
-                AppSettings(
-                    key=JWT_SECRET_KEY,
-                    value=_jwt_secret,
-                    description="JWT签名密钥(自动生成)",
-                )
-            )
-            db.commit()
-        return _jwt_secret
-    finally:
-        db.close()
+    """签发只用环境固定值或主库已提交的当前密钥。"""
+    return _pinned_secret() or _read_keyring()[0]
 
 
 def get_admin_jwt_secret() -> str:
@@ -104,20 +106,14 @@ def get_admin_jwt_secret() -> str:
 
 
 def get_verification_secrets() -> list[str]:
-    """返回所有可用于验签的 secret(当前优先, 之后是 grace period 内的旧密钥)。
+    """签发与验签共用主库快照；显式固定密钥时无需访问数据库。"""
+    from src.core.secret_rotation import _valid_records
 
-    失败降级为仅当前 secret, 不阻断鉴权。
-    """
-    secrets_list: list[str] = [get_jwt_secret()]
-    try:
-        from src.core.secret_rotation import get_grace_secrets
-
-        for old in get_grace_secrets():
-            if old and old not in secrets_list:
-                secrets_list.append(old)
-    except Exception as e:  # noqa: BLE001 - 轮换模块缺失/DB 异常不阻断验签
-        logger.debug("[auth_tokens] 读取轮换旧密钥失败(仅用当前 secret): %s", e)
-    return secrets_list
+    pinned = _pinned_secret()
+    if pinned:
+        return [pinned]
+    current, raw = _read_keyring()
+    return [current, *(item["secret"] for item in _valid_records(raw))]
 
 
 class TokenResult(tuple):
