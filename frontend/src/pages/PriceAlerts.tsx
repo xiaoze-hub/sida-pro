@@ -109,6 +109,7 @@ export default function PriceAlertsPage() {
   const { toast } = useToast()
   const location = useLocation()
   const [loading, setLoading] = useState(true)
+  const [loadError, setLoadError] = useState('')
   const [rules, setRules] = useState<AlertRule[]>([])
   const [stocks, setStocks] = useState<StockItem[]>([])
   const [channels, setChannels] = useState<NotifyChannel[]>([])
@@ -119,7 +120,10 @@ export default function PriceAlertsPage() {
   const [hitsOpen, setHitsOpen] = useState(false)
   const [hitRule, setHitRule] = useState<AlertRule | null>(null)
   const [hits, setHits] = useState<AlertHit[]>([])
+  const [hitsState, setHitsState] = useState<'loading' | 'ok' | 'error'>('ok')
+  const [hitsError, setHitsError] = useState('')
   const [scanRunning, setScanRunning] = useState(false)
+  const listState: 'loading' | 'ok' | 'error' = loading ? 'loading' : loadError ? 'error' : 'ok'
   // 已消费的预填 key（按 search 去重）：同一地址只预填一次，且只有个股意图才会预填
   const prefillKeyRef = useRef('')
 
@@ -133,6 +137,7 @@ export default function PriceAlertsPage() {
 
   const load = useCallback(async () => {
     setLoading(true)
+    setLoadError('')
     try {
       const [ruleData, stockData, channelData] = await Promise.all([
         fetchAPI<AlertRule[]>('/price-alerts', { cacheMode: 'reload' }),
@@ -143,11 +148,11 @@ export default function PriceAlertsPage() {
       setStocks(stockData || [])
       setChannels(channelData || [])
     } catch (e) {
-      toast(e instanceof Error ? e.message : '加载失败', 'error')
+      setLoadError(e instanceof Error ? e.message : '加载失败')
     } finally {
       setLoading(false)
     }
-  }, [toast])
+  }, [])
 
   useEffect(() => {
     load()
@@ -308,16 +313,25 @@ export default function PriceAlertsPage() {
     }
   }
 
-  const openHits = async (r: AlertRule) => {
-    setHitRule(r)
-    setHitsOpen(true)
+  const fetchHits = useCallback(async (r: AlertRule) => {
+    setHitsState('loading')
+    setHitsError('')
     try {
       const data = await fetchAPI<AlertHit[]>(`/price-alerts/${r.id}/hits?limit=50`)
       setHits(data || [])
+      setHitsState('ok')
     } catch (e) {
-      toast(e instanceof Error ? e.message : '加载命中失败', 'error')
       setHits([])
+      setHitsError(e instanceof Error ? e.message : '加载命中失败')
+      setHitsState('error')
     }
+  }, [])
+
+  const openHits = async (r: AlertRule) => {
+    setHitRule(r)
+    setHits([])
+    setHitsOpen(true)
+    await fetchHits(r)
   }
 
   return (
@@ -328,7 +342,9 @@ export default function PriceAlertsPage() {
       </div>
 
       <div className="mb-4 flex items-center justify-between gap-2">
-        <div className="text-[12px] text-muted-foreground">规则数：{rules.length}</div>
+        <div className="text-[12px] text-muted-foreground" data-testid="price-alerts-count">
+          规则数：{listState === 'ok' ? rules.length : '--'}
+        </div>
         <div className="flex items-center gap-2">
           <Button variant="secondary" size="sm" className="h-8" onClick={runScan} disabled={scanRunning}>
             {scanRunning ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Play className="w-3.5 h-3.5" />}
@@ -342,15 +358,35 @@ export default function PriceAlertsPage() {
       </div>
 
       {loading ? (
-        <div className="flex items-center justify-center py-20"><span className="w-5 h-5 border-2 border-primary/30 border-t-primary rounded-full animate-spin" /></div>
+        <div className="flex items-center justify-center py-20" data-testid="price-alerts-loading">
+          <span className="w-5 h-5 border-2 border-primary/30 border-t-primary rounded-full animate-spin" />
+        </div>
+      ) : listState === 'error' && rules.length === 0 ? (
+        <div className="rounded-xl border border-destructive/30 bg-destructive/5 p-8 text-center" role="alert" data-testid="price-alerts-error">
+          <BellRing className="w-6 h-6 mx-auto text-muted-foreground" />
+          <div className="mt-2 text-[14px] text-foreground">价格提醒规则读取失败</div>
+          <div className="mt-1 text-[12px] text-muted-foreground">{loadError}</div>
+          <Button variant="outline" size="sm" className="mt-3 h-11" data-testid="price-alerts-retry" onClick={() => void load()}>
+            <RefreshCw className="w-3.5 h-3.5" />
+            重试
+          </Button>
+        </div>
       ) : rules.length === 0 ? (
-        <div className="p-8 text-center">
+        <div className="p-8 text-center" data-testid="price-alerts-empty">
           <BellRing className="w-6 h-6 mx-auto text-muted-foreground" />
           <div className="mt-2 text-[14px] text-foreground">暂无价格提醒规则</div>
           <div className="mt-1 text-[12px] text-muted-foreground">创建规则后，系统会每分钟自动扫描并触发通知</div>
         </div>
       ) : (
         <div className="space-y-3">
+          {listState === 'error' && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-destructive/30 bg-destructive/5 px-3 py-2 text-[12px] text-foreground" role="alert">
+              <span>刷新失败（当前展示上次成功读取的规则）：{loadError}</span>
+              <Button variant="outline" size="sm" className="h-11" data-testid="price-alerts-retry" onClick={() => void load()}>
+                重试
+              </Button>
+            </div>
+          )}
           {rules.map(r => (
             <div key={r.id} className="border-b border-border pb-4">
               <div className="flex items-start justify-between gap-3">
@@ -416,7 +452,14 @@ export default function PriceAlertsPage() {
             <DialogDescription>{hitRule?.name || '--'}</DialogDescription>
           </DialogHeader>
           <div className="max-h-[60vh] overflow-y-auto scrollbar space-y-2">
-            {hits.length === 0 ? (
+            {hitsState === 'loading' ? (
+              <div className="py-6 text-center text-[12px] text-muted-foreground" data-testid="price-alerts-hits-loading">读取命中记录中…</div>
+            ) : hitsState === 'error' ? (
+              <div className="py-6 text-center text-[12px] text-muted-foreground" role="alert" data-testid="price-alerts-hits-error">
+                <div>命中记录读取失败：{hitsError}</div>
+                <Button variant="outline" size="sm" className="mt-3 h-11" onClick={() => hitRule && void fetchHits(hitRule)}>重试</Button>
+              </div>
+            ) : hits.length === 0 ? (
               <div className="text-[12px] text-muted-foreground text-center py-6">暂无命中记录</div>
             ) : hits.map(h => (
               <div key={h.id} className="card-surface bg-card rounded p-3">

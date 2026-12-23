@@ -65,6 +65,31 @@ describe('经验库页面', () => {
     wire({ list: { available: true, items: [], total: 0, stats: {} } })
     render(<ExperimentsPage />)
     expect(await screen.findByTestId('experiments-empty')).toBeTruthy()
+    const stats = screen.getByTestId('experiments-stats').textContent || ''
+    expect(stats).toContain('共 0 条')
+    expect(stats).toContain('保留 0')
+    expect(stats).toContain('回滚 0')
+  })
+
+  it('加载中不把未知计数写成 0', async () => {
+    fetchAPIMock.mockImplementation(() => new Promise(() => {}))
+    render(<ExperimentsPage />)
+    const stats = screen.getByTestId('experiments-stats').textContent || ''
+    expect(stats).toContain('共 -- 条')
+    expect(stats).toContain('保留 --')
+    expect(stats).toContain('回滚 --')
+    expect(stats).not.toMatch(/\b0\b/)
+  })
+
+  it('读取失败统计显示 --，不显示零计数', async () => {
+    wire({ listError: new Error('502 Bad Gateway') })
+    render(<ExperimentsPage />)
+    await screen.findByTestId('experiments-error')
+    const stats = screen.getByTestId('experiments-stats').textContent || ''
+    expect(stats).toContain('共 -- 条')
+    expect(stats).toContain('保留 --')
+    expect(stats).toContain('回滚 --')
+    expect(stats).not.toMatch(/\b0\b/)
   })
 
   it('服务端不可用时透出原文', async () => {

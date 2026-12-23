@@ -123,6 +123,17 @@ export default function ExperimentsPage() {
   }, [openId])
 
   const stats = list?.stats ?? {}
+  // 加载中/读取失败时计数未知（≠0）：只有成功态（含成功空态）才显示真实数字。
+  const countKnown = state === 'ok' || state === 'empty'
+  const totalText = countKnown
+    ? (typeof list?.total === 'number' ? list.total : (list?.items?.length ?? '--'))
+    : '--'
+  const statText = (value: number | undefined) => {
+    if (!countKnown) return '--'
+    if (typeof value === 'number') return value
+    // 成功空态是真实的 0；有数据但缺统计字段时保持未知，不补 0。
+    return state === 'empty' ? 0 : '--'
+  }
 
   return (
     <div className="space-y-3" data-testid="experiments-page">
@@ -144,9 +155,9 @@ export default function ExperimentsPage() {
       </div>
 
       <div className="flex gap-4 text-[12px] text-muted-foreground" data-testid="experiments-stats">
-        <span>共 {list?.total ?? 0} 条</span>
-        <span>保留 {stats.keep ?? 0}</span>
-        <span>回滚 {stats.rollback ?? 0}</span>
+        <span>共 {totalText} 条</span>
+        <span>保留 {statText(stats.keep)}</span>
+        <span>回滚 {statText(stats.rollback)}</span>
       </div>
 
       {state === 'loading' && (

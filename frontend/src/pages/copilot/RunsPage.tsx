@@ -127,6 +127,23 @@ export default function CopilotRunsPage() {
     void load(false)
   }, [load])
 
+  const loadDetail = useCallback(async (runId: string) => {
+    setDetailLoading(runId)
+    setDetailError(null)
+    try {
+      const detail = await getCopilotRunDetail(runId)
+      setDetails((prev) => {
+        const next = new Map(prev)
+        next.set(runId, detail)
+        return next
+      })
+    } catch {
+      setDetailError(runId)
+    } finally {
+      setDetailLoading((cur) => (cur === runId ? null : cur))
+    }
+  }, [])
+
   const toggle = useCallback(
     async (runId: string) => {
       const willOpen = expanded !== runId
@@ -134,22 +151,9 @@ export default function CopilotRunsPage() {
       if (!willOpen) return
       // 已加载过 → 直接展开，不重复请求
       if (details.has(runId)) return
-      setDetailLoading(runId)
-      setDetailError(null)
-      try {
-        const detail = await getCopilotRunDetail(runId)
-        setDetails((prev) => {
-          const next = new Map(prev)
-          next.set(runId, detail)
-          return next
-        })
-      } catch {
-        setDetailError(runId)
-      } finally {
-        setDetailLoading((cur) => (cur === runId ? null : cur))
-      }
+      await loadDetail(runId)
     },
-    [details, expanded],
+    [details, expanded, loadDetail],
   )
 
   /** 汇总口径：只用**已载入**的行算；分母不存在给 `--`，不拿 0 顶替。 */
@@ -213,9 +217,20 @@ export default function CopilotRunsPage() {
       ) : error ? (
         <div
           className="card-surface rounded-xl bg-s1 px-3 py-6 text-[12px] text-muted-foreground"
+          role="alert"
           data-testid="runs-error"
         >
-          读取失败（可点刷新重试）
+          <div className="text-stock-down">读取失败（可点刷新重试）</div>
+          {error && <div className="mt-1 break-words">{error}</div>}
+          <button
+            type="button"
+            data-testid="runs-retry"
+            onClick={() => void load(false)}
+            className="mt-3 inline-flex min-h-9 items-center gap-1 rounded-md border border-border px-2 py-1 text-[12px] text-foreground hover:bg-s2"
+          >
+            <RefreshCw className="h-3 w-3" aria-hidden />
+            重试
+          </button>
         </div>
       ) : rows.length === 0 ? (
         <div
@@ -325,8 +340,19 @@ export default function CopilotRunsPage() {
                                 </ol>
                               )
                             ) : detailError === row.run_id ? (
-                              <div className="text-[12px] text-muted-foreground">
-                                工具步骤读取失败（收起后再展开可重试）
+                              <div className="flex flex-wrap items-center gap-2 text-[12px] text-muted-foreground">
+                                <span className="text-stock-down">工具步骤读取失败</span>
+                                <button
+                                  type="button"
+                                  data-testid={`run-steps-retry-${row.run_id}`}
+                                  onClick={(e) => {
+                                    e.stopPropagation()
+                                    void loadDetail(row.run_id)
+                                  }}
+                                  className="rounded-md border border-border px-2 py-0.5 text-[12px] text-foreground hover:bg-s2"
+                                >
+                                  重试
+                                </button>
                               </div>
                             ) : detailLoading === row.run_id ? (
                               <div className="space-y-1" data-testid={`run-steps-loading-${row.run_id}`}>

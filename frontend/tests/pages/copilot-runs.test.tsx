@@ -185,6 +185,50 @@ describe('copilot runs page', () => {
     expect(screen.getByTestId('runs-table-wrap').textContent).toContain('第 2 / 2 页')
   })
 
+  it('加载中：摘要为 --，不显示零计数', async () => {
+    api.getCopilotRuns.mockImplementation(() => new Promise(() => {}))
+    render(<MemoryRouter><CopilotRunsPage /></MemoryRouter>)
+    expect(screen.getByTestId('runs-loading')).toBeTruthy()
+    const summary = screen.getByTestId('runs-summary').textContent || ''
+    expect(summary).toContain('近 -- 次运行')
+    expect(summary).toContain('成功率 --')
+    expect(summary).toContain('平均工具数 --')
+    expect(summary).not.toMatch(/0 次/)
+  })
+
+  it('读取失败：显示错误原文与重试按钮，摘要为 --；重试恢复', async () => {
+    api.getCopilotRuns.mockRejectedValueOnce(new Error('HTTP 500'))
+    render(<MemoryRouter><CopilotRunsPage /></MemoryRouter>)
+
+    const err = await screen.findByTestId('runs-error')
+    expect(err.textContent).toContain('读取失败（可点刷新重试）')
+    expect(err.textContent).toContain('HTTP 500')
+    const summary = screen.getByTestId('runs-summary').textContent || ''
+    expect(summary).toContain('近 -- 次运行')
+    expect(summary).toContain('成功率 --')
+    expect(summary).toContain('平均工具数 --')
+    expect(screen.queryByTestId('runs-empty')).toBeNull()
+
+    api.getCopilotRuns.mockResolvedValueOnce([makeRow('r1')])
+    fireEvent.click(screen.getByTestId('runs-retry'))
+    expect(await screen.findByTestId('run-row-r1')).toBeTruthy()
+    expect(screen.queryByTestId('runs-error')).toBeNull()
+  })
+
+  it('步骤读取失败：显示错误与显式重试，重试后加载步骤', async () => {
+    api.getCopilotRunDetail
+      .mockRejectedValueOnce(new Error('HTTP 502'))
+      .mockResolvedValueOnce(DETAIL)
+    render(<MemoryRouter><CopilotRunsPage /></MemoryRouter>)
+    const row = await screen.findByTestId('run-row-r1')
+    fireEvent.click(row)
+    const retry = await screen.findByTestId('run-steps-retry-r1')
+    expect(screen.getByTestId('run-steps-r1').textContent).toContain('工具步骤读取失败')
+    fireEvent.click(retry)
+    expect(await screen.findByTestId('run-step-r1-1')).toBeTruthy()
+    expect(api.getCopilotRunDetail).toHaveBeenCalledTimes(2)
+  })
+
   it('加载中：骨架与空态/失败态分开', async () => {
     let resolveLoad: (v: RunRow[]) => void = () => {}
     api.getCopilotRuns.mockImplementation(

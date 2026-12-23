@@ -172,6 +172,7 @@ export default function NotificationsPage() {
   const [category, setCategory] = useState('')
   const [channelFilter, setChannelFilter] = useState('')
   const [loading, setLoading] = useState(true)
+  const [listState, setListState] = useState<'loading' | 'ok' | 'error'>('loading')
   const [error, setError] = useState('')
   const [detail, setDetail] = useState<NotificationDetail | null>(null)
   const [detailLoading, setDetailLoading] = useState(false)
@@ -180,12 +181,14 @@ export default function NotificationsPage() {
 
   const load = useCallback(async () => {
     setLoading(true)
+    setListState('loading')
     setError('')
     try {
       const result = await fetchAPI<{ items: NotificationItem[]; unread: number; configured_channels: ConfiguredChannel[] }>('/notifications?limit=200', { cacheMode: 'reload' })
       const next = result?.items || []
       setItems(next)
       setConfiguredChannels(result?.configured_channels || [])
+      setListState('ok')
       const requested = Number(searchParams.get('id'))
       setSelectedId(current => {
         if (Number.isFinite(requested) && next.some(item => item.id === requested)) return requested
@@ -194,6 +197,7 @@ export default function NotificationsPage() {
       })
     } catch (e) {
       setError(e instanceof Error ? e.message : '通知加载失败')
+      setListState('error')
     } finally {
       setLoading(false)
     }
@@ -251,6 +255,7 @@ export default function NotificationsPage() {
 
   const unread = useMemo(() => items.filter(item => !item.read).length, [items])
   const failed = useMemo(() => items.filter(item => item.push_status === 'failed').length, [items])
+  const countsKnown = listState === 'ok'
   const categories = useMemo(() => Array.from(new Set(items.map(item => item.category).filter(Boolean))), [items])
   const channelOptions = useMemo(() => {
     const options = new Map<string, string>()
@@ -364,11 +369,11 @@ export default function NotificationsPage() {
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
             {t('common.refresh')}
           </Button>
-          <Button variant="secondary" size="sm" onClick={() => void markAll()} disabled={unread === 0} className="min-h-[44px]">
+          <Button variant="secondary" size="sm" onClick={() => void markAll()} disabled={!countsKnown || unread === 0} className="min-h-[44px]">
             <CheckCheck className="h-3.5 w-3.5" />
             {t('notifications.markAllRead')}
           </Button>
-          <Button variant="secondary" size="sm" onClick={() => void clearRead()} disabled={!items.some(item => item.read)} className="min-h-[44px]">
+          <Button variant="secondary" size="sm" onClick={() => void clearRead()} disabled={!countsKnown || !items.some(item => item.read)} className="min-h-[44px]">
             <Trash2 className="h-3.5 w-3.5" />
             {t('common.delete')}
           </Button>
@@ -397,7 +402,7 @@ export default function NotificationsPage() {
             >
               <span>{label}</span>
               <span className={`min-w-[18px] rounded-full px-1.5 py-0.5 text-center text-[12px] leading-3 ${filter === key ? 'bg-white/18 text-white' : 'bg-accent text-foreground'}`}>
-                {value}
+                {countsKnown ? value : '--'}
               </span>
             </button>
           ))}
@@ -449,14 +454,18 @@ export default function NotificationsPage() {
         <section className="border-b border-border lg:border-b-0 lg:border-r">
           <div className="flex items-center justify-between border-b border-border px-4 py-3">
             <span className="text-[12px] font-medium text-foreground">通知列表</span>
-            <span className="text-[12px] text-muted-foreground">{displayList.length} 条</span>
+            <span className="text-[12px] text-muted-foreground" data-testid="notifications-list-count">
+              {countsKnown ? `${displayList.length} 条` : '--'}
+            </span>
           </div>
           <div className="max-h-[420px] overflow-y-auto lg:max-h-[620px]">
-            {loading && items.length === 0 ? (
+            {listState === 'loading' && items.length === 0 ? (
               /* 首次加载骨架(列表已有数据时静默刷新,不闪 spinner) */
-              <SkeletonRows rows={7} />
-            ) : error && items.length === 0 ? (
-              /* 加载失败且无历史数据: 整块错误态 + 重试 */
+              <div data-testid="notifications-loading">
+                <SkeletonRows rows={7} />
+              </div>
+            ) : listState === 'error' && displayList.length === 0 ? (
+              /* 加载失败且没有可展示数据: 整块错误态 + 重试, 不显示空态 */
               <ErrorState
                 error={error}
                 onRetry={() => void load()}

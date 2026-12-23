@@ -82,6 +82,36 @@ describe('公开账户方案', () => {
     expect(api.fetchProApplyStatus).not.toHaveBeenCalled()
     expect(api.applyPro).not.toHaveBeenCalled()
   })
+  it('方案对比按 能看什么/能写什么/额度限制/如何开通 分列，免费并非只读', async () => {
+    api.fetchTiers.mockResolvedValue({
+      ...tiers,
+      tiers: [
+        { key: 'member', label: '免费', count: 3, groups: [
+          { group: '浏览', items: ['行情查询'] },
+          { group: '操作', items: ['持仓管理', 'AI 对话'] },
+        ] },
+        tiers.tiers[1],
+      ],
+    })
+    const { container } = show(<Tiers />)
+    await screen.findByText('持仓管理')
+    const labels = Array.from(container.querySelectorAll('dt')).map(node => node.textContent || '')
+    for (const expected of ['能看什么', '能写什么', '额度/限制', '如何开通']) {
+      expect(labels.some(label => label.includes(expected))).toBe(true)
+    }
+    expect(screen.getByText('持仓管理').closest('dd')?.previousElementSibling?.textContent).toContain('能写什么')
+    expect(screen.getByText('AI 对话').closest('dd')?.previousElementSibling?.textContent).toContain('能写什么')
+    expect(container.textContent).toContain('并非只读')
+    expect(container.textContent).toContain('开通方式：')
+  })
+
+  it('手机 390 宽标题为短句且不换行', async () => {
+    show(<Tiers />)
+    const title = screen.getByRole('heading', { level: 1, name: '选择账户方案' })
+    expect(title.textContent?.length).toBeLessThanOrEqual(6)
+    expect(title.className).toContain('whitespace-nowrap')
+  })
+
   it('接口失败时仍可访问社区仓库，重试恢复真实方案', async () => {
     api.fetchTiers.mockRejectedValueOnce(new Error('offline'))
     show(<Tiers />)

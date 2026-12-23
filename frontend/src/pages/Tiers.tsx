@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useState, type ReactNode } from 'react'
 import { GithubMark } from '@/components/icons/GithubMark'
 import { usePublicSeo } from '@/hooks/use-public-seo'
 import { Link } from 'react-router-dom'
@@ -11,13 +11,37 @@ import PageHeader from '@/components/PageHeader'
 import { PublicSiteFrame } from '@/components/public/PublicSiteChrome'
 import { PROJECT_REPOSITORY, COMMUNITY_DEPLOYMENT, COMMUNITY_LICENSE, COMMUNITY_REPOSITORY } from '@/lib/product-links'
 
-function GroupList({ row, otherItems }: { row: TierRow; otherItems: Set<string> }) {
-  return <dl className="space-y-5">{row.groups.map(group => <div key={group.group}>
-    <dt className="mb-2 text-[14px] font-semibold">
-      {group.group === '浏览' ? '可查' : group.group === '操作' ? '可写与操作' : group.group}
-    </dt>
-    <dd><ul className="space-y-2">{group.items.map(item => <li key={item} className="flex items-start gap-2 text-[14px] leading-6"><Check size={16} className={`mt-1 shrink-0 ${otherItems.has(item) ? 'text-muted-foreground' : 'text-primary'}`} /><span>{item}</span></li>)}</ul></dd>
-  </div>)}</dl>
+function GroupItems({ items, otherItems }: { items: string[]; otherItems: Set<string> }) {
+  if (items.length === 0) return <p className="text-[12px] leading-6 text-muted-foreground">当前档位未列出此项</p>
+  return <ul className="space-y-2">{items.map(item => <li key={item} className="flex items-start gap-2 text-[14px] leading-6"><Check size={16} className={`mt-1 shrink-0 ${otherItems.has(item) ? 'text-muted-foreground' : 'text-primary'}`} /><span>{item}</span></li>)}</ul>
+}
+
+// 方案对比四列：能看什么 / 能写什么 / 额度/限制 / 如何开通（其它服务端分组原样附后）。
+function TierComparison({ row, otherItems, limits, howto }: { row: TierRow; otherItems: Set<string>; limits: ReactNode; howto: ReactNode }) {
+  const itemsOf = (group: string) => row.groups.find(item => item.group === group)?.items ?? []
+  const otherGroups = row.groups.filter(item => item.group !== '浏览' && item.group !== '操作')
+  return <dl className="mb-5 space-y-5 text-[14px] leading-6">
+    <div>
+      <dt className="mb-2 font-semibold">能看什么（可查）</dt>
+      <dd><GroupItems items={itemsOf('浏览')} otherItems={otherItems} /></dd>
+    </div>
+    <div>
+      <dt className="mb-2 font-semibold">能写什么（可写与操作）</dt>
+      <dd><GroupItems items={itemsOf('操作')} otherItems={otherItems} /></dd>
+    </div>
+    {otherGroups.map(group => <div key={group.group}>
+      <dt className="mb-2 font-semibold">{group.group === '管理' ? '管理操作' : group.group}</dt>
+      <dd><GroupItems items={group.items} otherItems={otherItems} /></dd>
+    </div>)}
+    <div>
+      <dt className="mb-2 font-semibold">额度/限制</dt>
+      <dd className="text-muted-foreground">{limits}</dd>
+    </div>
+    <div>
+      <dt className="mb-2 font-semibold">如何开通</dt>
+      <dd className="text-muted-foreground">开通方式：{howto}</dd>
+    </div>
+  </dl>
 }
 
 // 声明档位与当前生效权限分开，保留试用和存量兼容说明。
@@ -154,7 +178,7 @@ export default function Tiers() {
     <main className={loggedIn ? 'page-container space-y-8' : 'mx-auto max-w-7xl space-y-10 px-5 py-10 sm:px-8 sm:py-12'}>
       {loggedIn ? <PageHeader title="账户方案" description="选择当前实例的账户权限，或了解社区版自行部署。" /> : <header className="max-w-3xl">
         <p className="mb-4 text-[12px] font-medium tracking-widest text-primary">账户与部署</p>
-        <h1 className="text-balance text-[28px] font-semibold leading-tight tracking-tight sm:text-[36px]">选择账户方案</h1>
+        <h1 className="whitespace-nowrap text-balance text-[28px] font-semibold leading-tight tracking-tight sm:text-[36px]">选择账户方案</h1>
         <p className="mt-4 text-[16px] leading-8 text-muted-foreground">{registration === 'invite' ? '本实例采用邀请制。请先向管理员申请邀请码，再注册免费账户。'
             : registration === 'open' ? '本实例开放注册，可直接注册免费账户。'
               : registration === 'closed' ? '本实例暂停注册，已有账户可登录。'
@@ -177,18 +201,19 @@ export default function Tiers() {
           {data.note && <p className="text-[14px] text-muted-foreground">{data.note}</p>}
           <div className="grid items-start gap-5 md:grid-cols-2">{[free, pro].map((tier, index) => tier && <article key={tier.key} className="rounded-xl bg-card p-6 sm:p-8">
             <div className="mb-5 flex items-start justify-between gap-3"><div><h3 className="text-[20px] font-semibold">{tier.label}</h3><p className="mt-2 text-[14px] text-muted-foreground">{index === 0 ? '从基础研究开始' : '需要更多分析能力时申请'}</p></div><StatusChip>{tier.count} 项能力</StatusChip></div>
-            <dl className="mb-4 space-y-2 text-[14px] leading-6">
-              <div><dt className="font-semibold">开通方式</dt>
-                <dd>{index === 1 ? '登录后申请，管理员审核通过后开通；也可使用 Pro 兑换码。'
-                  : !loggedIn && registration === 'invite' ? '向管理员申请邀请码，凭码注册。'
-                    : !loggedIn && registration === 'closed' ? '暂停注册' : '按本实例的注册方式开通。'}</dd>
-              </div>
-              <div><dt className="font-semibold">额度</dt>
-                <dd>{index === 0 ? '自选、预警和试用上限见下方免费账户当前额度。' : '本页未提供 Pro 额度，请向管理员确认。'}</dd>
-              </div>
-            </dl>
+            <TierComparison
+              row={tier}
+              otherItems={index === 0 ? proItems : freeItems}
+              limits={index === 0
+                ? (data.member_limits
+                    ? '免费账户并非只读：上方「能写什么」列出的持仓/自选维护、AI 对话等操作同样按实际授权开放；自选、预警和试用上限见下方免费账户当前额度。'
+                    : '免费账户并非只读：上方「能写什么」列出的操作同样按实际授权开放；额度暂未提供，以管理员配置为准。')
+                : '本页未提供 Pro 额度，请向管理员确认。'}
+              howto={index === 1 ? '登录后申请，管理员审核通过后开通；也可使用 Pro 兑换码。'
+                : !loggedIn && registration === 'invite' ? '向管理员申请邀请码，凭码注册。'
+                  : !loggedIn && registration === 'closed' ? '暂停注册' : '按本实例的注册方式开通。'}
+            />
             <div className="mb-6 flex min-h-11 flex-wrap items-center gap-2">{index === 0 ? freeAction : proAction}</div>
-            <div className="border-t border-border pt-6"><GroupList row={tier} otherItems={index === 0 ? proItems : freeItems} /></div>
           </article>)}</div>
           {!free && !pro && <p className="rounded-xl bg-card p-5 text-[14px] text-muted-foreground">当前实例尚未提供可展示的账户方案。</p>}
           {msg && <p role="status" className="text-[14px] text-muted-foreground">{msg}</p>}
