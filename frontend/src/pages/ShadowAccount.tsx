@@ -1,5 +1,5 @@
 import PageHeader from '@/components/PageHeader'
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import { Upload, FileText, Download, TrendingUp, Activity, Target, Shield, AlertTriangle, CheckCircle2, Loader2, RefreshCw, UserRound } from 'lucide-react'
 import { fetchAPI } from '@sida/api'
 import { Button } from '@sida/base-ui/components/ui/button'
@@ -112,6 +112,8 @@ export default function ShadowAccountPage() {
   const [profileFailed, setProfileFailed] = useState(false)
 
   const loadProfile = async () => {
+    setProfileFailed(false)
+    setProfileLoading(true)
     try {
       const d = await fetchAPI<ShadowProfileResponse>('/shadow/profile', { cacheMode: 'reload' })
       setMyProfile(d?.profile ?? null)
@@ -128,16 +130,26 @@ export default function ShadowAccountPage() {
   const [tradesLoading, setTradesLoading] = useState(true)
   const [pickSymbol, setPickSymbol] = useState<string>('')
 
+  const uploadArea = useRef<HTMLDivElement>(null)
+  const tradesRequest = useRef(0)
+  const [tradesFailed, setTradesFailed] = useState(false)
   const loadTrades = async () => {
+    const request = ++tradesRequest.current
+    setTradesLoading(true)
+    setTradesFailed(false)
     try {
       const d = await fetchAPI<ShadowTradesResp>('/shadow/trades', { cacheMode: 'reload' })
+      if (request !== tradesRequest.current) return
+      if (!Array.isArray(d?.symbols) || !Array.isArray(d.trades) || (!d.symbols.length && d.trades.length)) {
+        throw new Error('成交明细格式异常')
+      }
       setTrades(d)
-      setPickSymbol((cur) => cur || d?.symbols?.[0] || '')
+      setPickSymbol(cur => d.symbols.includes(cur) ? cur : d.symbols[0] || '')
     } catch {
-      // 静默失败: 复盘区显式说"取不到", 不假装没有成交记录
-      setTrades(null)
+      // 留下上次可选标的，但不把上次图表当成本次结果。
+      if (request === tradesRequest.current) setTradesFailed(true)
     } finally {
-      setTradesLoading(false)
+      if (request === tradesRequest.current) setTradesLoading(false)
     }
   }
 
@@ -273,10 +285,15 @@ iframe{width:100%;height:100%;border:0}
           <div className="text-[12px] text-muted-foreground flex items-center gap-2">
             <Loader2 className="w-3.5 h-3.5 animate-spin" /> 正在读取成交明细...
           </div>
-        ) : !trades || trades.symbols.length === 0 ? (
-          <div className="text-[12px] text-muted-foreground">
-            {/* 诚实口径: 没数据就说没数据并给出下一步, 不画空图假装 */}
-            {trades?.note || '还没有可复盘的成交明细，先在上方上传交割单。'}
+        ) : tradesFailed || !trades ? (
+          <div role="alert" className="flex flex-wrap items-center gap-2 text-[14px]">
+            成交明细读取失败，暂时无法复盘。
+            <Button variant="outline" onClick={() => void loadTrades()}>重试</Button>
+          </div>
+        ) : trades.symbols.length === 0 ? (
+          <div className="flex flex-wrap items-center gap-2 text-[12px] text-muted-foreground">
+            {trades.note || '还没有可复盘的成交明细。'}
+            <Button variant="outline" onClick={() => uploadArea.current?.focus()}>前往上传区</Button>
           </div>
         ) : (
           <div className="space-y-2">
@@ -323,7 +340,7 @@ iframe{width:100%;height:100%;border:0}
           <div className="card-surface flex items-center gap-3 rounded-md bg-s2 px-4 py-3">
             <UserRound className="w-4 h-4 text-muted-foreground shrink-0" />
             <p className="text-[12px] text-muted-foreground">
-              还没有交易画像。上传交割单后自动生成你的行为画像，下次进来直接查看。
+              暂无已保存的交易画像。
             </p>
           </div>
         ) : (
@@ -384,6 +401,8 @@ iframe{width:100%;height:100%;border:0}
 
       {/* 上传区 */}
       <div
+        ref={uploadArea}
+        tabIndex={-1}
         className={`border-2 border-dashed rounded-xl p-8 text-center transition-colors cursor-pointer ${
           dragOver ? 'border-primary bg-primary/5' : 'border-border bg-s2 hover:bg-s2'
         }`}

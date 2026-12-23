@@ -8,7 +8,7 @@
  *  ② 页面接线 —— `/shadow/trades` 的成交被切成 marker 传给 K 线, 且**只传当前选中标的**的,
  *    没数据时给"没数据 + 下一步"而非空图。
  */
-import { cleanup, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import ShadowAccount, { tradesToMarkers } from '@/pages/ShadowAccount'
@@ -101,6 +101,29 @@ describe('页面接线', () => {
     expect(chartProps.at(-1).tradeMarkers).toHaveLength(2)
   })
 
+  it('读取失败不诱导上传，直接重试可恢复成交', async () => {
+    fetchAPIMock.mockResolvedValueOnce({ profile: null }).mockRejectedValueOnce(new Error('503'))
+    render(<ShadowAccount />)
+    await waitFor(() => expect(screen.queryByText(/正在读取成交/)).toBeNull())
+    expect(screen.queryByText(/先在上方上传|尚未上传|上传交割单后自动/)).toBeNull()
+    expect(screen.getByRole('alert').textContent).toContain('成交明细读取失败')
+    fireEvent.click(screen.getByRole('button', { name: '重试' }))
+    await screen.findByTestId('kline')
+    expect(fetchAPIMock.mock.calls.map(([path]) => path)).toEqual(['/shadow/profile', '/shadow/trades', '/shadow/trades'])
+  })
+
+  it('更新后重读失败保留选择，恢复后按原标的复盘', async () => {
+    render(<ShadowAccount />)
+    await screen.findByTestId('kline')
+    fireEvent.change(screen.getByLabelText('选择标的'), { target: { value: '002361.SZ' } })
+    fetchAPIMock.mockResolvedValueOnce(null).mockResolvedValueOnce({ profile: null }).mockRejectedValueOnce(new Error('503'))
+    fireEvent.change(document.querySelector('input[type=file]')!, { target: { files: [new File([], 'test.csv')] } })
+    await screen.findByRole('alert')
+    expect((screen.getByLabelText('选择标的') as HTMLSelectElement).value).toBe('002361.SZ')
+    fireEvent.click(screen.getByRole('button', { name: '重试' }))
+    expect((await screen.findByTestId('kline')).textContent).toContain('sym=002361.SZ')
+  })
+
   it('无成交明细 → 不渲染图表, 给"先上传"的说明', async () => {
     fetchAPIMock.mockImplementation(async (path: string) => {
       if (path === '/shadow/profile') return { profile: null, saved: false }
@@ -114,6 +137,8 @@ describe('页面接线', () => {
 
     await waitFor(() => expect(screen.getByText(/尚未上传交割单/)).toBeTruthy())
     expect(screen.queryByTestId('kline')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: '前往上传区' }))
+    expect(document.activeElement?.textContent).toContain('点击或拖拽上传交割单')
   })
 
   it('capped=true 时显式提示"仅保留最近 400 笔"', async () => {
