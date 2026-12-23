@@ -40,7 +40,40 @@ const RESP = {
 
 describe('ThemeMood 页面', () => {
   afterEach(() => cleanup())
-  beforeEach(() => mocks.fetchAPI.mockReset())
+  beforeEach(() => { mocks.fetchAPI.mockReset() })
+
+  it.each([
+    ['2026-09-01', '截至 2026-09-01 · 历史数据，非今日', true],
+    ['20260911', '截至 2026-09-11 · 与题材同日，非实时', true],
+    ['20260914', '截至 2026-09-14 · 晚于题材基准日', true],
+    ['20260230', '日期未核验', false],
+    [undefined, '日期未核验', false],
+  ] as const)('宽度单独标日 %s', async (date, note, visible) => {
+    mocks.fetchAPI.mockImplementation(async (url: string) => url.includes('breadth-history')
+      ? { ok: true, items: [], latest: { date, temperature: 71, up: 2923 } } : RESP)
+    render(<ThemeMoodPage />)
+    await screen.findAllByText('元件')
+    const text = screen.getByTestId('breadth-status').textContent!
+    expect(text).toContain(note)
+    expect(text.includes('71')).toBe(visible)
+    expect(text.includes('2923')).toBe(visible)
+  })
+
+  it('宽度失败只重试宽度，并区分无记录', async () => {
+    let n = 0
+    mocks.fetchAPI.mockImplementation(async (url: string) => {
+      if (!url.includes('breadth-history')) return RESP
+      if (++n === 1) throw new Error('503')
+      return { ok: false, reason: 'no_data', items: [] }
+    })
+    render(<ThemeMoodPage />)
+    await screen.findAllByText('元件')
+    expect(screen.getByTestId('breadth-status').textContent).toContain('读取失败')
+    fireEvent.click(screen.getByRole('button', { name: '重试宽度' }))
+    expect(await screen.findByText(/暂无宽度记录/)).toBeTruthy()
+    expect(n).toBe(2)
+    expect(mocks.fetchAPI.mock.calls.some(([u]) => u.includes('scan/run'))).toBe(false)
+  })
 
   it('渲染榜单与核心标记', async () => {
     mocks.fetchAPI.mockResolvedValue(RESP)

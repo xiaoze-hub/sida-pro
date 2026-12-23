@@ -233,13 +233,16 @@ describe('MarketMoodHub 分视图工作区', () => {
     })
   })
 
-  it('两种来源与口径常驻同屏标注, 并显式声明不合并/不换算', async () => {
+  it('各视图来源与口径默认折叠, 并显式声明不合并/不换算', async () => {
     renderHub()
     await screen.findAllByText('元件')
 
     const bar = screen.getByTestId('market-mood-caliber-bar')
     const theme = screen.getByTestId('market-mood-caliber-theme-mood')
     const replay = screen.getByTestId('market-mood-caliber-replay-tree')
+    expect(bar.textContent).not.toContain('两个视图')
+    expect(theme.closest('details')?.open).toBe(false)
+    expect(bar.querySelector('summary')?.textContent).toContain('口径详情')
     // 来源(接口/表)各自标注
     expect(theme.textContent).toContain('theme_mood_daily')
     expect(theme.textContent).toContain('收盘确认口径')

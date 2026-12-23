@@ -72,7 +72,9 @@ describe('MarketFactReadinessBarView', () => {
     }
     render(<MarketFactReadinessBarView report={r} />)
     expect(screen.getByText(/未放行/)).toBeTruthy()
-    expect(screen.getByText(/daily_k（no_batch_receipt）/)).toBeTruthy()
+    expect(screen.getByText(/daily_k（no_batch_receipt）/).closest('details')?.open).toBe(false)
+    expect(screen.getByText(/市场级校验/)).toBeTruthy()
+    expect(screen.getByText(/未取得批次回执/)).toBeTruthy()
     expect(screen.getAllByText(/^缺失/).length).toBeGreaterThan(0)
   })
 

@@ -191,11 +191,9 @@ export default function MarketMoodHub({ myPerms, initialView }: MarketMoodHubPro
         </Link>
       </div>
 
-      {/* 两种来源/口径边界: 常驻标注, 明确本工作区不合并 */}
-      <div className="mb-3 rounded-lg bg-s2 px-3 py-2 text-[12px]" data-testid="market-mood-caliber-bar">
-        <div className="text-muted-foreground">
-          口径边界: 两个视图各自独立取数、各自口径; 本工作区不做合并、换算或互相补数。
-        </div>
+      {/* 各视图只常显边界，技术来源按需展开 */}
+      <details className="mb-2 text-[12px] text-muted-foreground" data-testid="market-mood-caliber-bar">
+        <summary className="cursor-pointer py-1.5">口径详情 · 各视图独立取数，不做合并、换算或互相补数</summary>
         <div className="mt-1 flex flex-col gap-1">
           {visible.map((v) => (
             <div
@@ -211,7 +209,7 @@ export default function MarketMoodHub({ myPerms, initialView }: MarketMoodHubPro
             </div>
           ))}
         </div>
-      </div>
+      </details>
 
       <div
         role="tabpanel"

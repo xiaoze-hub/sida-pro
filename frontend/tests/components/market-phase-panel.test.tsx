@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, render, screen } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 const mocks = vi.hoisted(() => ({ fetchAPI: vi.fn(), role: vi.fn(() => 'owner') }))
@@ -34,7 +34,19 @@ const STATS = {
 
 describe('MarketPhasePanel', () => {
   afterEach(() => cleanup())
-  beforeEach(() => mocks.fetchAPI.mockReset())
+  beforeEach(() => { mocks.fetchAPI.mockReset(); mocks.role.mockReturnValue('owner') })
+
+  it('接口失败不显示回填；重试只读取阶段并恢复', async () => {
+    mocks.fetchAPI.mockRejectedValue(new Error('503'))
+    render(<MarketPhasePanel />)
+    expect(screen.queryByText('回填历史阶段')).toBeNull()
+    const retry = await screen.findByRole('button', { name: '重试阶段' })
+    expect(screen.queryByText('尚无阶段历史')).toBeNull()
+    mocks.fetchAPI.mockImplementation(async (url: string) => url.includes('segments') ? SEGS : STATS)
+    fireEvent.click(retry)
+    expect(await screen.findByText(/第 12 天/)).toBeTruthy()
+    expect(mocks.fetchAPI.mock.calls.every(([url]) => /phase\/(segments|stats)/.test(url))).toBe(true)
+  })
 
   it('无历史时给可操作空态(owner 见回填按钮)', async () => {
     mocks.fetchAPI.mockResolvedValue({ available: false, segments: [], total_days: 0 })

@@ -255,7 +255,7 @@ describe('HeaderBand 快照行补 成交量/振幅/封单额(遗留⑤)', () => 
       high_price: 83.2,
       low_price: 76.5,
       prev_close: 77.4,
-      volume: 1_234_567, // 手
+      volume: 123_456_700, // 股
       turnover: 987_654_321,
     })
     mocks.fetchAPI.mockImplementation(async (url: unknown) => {
@@ -264,11 +264,22 @@ describe('HeaderBand 快照行补 成交量/振幅/封单额(遗留⑤)', () => 
     })
   })
 
+  it.each([
+    ['600111', 'CN', 98_857_040, '98.86万手'],
+    ['002361', 'CN', 32_400_908, '32.40万手'],
+    ['00700', 'HK', 12_345, '1.23万股'],
+    ['AAPL', 'US', 550, '550股'],
+  ] as const)('%s %s：按市场展示统一股数，不猜境外每手股数', async (symbol, market, volume, expected) => {
+    mocks.quote.mockResolvedValue({ volume })
+    render(<HeaderBand symbol={symbol} market={market} type="stock" />)
+    expect(await screen.findByText(expected)).toBeTruthy()
+  })
+
   it('三格真值落位: 成交量 123.46万手 / 振幅 8.66% / 封单额 8.12亿, 且 /l2 仍只发一条', async () => {
     render(<HeaderBand symbol="002636" market="CN" type="stock" />)
 
     await waitFor(() => expect(screen.getByText('成交量')).toBeTruthy())
-    // 成交量: /quotes.volume(手)→ 万手
+    // 成交量: /quotes.volume(股)→ 万手
     expect(screen.getByText('123.46万手')).toBeTruthy()
     // 振幅 = (83.2 − 76.5) / 77.4 × 100 = 8.66%(三值同源自 /quotes)
     expect(screen.getByText('振幅')).toBeTruthy()

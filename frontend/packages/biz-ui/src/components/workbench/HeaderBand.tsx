@@ -44,7 +44,7 @@ import { showStockOnly, type WorkbenchTab, type WorkbenchType } from '@/lib/work
  *
  * 数据面(全部真数据, 缺值 `--`, 绝不编造):
  *  - GET /quotes/{symbol}            → current_price/change_pct/open_price/high_price/low_price/turnover
- *                                      + **volume(成交量, 手)/prev_close(昨收, 振幅分母)**(遗留⑤)
+ *                                      + **volume(成交量, 股)/prev_close(昨收, 振幅分母)**(遗留⑤)
  *                                      (**仅个股** —— 指数/板块同代码返回的是另一标的, 不发)
  *  - GET /quotes/{symbol}/more-info  → turnover_rate/volume_ratio/total_market_value(亿)/circulating_market_value(亿)
  *  - GET /stocks/{symbol}/l2         → more.zt_price(涨停价) + more.pe_dynamic/pe_ttm/pb/dividend_yield/ever_zt_count
@@ -84,12 +84,7 @@ export interface QuoteSnapshot {
   low_price?: number | string | null
   /** 昨收(元) —— 振幅的分母(遗留⑤) */
   prev_close?: number | string | null
-  /**
-   * 成交量(**手**) —— 遗留⑤ 新增 cell 的数据面。
-   * 单位证据: `packages/marketdata/src/marketdata/vendors/tencent.py:95`(「最新价/成交量(手)/成交额(元)」)
-   * + `src/agents/intraday_monitor.py:1072`(同一 quote 字段渲染成「成交量：{volume} 手」)
-   * + `types.py:51-52`(内/外盘亦标「手」)。
-   */
+  /** /quotes 已归一为股，不能按上游原始报文的手数解释。 */
   volume?: number | string | null
   /** 成交额(元); 单位证据见 packages/marketdata .../types.py::Quote.turnover */
   turnover?: number | string | null
@@ -147,7 +142,7 @@ export interface L2MoreSnapshot {
  *
  * 注: 本带**只用** high/low/last_close 三个价格(振幅), **不用** `snapshot.volume` ——
  * 通达信 `get_market_snapshot` 的 `Volume` 单位在本仓无实测证据(stock_l2.py 原值透传、无单位注),
- * 单位不明就不画(never fabricate); 成交量走 `/quotes/{s}.volume`(单位=手, 证据见 `QuoteSnapshot.volume`)。
+ * 单位不明就不画(never fabricate); 成交量走 `/quotes/{s}.volume`(单位=股, 证据见 `QuoteSnapshot.volume`)。
  */
 export interface L2QuoteSnapshot {
   /** 最高(元) — Max */
@@ -160,18 +155,16 @@ export interface L2QuoteSnapshot {
   volume?: number | string | null
 }
 
-/**
- * 成交量(**手**)→ 紧凑显示(遗留⑤)。单位=手 的证据见 `QuoteSnapshot.volume`。
- * 缺值/脏值 → `--`(不编, 不当 0); `0` 是真值(停牌/未开盘)⇒ 渲染 `0手`。
- * R6: 小数位一律走 `@/lib/format` 的 `safeFixed`(本文件零裸调用)。
- */
-export function fmtVolumeHands(v: unknown): string {
-  const n = safeNum(v)
-  if (n == null) return '--'
-  const abs = Math.abs(n)
-  if (abs >= 1e8) return `${safeFixed(n / 1e8, 2)}亿手`
-  if (abs >= 1e4) return `${safeFixed(n / 1e4, 2)}万手`
-  return `${safeFixed(n, 0)}手`
+/** 只在展示边界换算；港美股保留股数，零股不得显示为零手。 */
+export function fmtVolumeHands(v: unknown, market = 'CN'): string {
+  const shares = safeNum(v)
+  if (shares == null || shares < 0 || !Number.isSafeInteger(shares)) return '--'
+  const cn = market === 'CN'
+  const n = cn ? shares / 100 : shares
+  const unit = cn ? '手' : '股'
+  if (n >= 1e8) return `${safeFixed(n / 1e8, 2)}亿${unit}`
+  if (n >= 1e4) return `${safeFixed(n / 1e4, 2)}万${unit}`
+  return `${safeFixed(n, Number.isInteger(n) ? 0 : 2)}${unit}`
 }
 
 /**
@@ -217,6 +210,7 @@ export function mapSnapshot(
    * 目前只被 振幅 用作 CN 回退源(见 `amplitudePct` 的同源纪律)。
    */
   l2snap?: L2QuoteSnapshot | null,
+  market = 'CN',
 ): SnapshotCell[] {
   const quote = q ?? {}
   const info = more ?? {}
@@ -238,8 +232,8 @@ export function mapSnapshot(
     { key: 'open', label: '今开', value: safePrice(quote.open_price, 2) },
     { key: 'high', label: '最高', value: safePrice(quote.high_price, 2) },
     { key: 'low', label: '最低', value: safePrice(quote.low_price, 2) },
-    // 成交量(手): 只取 /quotes 的 volume(单位有实测证据); 不回退 /l2 的 snapshot.volume(单位未证实)
-    { key: 'volume', label: '成交量', value: fmtVolumeHands(quote.volume) },
+    // 成交量(股): 只取 /quotes 的 volume(单位有实测证据); 不回退 /l2 的 snapshot.volume(单位未证实)
+    { key: 'volume', label: '成交量', value: fmtVolumeHands(quote.volume, market) },
     { key: 'amount', label: '成交额', value: fmtAmount(safeNum(quote.turnover)) },
     // 振幅 = (最高 − 最低) / 昨收 × 100(公式与同源/除零守卫见 amplitudePct)
     {
@@ -316,8 +310,9 @@ export function visibleSnapshotCells(
   l2?: L2MoreSnapshot | null,
   l2snap?: L2QuoteSnapshot | null,
   isStock = true,
+  market = 'CN',
 ): SnapshotCell[] {
-  return mapSnapshot(q, more, l2, l2snap).filter(
+  return mapSnapshot(q, more, l2, l2snap, market).filter(
     (c) => !TOP_ROW_KEYS.has(c.key) && (isStock || !EQUITY_ONLY_KEYS.has(c.key)),
   )
 }
@@ -530,7 +525,7 @@ export default function HeaderBand({
           : 'text-muted-foreground'
   // 顶行去重(price/change_pct) + 个股专属 cell 的**类型分流**:
   // index/board 直接不渲染估值/涨停/封单额/连板(它们是 -- 噪声, 且指数/板块无此概念), 而非渲染成 `--`。
-  const cells = visibleSnapshotCells(quote, more, l2More, l2Snap, isStock)
+  const cells = visibleSnapshotCells(quote, more, l2More, l2Snap, isStock, market)
   const mainCells = cells.filter((c) => PRIMARY_SNAPSHOT_KEYS.has(c.key))
   const detailCells = cells.filter((c) => !PRIMARY_SNAPSHOT_KEYS.has(c.key))
   const renderCell = (c: SnapshotCell) => (

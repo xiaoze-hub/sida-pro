@@ -260,14 +260,17 @@ describe('mapSnapshot(带1 快照行)', () => {
 
   // ---- 遗留⑤: 成交量 / 振幅 / 封单额 ----
 
-  it('成交量: /quotes 的 volume(单位=手)→ 手/万手/亿手 紧凑; 0 是真值不是缺值', () => {
-    expect(byKey(mapSnapshot({ volume: 8653 }, {}, {}, {})).volume).toBe('8653手')
-    expect(byKey(mapSnapshot({ volume: 1_234_567 }, {}, {}, {})).volume).toBe('123.46万手')
-    expect(byKey(mapSnapshot({ volume: 256_000_000 }, {}, {}, {})).volume).toBe('2.56亿手')
+  it('成交量: /quotes 的 volume(单位=股)→ 手/万手/亿手 紧凑; 0 是真值不是缺值', () => {
+    expect(byKey(mapSnapshot({ volume: 8653 }, {}, {}, {})).volume).toBe('86.53手')
+    expect(byKey(mapSnapshot({ volume: 1_234_567 }, {}, {}, {})).volume).toBe('1.23万手')
+    expect(byKey(mapSnapshot({ volume: 256_000_000 }, {}, {}, {})).volume).toBe('256.00万手')
     // 未开盘/停牌: volume=0 是真值(不许渲染成 '--', 也不许编造成别的数)
     expect(byKey(mapSnapshot({ volume: 0 }, {}, {}, {})).volume).toBe('0手')
     // 字符串数字(PG DECIMAL → JSON)不崩
-    expect(byKey(mapSnapshot({ volume: '1234567' }, {}, {}, {})).volume).toBe('123.46万手')
+    expect(byKey(mapSnapshot({ volume: '1234567' }, {}, {}, {})).volume).toBe('1.23万手')
+    expect(byKey(mapSnapshot({ volume: 10_000_000_000 })).volume).toBe('1.00亿手')
+    expect(byKey(mapSnapshot({ volume: 1 })).volume).toBe('0.01手')
+    expect(byKey(mapSnapshot({ volume: -1 })).volume).toBe('--')
     // 脏值 → --
     expect(byKey(mapSnapshot({ volume: 'abc' }, {}, {}, {})).volume).toBe('--')
     // **不回退** /l2 的 snapshot.volume: 通达信 Volume 单位在本仓无实测证据 ⇒ 单位不明就不画

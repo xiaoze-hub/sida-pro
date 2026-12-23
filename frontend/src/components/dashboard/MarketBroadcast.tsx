@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 
 import { fetchAPI } from '@sida/api'
+import { snapshotDay } from '@sida/biz-ui/lib/snapshot-day'
 import { safeFixed } from '@/lib/format'
 
 /**
@@ -60,8 +61,8 @@ export function computeBroadcast(d: Replay | null): BroadcastFacts {
   // ① 梯队：上方 KPI 已有「涨停 82」，这里只补结构（不重复主数字）
   const ladder = join([
     num(d.first_board_count) !== null ? `首板${d.first_board_count}` : null,
-    num(d.ge2_count) !== null && (d.ge2_count ?? 0) > 0 ? `2板${d.ge2_count}` : null,
-    num(d.ge3_count) !== null && (d.ge3_count ?? 0) > 0 ? `3板+${d.ge3_count}` : null,
+    num(d.ge2_count) !== null && (d.ge2_count ?? 0) > 0 ? `≥2板${d.ge2_count}` : null,
+    num(d.ge3_count) !== null && (d.ge3_count ?? 0) > 0 ? `${(d.ge2_count ?? 0) > 0 ? '其中' : ''}≥3板${d.ge3_count}` : null,
     num(d.limit_up_max_streak) !== null && (d.limit_up_max_streak ?? 0) > 1
       ? `最高${d.limit_up_max_streak}板`
       : null,
@@ -156,27 +157,26 @@ export default function MarketBroadcast() {
   }
 
   const f = computeBroadcast(data)
-  const dateText =
-    data.trade_date && data.trade_date.length === 8
-      ? `${data.trade_date.slice(0, 4)}-${data.trade_date.slice(4, 6)}-${data.trade_date.slice(6, 8)}`
-      : ''
+  const dateText = snapshotDay(data.trade_date)
 
   return (
     <div data-testid="broadcast">
       {/* 横向 4 格：标题加重、值一行内截断 —— 原来是 5 行竖排，把卡片撑高、中间留空 */}
-      <div className="flex items-baseline gap-2">
-        <span className="text-[12px] font-semibold text-foreground">今日盘面</span>
-        {dateText && (
-          <span className="text-[12px] text-muted-foreground tabular-nums">基准日 {dateText}</span>
-        )}
+      <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
+        <span className="text-[12px] font-semibold text-foreground">东财复盘池</span>
+        <span className="text-[12px] text-muted-foreground tabular-nums">基准日 {dateText ?? '未核验'} · 涨停 {data.limit_up_count ?? '—'}</span>
         {data.phase_label && (
-          <span className="rounded bg-s1 px-1.5 py-0.5 text-[12px] text-foreground">{data.phase_label}</span>
+          <span className="rounded bg-s1 px-1.5 py-0.5 text-[12px] text-foreground">{data.phase_label === '修复' ? '修复（兜底）' : data.phase_label}</span>
         )}
         {data.quality && data.quality !== 'ok' && (
           <span className="text-[12px] text-amber-500">数据{data.quality === 'partial' ? '不全' : '缺失'}</span>
         )}
       </div>
 
+      <details className="mt-1 text-[12px] text-muted-foreground">
+        <summary className="cursor-pointer">口径差异 · 独立于上方阶段池</summary>
+        东财复盘池不含北交所。封板率分母为同日涨停加炸板；晋级率分母为前一交易日涨停股，阶段池则只取上期连板股。缺值不跨池补算。
+      </details>
       <div className="mt-1 grid grid-cols-2 gap-x-4 gap-y-1 lg:grid-cols-4">
         <Cell title="涨停梯队" testId="broadcast-ladder" value={f.ladder} />
         <Cell title="封板质量" testId="broadcast-quality" value={f.quality} />
@@ -226,7 +226,7 @@ function Cell({
         )}
       </div>
       <div
-        className="mt-0.5 truncate text-[12px] leading-tight text-muted-foreground tabular-nums"
+        className="mt-0.5 break-words text-[12px] leading-snug text-muted-foreground tabular-nums"
         data-testid={testId}
       >
         {value}

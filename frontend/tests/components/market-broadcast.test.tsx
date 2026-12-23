@@ -47,8 +47,8 @@ describe('computeBroadcast（纯函数）', () => {
     const f = computeBroadcast(FULL)
     // 梯队不再重复「涨停 82」(上方 KPI 已有)，只补结构
     expect(f.ladder).toContain('首板70')
-    expect(f.ladder).toContain('2板12')
-    expect(f.ladder).toContain('3板+3')
+    expect(f.ladder).toContain('≥2板12')
+    expect(f.ladder).toContain('其中≥3板3')
     expect(f.ladder).toContain('最高6板')
     expect(f.ladder).not.toContain('涨停 82')
     // 质量格：比率为主，跌停放这里
@@ -57,6 +57,11 @@ describe('computeBroadcast（纯函数）', () => {
     expect(f.quality).toContain('炸板率12.8%')
     expect(f.quality).toContain('晋级36.4%')
     expect(f.quality).toContain('跌停6')
+  })
+
+  it('缺少二板及以上时不能臆造二板或从属关系', () => {
+    expect(computeBroadcast({ available: true, ge3_count: 2 }).ladder).toBe('≥3板2')
+    expect(computeBroadcast({ available: true, first_board_count: 20, ge2_count: 12, ge3_count: 2 }).ladder).toBe('首板20·≥2板12·其中≥3板2')
   })
 
   it('板块最多 4 个（横向窄格，多了会换行撑高卡片）', () => {
@@ -104,6 +109,9 @@ describe('MarketBroadcast 四态', () => {
     // 口径并入「涨停潮」标题，不再单独占一行（省卡片高度）
     expect(screen.getByTestId('broadcast-caliber').textContent).toContain('按涨停家数')
     expect(screen.getByTestId('broadcast').textContent).toContain('基准日 2026-10-23')
+    expect(screen.getByTestId('broadcast').textContent).toContain('东财复盘池')
+    expect(screen.getByTestId('broadcast').textContent).toContain('涨停 82')
+    expect(screen.getByTestId('broadcast').textContent).toContain('前一交易日涨停')
   })
 
   it('无数据：显式说"尚未生成"，不显示 0', async () => {

@@ -7,6 +7,7 @@ import { RefreshCw } from 'lucide-react'
 import MarketMoodChart from '@/components/MarketMoodChart'
 import LadderBoard, { type LadderDay } from '@sida/biz-ui/components/thememood/LadderBoard'
 import { usePausedInterval } from '@sida/base-ui'
+import { snapshotDay } from '@sida/biz-ui/lib/snapshot-day'
 import { safeFixed } from '@/lib/format'
 import { MarketPhasePanel } from '@/components/MarketPhasePanel'
 import ScanJobButton from '@/components/ScanJobButton'
@@ -49,6 +50,7 @@ const signedClass = (v: number | null | undefined) =>
   typeof v !== 'number' ? 'text-muted-foreground' : v > 0 ? 'text-stock-up' : v < 0 ? 'text-stock-down' : 'text-muted-foreground'
 
 interface MarketMoodResp {
+  reason?: string
   ok: boolean
   items: Array<{ date: string; up: number | null; down: number | null; flat: number | null; symbols: number | null; temperature: number | null } & BreadthAmount>
   latest?: { date: string; up: number | null; down: number | null; flat: number | null; symbols: number | null; temperature: number | null } & BreadthAmount
@@ -243,13 +245,21 @@ export default function ThemeMoodPage() {
   }, [reloadKey])
   // 全市场情绪温度曲线(2026-09-25): 自算口径, 见后端 /api/market-breadth/history
   const [mood, setMood] = useState<MarketMoodResp | null>(null)
+  const [breadthKey, refreshBreadth] = useState(0)
+  const breadthDay = snapshotDay(mood?.latest?.date)
+  const boardDay = snapshotDay(resp?.trade_date)
+  const breadthNote = !boardDay ? '题材基准日未核验，非实时'
+    : breadthDay === boardDay ? '与题材同日，非实时'
+    : breadthDay && breadthDay < boardDay ? '历史数据，非今日行情'
+    : '晚于题材基准日，请分开查看'
   useEffect(() => {
     let alive = true
+    setMood(null)
     fetchAPI<MarketMoodResp>(`/market-data/breadth-history?days=${windowDays}`, { cacheMode: 'reload' })
       .then((r) => { if (alive) setMood(r) })
-      .catch(() => { if (alive) setMood(null) })
+      .catch(() => { if (alive) setMood({ ok: false, items: [] }) })
     return () => { alive = false }
-  }, [windowDays, reloadKey])
+  }, [windowDays, reloadKey, breadthKey])
   const [showAllRows, setShowAllRows] = useState(false)
   // P1-1(2026-09-18): 右侧题材列表默认只给**主线 12 条**(分层第一层)。
   // 实测该列原先一次渲染 516 行且逐行画 1px 分隔线 → hairline 526、密度 9680, 是典型"表格墙"。
@@ -296,6 +306,7 @@ export default function ThemeMoodPage() {
   /** 手动刷新(状态条按钮): 立即重拉 board + ladder, 期间展示 loading 态。 */
   const manualRefresh = useCallback(async () => {
     setManualRefreshing(true)
+    refreshBreadth(k => k + 1)
     try {
       await Promise.all([loadBoard(), loadLadder()])
     } finally {
@@ -373,7 +384,7 @@ export default function ThemeMoodPage() {
 
   return (
     <div className="page-container sida-page-enter">
-      <PageHeader title="题材情绪" description="对照市场周期、连板梯队与题材历史，查看情绪变化与证据。"
+      <PageHeader title="题材情绪"
         metadata={<>
           <StatusChip>收盘确认口径</StatusChip>
           <ThemeMoodStatus phase={boardPhase} as_of={resp?.as_of} settled_at={resp?.settled_at} trading_day={resp?.trading_day} note={resp?.note} />
@@ -391,14 +402,11 @@ export default function ThemeMoodPage() {
         </>}
       />
 
-      <div className="mb-3">
-        <MarketPhasePanel />
-      </div>
-
-      {mood?.ok ? (
-        <div className="analysis-section mb-5">
+      {mood?.ok && mood.latest && breadthDay ? (
+        <div data-testid="breadth-status" className="analysis-section mb-5">
           <div className="mb-2 flex flex-wrap items-baseline gap-2">
             <span className="text-[12px] text-foreground">全市场情绪温度</span>
+            <StatusChip tone={breadthDay === boardDay ? 'neutral' : 'warning'}>截至 {breadthDay} · {breadthNote}</StatusChip>
             <span className="font-mono text-[12px] font-medium text-primary">{mood.latest?.temperature ?? '—'}</span>
             <span className="text-[12px] text-muted-foreground">
               近 {mood.items?.length ?? 0} 日分位 {typeof mood.temperature_percentile === 'number' ? `${mood.temperature_percentile}%` : '—'}
@@ -428,13 +436,23 @@ export default function ThemeMoodPage() {
             data={(mood.items ?? []).map((i) => i.temperature).filter((v): v is number => typeof v === 'number')}
             width={1000}
             height={56}
-            ariaLabel={`全市场情绪温度曲线, 最新 ${mood.latest?.temperature ?? '—'}`}
+            ariaLabel={`全市场情绪温度曲线, 截至 ${breadthDay}, 温度 ${mood.latest?.temperature ?? '—'}`}
           />
           <div className="mt-0.5 text-[12px] text-muted-foreground">
-            口径：{mood.caliber}{mood.note ? ` ⚠️ ${mood.note}` : ''}
+            {mood.caliber ? `口径：${mood.caliber}` : ''}{mood.note ? ` · ${mood.note}` : ''}
           </div>
         </div>
-      ) : null}
+      ) : (
+        <div data-testid="breadth-status" role="status" className="mb-3 flex flex-wrap items-center gap-2 text-[12px] text-muted-foreground">
+          <span>全市场情绪温度 · {!mood ? '读取中…' : mood.reason === 'no_data' || (mood.ok && !mood.latest)
+            ? '暂无宽度记录' : !mood.ok ? '读取失败' : '日期未核验，暂不展示'}</span>
+          {mood && <Button variant="outline" size="sm" onClick={() => refreshBreadth(k => k + 1)}>重试宽度</Button>}
+        </div>
+      )}
+
+      <div className="mb-3">
+        <MarketPhasePanel />
+      </div>
 
       {/* 通达信 300ETF IOPV 折溢价护盘雷达 (国家队抄底与流动性异动) */}
       {etfTrack ? (

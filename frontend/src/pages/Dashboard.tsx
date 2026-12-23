@@ -738,7 +738,7 @@ export default function DashboardPage({ myPerms }: { myPerms?: Set<string> | nul
             分时数据独立请求, 不阻塞结论句渲染(首页冷启动结论可见已 2.7s, 不能再压)。 */}
         <div className="grid gap-3 lg:grid-cols-[1fr_minmax(280px,380px)] lg:items-start">
         <div className="min-w-0">
-        {/* 结论句(2026-10-24 L2-A): 首屏先给一句非数字结论 —— 此前 8 个数字并排, 读完说不出结论。
+        {/* 结论句（阶段与资金分源）(2026-10-24 L2-A): 首屏先给一句非数字结论 —— 此前 8 个数字并排, 读完说不出结论。
             只用本页已有 state, 缺数如实写「未知/尚未识别」, 不用 0 顶。 */}
         <p className="text-[16px] font-medium leading-snug text-foreground">
           {phaseKpi.loading && !phaseKpi.label
@@ -790,7 +790,9 @@ export default function DashboardPage({ myPerms }: { myPerms?: Set<string> | nul
           className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-[12px] text-muted-foreground"
         >
           <span title="情绪阶段/涨停家数来自 /market/phase 的日频阶段快照">
-            情绪·涨停 <b className="font-normal text-foreground">/market/phase</b> · 日期未获取
+            情绪·涨停 <b className="font-normal text-foreground">阶段池</b> · {phaseKpi.tradeDate ?? '日期未核验'}
+            {phaseKpi.error && ' · 刷新失败'}
+            {phaseKpi.label === '修复' && ' · 兜底分类，不代表转强'}
           </span>
           <span title="涨跌家数/成交额/主力净流入来自大盘资金流接口; 三者可能各自回落不同上游, 故逐个标注">
             主力 <b className="font-normal text-foreground">{flowParts.main}</b>

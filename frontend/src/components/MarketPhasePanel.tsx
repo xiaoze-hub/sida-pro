@@ -4,7 +4,7 @@
  * 数据来自 /api/market/phase/{segments,stats}(由 limit_up_events 回填+每日 sync 落库)。
  * 空态为"可操作空态": 无历史时给回填入口(owner 限定), 而不是一句"暂无数据"。
  */
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { fetchAPI } from '@sida/api'
 import { getJwtRole } from '@/lib/jwt'
 import { Gauge } from 'lucide-react'
@@ -45,21 +45,31 @@ export function MarketPhasePanel() {
   const [msg, setMsg] = useState('')
   const isOwner = getJwtRole() === 'owner'
 
+  const [failed, setFailed] = useState(false)
+  const seq = useRef(0)
   const load = useCallback(async () => {
+    const request = ++seq.current
+    setFailed(false)
     try {
       const [s, t] = await Promise.all([
-        fetchAPI<SegmentsResp>('/market/phase/segments?days=400'),
-        fetchAPI<StatsResp>('/market/phase/stats?days=400'),
+        fetchAPI<SegmentsResp>('/market/phase/segments?days=400', { cacheMode: 'reload' }),
+        fetchAPI<StatsResp>('/market/phase/stats?days=400', { cacheMode: 'reload' }),
       ])
+      if (request !== seq.current) return
+      if (typeof s?.available !== 'boolean' || !Array.isArray(s.segments) || s.available !== (s.segments.length > 0)) {
+        setFailed(true)
+        return
+      }
       setSegs(s)
       setStats(t)
     } catch {
-      /* 保留旧值; 空态会给出引导 */
+      if (request === seq.current) setFailed(true)
     }
   }, [])
 
   useEffect(() => {
     void load()
+    return () => { seq.current++ }
   }, [load])
 
   const segments = segs?.segments ?? []
@@ -75,6 +85,7 @@ export function MarketPhasePanel() {
         '/market/phase/backfill',
         { method: 'POST' },
       )
+      if (r.ok) setSegs(null)
       setMsg(r.ok ? (r.note ?? '回填完成') : (r.reason ?? '回填失败'))
       if (r.ok) await load()
     } catch (e) {
@@ -89,7 +100,7 @@ export function MarketPhasePanel() {
       <div className="mb-2 flex flex-wrap items-center gap-2">
         <Gauge className="h-4 w-4 text-muted-foreground" strokeWidth={1.8} />
         <span className="text-[14px] font-semibold">市场情绪周期</span>
-        {current ? (
+        {!failed && current ? (
           <span
             className={`rounded px-1.5 py-0.5 text-[12px] font-medium ${phaseTextClass(current.phase)}`}
           >
@@ -101,7 +112,12 @@ export function MarketPhasePanel() {
         </span>
       </div>
 
-      {!segs?.available ? (
+      {failed ? (
+        <div role="status" className="flex flex-wrap items-center gap-2 text-[12px] text-muted-foreground">
+          阶段历史读取失败
+          <button type="button" className="min-h-9 px-2 text-primary" onClick={() => void load()}>重试阶段</button>
+        </div>
+      ) : !segs ? <div role="status" className="text-[12px] text-muted-foreground">阶段历史读取中…</div> : !segs.available ? (
         <div className="rounded-lg bg-s2 p-4">
           <p className="text-[14px] text-foreground">尚无阶段历史</p>
           <p className="mt-1 text-[12px] leading-relaxed text-muted-foreground">

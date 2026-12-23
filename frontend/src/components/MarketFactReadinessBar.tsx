@@ -62,7 +62,7 @@ export function MarketFactReadinessBarView({
   if (error || (!loading && !report)) {
     return (
       <div className={cn('flex flex-wrap items-center gap-x-2 gap-y-1 border-b border-border px-1 py-1.5 text-[12px] text-muted-foreground', className)}>
-        <StatusChip tone="danger">行情事实</StatusChip>
+        <StatusChip tone="danger">市场级校验</StatusChip>
         <span>数据就绪状态读取失败（未知）</span>
         <span className="text-muted-foreground">— 不得据此把旧数据当当日数据</span>
       </div>
@@ -73,6 +73,10 @@ export function MarketFactReadinessBarView({
     ? SHOWN.map((name) => report.datasets[name]).filter((item): item is MarketFactItem => !!item)
     : []
   const decision = report?.decision
+  const reasons: Record<string, string> = {
+    no_batch_receipt: '未取得批次回执', source_failed: '数据源或批次校验失败',
+    no_batch_ledger: '缺少批次记录', stale: '数据滞后',
+  }
   const blockedLabel = decision && !decision.allowed
     ? decision.blocking.length
       ? decision.blocking.map((b) => `${b.dataset}（${b.reason}）`).join('、')
@@ -81,7 +85,7 @@ export function MarketFactReadinessBarView({
 
   return (
     <div className={cn('flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-border px-1 py-1.5 text-[12px] text-muted-foreground', className)}>
-      <span className="font-medium text-foreground">行情事实</span>
+      <span className="font-medium text-foreground">市场级校验 · 与单票行情分开</span>
       {loading && !report ? <span>读取中…</span> : null}
       {items.map((item) => (
         <span key={item.dataset} className="inline-flex items-center gap-1" title={tooltip(item)}>
@@ -97,7 +101,20 @@ export function MarketFactReadinessBarView({
         decision.allowed ? (
           <span className="text-success">决策准入：市场概览所需数据齐全</span>
         ) : (
-          <span className="text-destructive">决策准入：未放行（{blockedLabel}）</span>
+          <>
+            <span className="text-destructive">决策准入：未放行 · {decision.blocking.map(b => {
+              const item = report?.datasets[b.dataset]
+              return `${item?.label || '必要数据'}：${reasons[b.reason] ?? item?.status_label ?? '未核验'}`
+            }).join('、') || '依赖状态未知'}</span>
+            <details className="min-w-0 break-words">
+              <summary className="cursor-pointer">校验详情</summary>
+              <div>{blockedLabel}</div>
+              {decision.blocking.map(b => {
+                const item = report?.datasets[b.dataset]
+                return item ? <div key={b.dataset}>{tooltip(item)}</div> : null
+              })}
+            </details>
+          </>
         )
       ) : null}
     </div>

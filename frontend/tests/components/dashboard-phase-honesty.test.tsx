@@ -132,6 +132,14 @@ describe('usePhaseLabel / useMainlineTop1 不得吞掉失败 (走查①②)', ()
     expect(result.current.unavailableNote).toBe(NOTE)
   })
 
+  it('保留阶段池日期，缺分项不按零累计', async () => {
+    api.resp = { available: true, current: { date: '2026-12-22', first_board: 20, ge2_count: null, label: '修复' } }
+    const { result } = renderHook(() => usePhaseLabel())
+    await waitFor(() => expect(result.current.loading).toBe(false))
+    expect(result.current.tradeDate).toBe('2026-12-22')
+    expect(result.current.limitUp).toBeNull()
+  })
+
   it('usePhaseLabel: 有数据时取 首板+≥2板 作为涨停数', async () => {
     api.resp = { available: true, current: { label: '主升', first_board: 40, ge2_count: 21, seal_rate: 0.62 }, note: '' }
     const { result } = renderHook(() => usePhaseLabel())

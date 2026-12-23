@@ -2,6 +2,7 @@ import { useNavigate } from 'react-router-dom'
 import { Activity, Crown } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { fetchAPI } from '@sida/api'
+import { snapshotDay } from '@sida/biz-ui/lib/snapshot-day'
 import { safeFixed } from '@/lib/format'
 
 /**
@@ -86,7 +87,7 @@ function Cell({
 /** 失败态文案(与 '--' 缺值态严格区分: 拉取失败绝不能渲染成"没有数据") */
 const FAIL_TEXT = '加载失败'
 const FAIL_CLS = 'text-[14px] text-amber-600 dark:text-amber-500'
-/** 跌停家数: 现接线数据源(/market/phase)不提供该字段 —— 按仓库缺值约定渲染 '--', 不用"暂无"伪装成"今天没有跌停股" */
+/** 跌停家数: 若阶段接口没有返回独立的分布快照 —— 按仓库缺值约定渲染 '--', 不用"暂无"伪装成"今天没有跌停股" */
 const LIMIT_DOWN_MISSING_TITLE = '当前数据源(/market/phase)未提供跌停家数, 以 -- 表示缺值'
 
 export default function KpiBand({
@@ -192,7 +193,8 @@ export default function KpiBand({
       {/* v0.4.7: 涨停/跌停 + 封板率(数据来自 /market/phase) */}
       <Cell
         label="涨停 / 跌停"
-        title={phaseFailed ? `涨停家数加载失败: ${phase.error}` : LIMIT_DOWN_MISSING_TITLE}
+        title={phaseFailed ? `涨停家数加载失败: ${phase.error}` : phase.limitDown == null
+          ? LIMIT_DOWN_MISSING_TITLE : `涨停：阶段池 ${phase.tradeDate ?? '日期未核验'}；跌停：${phase.limitDownSource || '来源未核验'}，独立快照，时点未提供`}
         value={
           phaseFailed ? (
             <span className={FAIL_CLS}>{FAIL_TEXT}</span>
@@ -204,7 +206,8 @@ export default function KpiBand({
             </>
           )
         }
-        sub={phase.sealRate != null ? `封板率 ${safeFixed(phase.sealRate * 100, 0)}%` : undefined}
+        sub={phase.limitDown != null ? '跌停为独立快照 · 时点未知'
+          : phase.sealRate != null ? `封板率 ${safeFixed(phase.sealRate * 100, 0)}%` : undefined}
       />
     </div>
   )
@@ -214,6 +217,7 @@ export default function KpiBand({
 export interface PhaseResp {
   available: boolean
   current: {
+    date?: string
     label: string
     ge2_count: number | null
     first_board: number | null
@@ -233,6 +237,8 @@ export interface PhaseResp {
  *   - 其余 = 正常值
  */
 export interface PhaseKpi {
+  tradeDate?: string | null
+  limitDownSource?: string | null
   label: string | null
   loading: boolean
   error: string | null
@@ -243,6 +249,8 @@ export interface PhaseKpi {
   reload: () => void
 }
 export function usePhaseLabel(): PhaseKpi {
+  const [tradeDate, setTradeDate] = useState<string | null>(null)
+  const [limitDownSource, setLimitDownSource] = useState<string | null>(null)
   const [label, setLabel] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
@@ -262,12 +270,16 @@ export function usePhaseLabel(): PhaseKpi {
       const res = await fetchAPI<PhaseResp>('/market/phase', { timeoutMs: 30000 })
       if (!aliveRef.current) return
       const cur = res?.available ? res.current : null
+      setTradeDate(snapshotDay(cur?.date))
+      setLimitDownSource(cur?.limit_down_source ?? null)
       if (cur) {
         setLabel(cur.label ?? null)
-        // 涨停≈首板+≥2板(当日入池口径); 跌停该接口无此字段 → 由 Cell 用 '--' 表示缺值
-        setLimitUp((cur.first_board ?? 0) + (cur.ge2_count ?? 0))
+        // 仅累加同池互斥分项，任一缺失不报总数。
+        const { first_board: first, ge2_count: ge2 } = cur
+        setLimitUp(first != null && ge2 != null && Number.isSafeInteger(first) && Number.isSafeInteger(ge2)
+          && first >= 0 && ge2 >= 0 ? first + ge2 : null)
         setLimitDown(cur.limit_down ?? null)
-        setSealRate(cur.seal_rate)
+        setSealRate(cur.seal_rate ?? null)
         setUnavailableNote(null)
         setError(null)
       } else {
@@ -298,8 +310,8 @@ export function usePhaseLabel(): PhaseKpi {
   // perf(2026-10-02): 返回对象 useMemo 稳定引用 —— 首页 KpiBand 用 memo 包住, 若这里的 `phase`
   // 每次渲染都是新对象, memo 恒失效(首页任何无关状态变更都会重渲染整条 KPI 带 + 重跑数字动画)。
   return useMemo(
-    () => ({ label, loading, error, unavailableNote, limitUp, limitDown, sealRate, reload: load }),
-    [label, loading, error, unavailableNote, limitUp, limitDown, sealRate, load],
+    () => ({ tradeDate, limitDownSource, label, loading, error, unavailableNote, limitUp, limitDown, sealRate, reload: load }),
+    [tradeDate, limitDownSource, label, loading, error, unavailableNote, limitUp, limitDown, sealRate, load],
   )
 }
 
