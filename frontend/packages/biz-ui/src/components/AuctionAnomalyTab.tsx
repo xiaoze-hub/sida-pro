@@ -131,7 +131,10 @@ export default function AuctionAnomalyTab({ market = 'CN', onOpenDetail }: Aucti
       })
       if (mountedRef.current) setData(res)
     } catch (e) {
-      if (mountedRef.current) setError(e instanceof Error ? e.message : '竞价异动池加载失败')
+      if (mountedRef.current) {
+        setData(previous => previous?.records?.length ? previous : null)
+        setError(e instanceof Error ? e.message : '竞价异动池加载失败')
+      }
     } finally {
       if (mountedRef.current) setLoading(false)
     }
@@ -185,8 +188,12 @@ export default function AuctionAnomalyTab({ market = 'CN', onOpenDetail }: Aucti
     [adding, market, toast]
   )
 
-  const records = data?.records ?? []
-  const total = data?.count ?? records.length
+  const records = Array.isArray(data?.records) ? data.records : []
+  // 服务端 available = bool(records)，竞价期内确认无异动时也是 false。
+  const observed = data && Array.isArray(data.records) && (
+    records.length > 0 || data.reason === 'no_anomaly' || (data.available && !data.reason)
+  )
+  const total = observed ? data?.count ?? records.length : null
   // A-03: 数据时刻只认后端 —— 实时看源端时钟(data_clock), 非实时看数据日 + 阶段
   const liveClock = data?.data_clock || (data?.as_of ? data.as_of.slice(11, 19) : '--')
   const dataDate = data?.data_date || '--'
@@ -194,7 +201,7 @@ export default function AuctionAnomalyTab({ market = 'CN', onOpenDetail }: Aucti
   // 空态原因（2026-10-24 L2-C）：三种原因三种文案，且空态必须给「何时有数据」+ 一个动作出口，
   // 不许只留一块空表让用户以为「今天没有异动」。
   const emptyReason = !data
-    ? '未取到竞价数据（请求未返回或超时），请点右上「刷新」重试'
+    ? '未取得竞价数据，请点「重新查询」重试'
     : data.reason_text ||
       (data.reason === 'source_unavailable'
         ? '数据源不可用(thsdk 竞价异动拉取失败)，非「今日无异常」'
@@ -210,9 +217,9 @@ export default function AuctionAnomalyTab({ market = 'CN', onOpenDetail }: Aucti
     <div className="card p-3 md:p-4">
       {/* 顶栏: 09:25 同步时间 + 总数 + 刷新 */}
       <div className="flex items-center justify-between gap-2 flex-wrap mb-2">
-        <div className="flex items-center gap-2 text-[12px] text-muted-foreground">
+        <div className="flex flex-wrap items-center gap-2 text-[12px] text-muted-foreground">
           <Eye className="w-3.5 h-3.5" />
-          {data?.is_live ? (
+          {!observed ? <span>竞价池</span> : data?.is_live && !error ? (
             <span>
               竞价池 · <span className="font-semibold text-stock-up">实时</span>{' '}
               <span className="font-mono text-foreground">{liveClock}</span>
@@ -222,7 +229,8 @@ export default function AuctionAnomalyTab({ market = 'CN', onOpenDetail }: Aucti
               竞价池 · 数据日 <span className="font-mono text-foreground">{dataDate}</span>
               <span className="ml-1 rounded bg-muted px-1.5 py-0.5 text-[12px]">
                 {data?.mode === 'replay'
-                  ? '盘后回放'
+                  ? `盘后回放 · 当前${phaseLabel}`
+                  : data?.is_live ? `上次查询 · ${phaseLabel} ${liveClock}`
                   : data?.is_today
                     ? `${phaseLabel}(已定型)`
                     : `${phaseLabel}快照`}
@@ -231,15 +239,8 @@ export default function AuctionAnomalyTab({ market = 'CN', onOpenDetail }: Aucti
           )}
           <span className="opacity-40">|</span>
           <span>
-            {/* 2026-10-24: 首屏冷查询实测 31s（/api/auction/anomaly 冷缓存），
-                期间 data=null、total=0 —— 旧实现如实渲染成「共 0 只」，
-                用户读作「今天没有异动」，与「还在加载」是两件事。 */}
-            {loading && !data ? (
-              <>加载中<span className="font-mono text-foreground">…</span></>
-            ) : (
-              <>
-                共 <span className="font-mono text-foreground">{total}</span> 只
-              </>
+            {loading && !data ? '加载中…' : total === null ? '未取得' : (
+              <>共 <span className="font-mono text-foreground">{total}</span> 只</>
             )}
           </span>
           <CaliberBadge caliber="ths" label="thsdk 竞价" className="text-[12px]" />
@@ -249,20 +250,23 @@ export default function AuctionAnomalyTab({ market = 'CN', onOpenDetail }: Aucti
         </Button>
       </div>
 
-      {error && <div className="text-[12px] text-amber-600 dark:text-amber-500 mb-2">{error}</div>}
-      {data && !data.available && <div className="text-[12px] text-muted-foreground mb-2">{data.note || '竞价异动数据暂不可用'}</div>}
+      {error && records.length > 0 && (
+        <div role="alert" className="mb-2 text-[12px] text-destructive">刷新失败，保留上次查询结果：{error}</div>
+      )}
 
       {records.length === 0 && !loading ? (
         <div className="card-surface bg-card rounded-xl px-4 py-5 text-center" data-auction-empty="1">
+          {error && <div role="alert" className="mb-1 text-[14px] text-destructive">{error}</div>}
           <div className="text-[14px] font-medium text-foreground">{emptyReason}</div>
-          <div className="mt-1 text-[12px] text-muted-foreground">
-            竞价池每天 09:15 开始刷新、09:25 撮合定型；非交易日展示最近一个交易日的快照。
-          </div>
           <div className="mt-3">
             <Button variant="outline" size="sm" className="h-8 text-[12px]" onClick={() => { setLoading(true); void load() }} disabled={loading}>
               <RefreshCw className="w-3.5 h-3.5" /> 重新查询
             </Button>
           </div>
+          <div className="mt-2 text-[12px] text-muted-foreground">
+            竞价池每天 09:15 开始刷新、09:25 撮合定型；非交易日可回看已归档的快照。
+          </div>
+          {data?.note && data.note !== emptyReason && <div className="mt-1 text-[12px] text-muted-foreground">{data.note}</div>}
         </div>
       ) : (
       <div className="overflow-x-auto">

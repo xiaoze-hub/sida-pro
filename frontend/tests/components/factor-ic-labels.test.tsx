@@ -163,3 +163,26 @@ describe('因子有效性页 · 指标怎么读', () => {
     }
   })
 })
+
+it('未切分且无样本时不显示 0/0 或虚构 30%，不展示 Markdown 标记', async () => {
+  api.evaluate.mockResolvedValue({
+    ...resp, holdout_ratio: 0,
+    factors: { alpha_score: row({ ic: null, ic_holdout: null, ic_periods: 0, holdout_periods: 0, sample_size: 0 }) },
+  })
+  const table = await renderTable()
+  expect(document.body.textContent).toContain('暂无可评估样本')
+  expect(document.body.textContent).toContain('未启用样本外切分')
+  expect(document.body.textContent).not.toMatch(/样本外占比 0%|30%|\*\*|`--`/)
+  expect(table.textContent).not.toMatch(/0\s*\/\s*0/)
+  expect(table.querySelector('[title*="30%"]')).toBeNull()
+})
+
+it('目标比例来自响应，实际期数按因子分列，不误读成命中率', async () => {
+  api.evaluate.mockResolvedValue({ ...resp, holdout_ratio: 0.2, factors: { alpha_score: row() } })
+  const table = await renderTable()
+  expect(document.body.textContent).toContain('目标切分比例：后 20%')
+  expect(table.textContent).toContain('样本外期数')
+  expect(within(table).getByText('38')).toBeTruthy()
+  expect(within(table).getByText('11')).toBeTruthy()
+  expect(document.body.textContent).not.toContain('30%')
+})

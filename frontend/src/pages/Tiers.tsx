@@ -3,7 +3,7 @@ import { GithubMark } from '@/components/icons/GithubMark'
 import { usePublicSeo } from '@/hooks/use-public-seo'
 import { Link } from 'react-router-dom'
 import { ArrowRight, ArrowUpRight, Check, Loader2, Server } from 'lucide-react'
-import { applyPro, fetchCapabilities, fetchProApplyStatus, fetchTiers, isAuthenticated, redeemProCode } from '@sida/api'
+import { authApi, applyPro, fetchCapabilities, fetchProApplyStatus, fetchTiers, isAuthenticated, redeemProCode } from '@sida/api'
 import type { CapabilitiesMe, CapabilityRow, ProApplyStatus, TierRow, TiersResp } from '@sida/api'
 import { Button } from '@sida/base-ui/components/ui/button'
 import { StatusChip } from '@sida/base-ui/components/ui/status-chip'
@@ -12,21 +12,22 @@ import { PublicSiteFrame } from '@/components/public/PublicSiteChrome'
 import { PROJECT_REPOSITORY, COMMUNITY_DEPLOYMENT, COMMUNITY_LICENSE, COMMUNITY_REPOSITORY } from '@/lib/product-links'
 
 function GroupList({ row, otherItems }: { row: TierRow; otherItems: Set<string> }) {
-  return <div className="space-y-5">{row.groups.map(group => <div key={group.group}>
-    <h4 className="mb-2 text-[12px] font-semibold text-muted-foreground">{group.group}</h4>
-    <ul className="space-y-2">{group.items.map(item => <li key={item} className="flex items-start gap-2 text-[14px] leading-6"><Check size={16} className={`mt-1 shrink-0 ${otherItems.has(item) ? 'text-muted-foreground' : 'text-primary'}`} /><span>{item}</span></li>)}</ul>
-  </div>)}</div>
+  return <dl className="space-y-5">{row.groups.map(group => <div key={group.group}>
+    <dt className="mb-2 text-[14px] font-semibold">
+      {group.group === '浏览' ? '可查' : group.group === '操作' ? '可写与操作' : group.group}
+    </dt>
+    <dd><ul className="space-y-2">{group.items.map(item => <li key={item} className="flex items-start gap-2 text-[14px] leading-6"><Check size={16} className={`mt-1 shrink-0 ${otherItems.has(item) ? 'text-muted-foreground' : 'text-primary'}`} /><span>{item}</span></li>)}</ul></dd>
+  </div>)}</dl>
 }
 
-// 能力分层：免费=只读查询；Pro=持续跟踪/个人复盘/决策与高阶 API。
-// 兼容存量项（声明 Pro 但当前对免费账号仍开放）如实标注，不假装已收紧。
+// 声明档位与当前生效权限分开，保留试用和存量兼容说明。
 function CapabilityList({ caps, groups, mine }: { caps: CapabilityRow[]; groups: string[]; mine: CapabilitiesMe | null }) {
   return <div className="space-y-6">{groups.map(group => <div key={group}>
     <h3 className="text-[14px] font-semibold">{group}</h3>
     <ul className="mt-3 divide-y divide-border border-y border-border">
       {caps.filter(cap => cap.group === group).map(cap => {
         const my = mine?.capabilities.find(item => item.code === cap.code)
-        const hint = cap.free_allowance ?? (cap.tier === 'free' ? '免费账号可用' : 'Pro 专属')
+        const hint = cap.free_allowance ?? (cap.tier === 'free' ? '免费档能力' : '目标档位为 Pro')
         return <li key={cap.code} className="flex flex-wrap items-center justify-between gap-3 py-3">
           <div className="min-w-0">
             <p className="text-[14px] font-medium">{cap.name}</p>
@@ -49,6 +50,15 @@ export default function Tiers() {
   const [err, setErr] = useState('')
   const [loading, setLoading] = useState(true)
   const [loggedIn] = useState(() => isAuthenticated())
+  const [registration, setRegistration] = useState<'open' | 'closed' | 'invite' | 'unknown' | 'loading'>('loading')
+  useEffect(() => {
+    if (loggedIn) return
+    let active = true
+    authApi.status().then(result => {
+      if (active) setRegistration(result.register_mode ?? 'unknown')
+    }).catch(() => { if (active) setRegistration('unknown') })
+    return () => { active = false }
+  }, [loggedIn])
   const [status, setStatus] = useState<ProApplyStatus | null>(null)
   const [statusLoading, setStatusLoading] = useState(loggedIn)
   const [statusError, setStatusError] = useState(false)
@@ -125,7 +135,16 @@ export default function Tiers() {
   const proItems = new Set((pro?.groups ?? []).flatMap(group => group.items))
   const approved = status?.application?.status === 'approved' || ['pro', 'owner', 'admin'].includes(status?.role ?? '')
   const pending = submitted || status?.application?.status === 'pending'
-  const proAction = !loggedIn ? <Button asChild className="h-11"><Link to="/login?mode=register">注册后申请 Pro<ArrowRight size={16} /></Link></Button>
+  const canRegister = registration === 'open' || registration === 'invite'
+  const freeAction = loggedIn || canRegister ? (
+    <Button asChild variant="outline" className="h-11">
+      <Link to={loggedIn ? '/' : '/login?mode=register'}>
+        {loggedIn ? '返回工作台' : registration === 'invite' ? '已有邀请码，去注册' : '注册免费账户'}
+        <ArrowRight size={16} />
+      </Link>
+    </Button>
+  ) : <Button asChild variant="outline" className="h-11"><Link to="/login">前往登录</Link></Button>
+  const proAction = !loggedIn ? <Button asChild className="h-11"><Link to="/login">登录后申请 Pro<ArrowRight size={16} /></Link></Button>
     : statusLoading ? <span className="flex min-h-11 items-center gap-2 text-[14px] text-muted-foreground"><Loader2 size={16} className="animate-spin" />读取账户状态…</span>
     : statusError ? <Button variant="outline" className="h-11" onClick={() => void loadStatus()}>重试读取账户状态</Button>
     : approved ? <StatusChip tone="success"><Check size={14} />已开通 Pro</StatusChip>
@@ -135,8 +154,11 @@ export default function Tiers() {
     <main className={loggedIn ? 'page-container space-y-8' : 'mx-auto max-w-7xl space-y-10 px-5 py-10 sm:px-8 sm:py-12'}>
       {loggedIn ? <PageHeader title="账户方案" description="选择当前实例的账户权限，或了解社区版自行部署。" /> : <header className="max-w-3xl">
         <p className="mb-4 text-[12px] font-medium tracking-widest text-primary">账户与部署</p>
-        <h1 className="text-[36px] font-semibold leading-tight tracking-tight">选择适合你的研究方式</h1>
-        <p className="mt-4 text-[16px] leading-8 text-muted-foreground">直接使用当前实例，按需要申请 Pro 权限；也可以获取社区开源版，在自己的环境中部署和管理。</p>
+        <h1 className="text-balance text-[28px] font-semibold leading-tight tracking-tight sm:text-[36px]">选择账户方案</h1>
+        <p className="mt-4 text-[16px] leading-8 text-muted-foreground">{registration === 'invite' ? '本实例采用邀请制。请先向管理员申请邀请码，再注册免费账户。'
+            : registration === 'open' ? '本实例开放注册，可直接注册免费账户。'
+              : registration === 'closed' ? '本实例暂停注册，已有账户可登录。'
+                : registration === 'loading' ? '正在读取注册方式…' : '注册方式暂未取得，请在登录页确认或咨询管理员。'}</p>
       </header>}
 
       <section aria-labelledby="community-title" className="grid items-center gap-6 rounded-xl bg-card p-6 sm:p-8 lg:grid-cols-[minmax(0,1fr)_auto]">
@@ -155,7 +177,17 @@ export default function Tiers() {
           {data.note && <p className="text-[14px] text-muted-foreground">{data.note}</p>}
           <div className="grid items-start gap-5 md:grid-cols-2">{[free, pro].map((tier, index) => tier && <article key={tier.key} className="rounded-xl bg-card p-6 sm:p-8">
             <div className="mb-5 flex items-start justify-between gap-3"><div><h3 className="text-[20px] font-semibold">{tier.label}</h3><p className="mt-2 text-[14px] text-muted-foreground">{index === 0 ? '从基础研究开始' : '需要更多分析能力时申请'}</p></div><StatusChip>{tier.count} 项能力</StatusChip></div>
-            <div className="mb-6 flex min-h-11 flex-wrap items-center gap-2">{index === 0 ? <Button asChild variant="outline" className="h-11"><Link to={loggedIn ? '/' : '/login?mode=register'}>{loggedIn ? '返回工作台' : '注册免费账户'}<ArrowRight size={16} /></Link></Button> : proAction}</div>
+            <dl className="mb-4 space-y-2 text-[14px] leading-6">
+              <div><dt className="font-semibold">开通方式</dt>
+                <dd>{index === 1 ? '登录后申请，管理员审核通过后开通；也可使用 Pro 兑换码。'
+                  : !loggedIn && registration === 'invite' ? '向管理员申请邀请码，凭码注册。'
+                    : !loggedIn && registration === 'closed' ? '暂停注册' : '按本实例的注册方式开通。'}</dd>
+              </div>
+              <div><dt className="font-semibold">额度</dt>
+                <dd>{index === 0 ? '自选、预警和试用上限见下方免费账户当前额度。' : '本页未提供 Pro 额度，请向管理员确认。'}</dd>
+              </div>
+            </dl>
+            <div className="mb-6 flex min-h-11 flex-wrap items-center gap-2">{index === 0 ? freeAction : proAction}</div>
             <div className="border-t border-border pt-6"><GroupList row={tier} otherItems={index === 0 ? proItems : freeItems} /></div>
           </article>)}</div>
           {!free && !pro && <p className="rounded-xl bg-card p-5 text-[14px] text-muted-foreground">当前实例尚未提供可展示的账户方案。</p>}
@@ -167,7 +199,7 @@ export default function Tiers() {
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div>
                 <h3 className="text-[16px] font-semibold">能力分层</h3>
-                <p className="mt-2 max-w-2xl text-[14px] leading-7 text-muted-foreground">{data.capabilities_note ?? '免费层为只读查询；Pro 含持续跟踪、个人复盘与高阶 API。'}</p>
+                <p className="mt-2 max-w-2xl text-[14px] leading-7 text-muted-foreground">这里列出能力的目标档位。可查和可写范围见上方账户权限，试用与兼容存量按各项说明执行。登录后以当前账户的实际授权为准。</p>
               </div>
               {mine && <StatusChip tone={mine.role === 'pro' || mine.role === 'owner' ? 'success' : 'info'}>{mine.role === 'pro' || mine.role === 'owner' ? 'Pro 已开通' : '免费账户'}</StatusChip>}
             </div>

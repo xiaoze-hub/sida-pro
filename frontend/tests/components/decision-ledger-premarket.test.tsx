@@ -485,3 +485,42 @@ describe('DecisionLedger · 盘前分析区块', () => {
     expect(within(sec).getAllByTestId('premarket-row')).toHaveLength(1)
   })
 })
+
+it('按接口北京时间识别当日 T+1；旧期缺样本与未解析不显示 0/0', async () => {
+  const summary = { rows: 1, t0_scored: 0, t0_up: 0, t1_scored: 0, t1_up: 0 }
+  const rows = [row({ outcome: { t0: null, t1: null, t3: null } })]
+  mocks.premarket.mockResolvedValue({
+    ...available([
+      item({ summary, rows, premarket_eligible: true }),
+      item({ date: '2026-10-09', summary, rows, premarket_eligible: true }),
+      item({ date: '2026-10-08', parsed: false, summary: { ...summary, rows: 0 }, rows: [] }),
+    ]),
+    note: '解析不到表格即 parsed=false。只展示**这一次运行**（run_trace_id 与 user scope 完全相同）。',
+  })
+  const { container } = render(<DecisionLedger />)
+  const [today, old] = await screen.findAllByTestId('premarket-period')
+  expect(today.textContent).toContain('T+1 待下一交易日')
+  expect(within(today).getByTestId('premarket-row').textContent).toContain('待下一交易日')
+  expect(old.textContent).toContain('暂无可评估样本')
+  expect(old.textContent).not.toContain('待下一交易日')
+  expect(container.textContent).not.toMatch(/0\s*\/\s*0|\*\*|parsed=false|run_trace_id|user scope/)
+  expect(container.textContent).toContain('这一次运行')
+})
+
+it('账本解释排除条件和样本门槛，不把空分母读成命中率，不暴露字段名', async () => {
+  const missing = { insufficient: true, n: 0, hit_rate: null, note: '' }
+  mocks.stats.mockResolvedValue({
+    min_sample: 25,
+    rows: [{ signal_kind: 'test', n_total: 3, horizons: { t1: missing, t3: missing, t5: missing } }],
+    note: "regime_rows 为按情绪周期分桶(regime NULL 归 unknown)。含 2 条停牌跨期样本已排除(outcome_state='suspended_gap', span>5)。",
+  })
+  mocks.log.mockResolvedValue({ items: [], total: 0, note: "outcome_state='no_anchor' 表示信号日无 K 线。该行**不计入胜率/分桶统计**(t_n_span 为该行跨度)" })
+  const { container } = render(<DecisionLedger />)
+  await screen.findByTestId('premarket-period')
+  expect(container.textContent).toContain('暂无可评估样本')
+  expect(container.textContent).toContain('25')
+  expect(container.textContent).toContain('2 条停牌跨期样本已排除')
+  expect(container.textContent).toContain('不计入胜率')
+  expect(container.textContent).not.toMatch(/regime_rows|outcome_state|span>|t_n_span|\*\*|账本刚启用|当前第 1–0|Horizon|basis 标记/)
+  expect(screen.getByText('test').closest('tr')?.textContent).not.toContain('%')
+})

@@ -76,3 +76,23 @@ it('点击引导正文仍打开同一个迷你助手', async () => {
   expect(await screen.findByRole('textbox', { name: '分析问题' })).toBeTruthy()
   expect(screen.getAllByTestId('assistant-mini-window')).toHaveLength(1)
 })
+
+it('390×844 首次访问不让引导截获页面操作，放宽后仍可见，助手始终能打开', async () => {
+  const { innerWidth, innerHeight } = window
+  try {
+    Object.assign(window, { innerWidth: 390, innerHeight: 844 })
+    renderWidget()
+    expect(screen.queryByTestId('assistant-greeting')).toBeNull()
+    expect(screen.getByRole('button', { name: '打开数智参谋' })).toBeTruthy()
+    window.innerWidth = 1440
+    fireEvent(window, new Event('resize'))
+    expect(screen.getByTestId('assistant-greeting')).toBeTruthy()
+    window.innerWidth = 390
+    fireEvent(window, new Event('resize'))
+    expect(screen.queryByTestId('assistant-greeting')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: '打开数智参谋' }))
+    expect(await screen.findByRole('textbox', { name: '分析问题' })).toBeTruthy()
+  } finally {
+    Object.assign(window, { innerWidth, innerHeight })
+  }
+})

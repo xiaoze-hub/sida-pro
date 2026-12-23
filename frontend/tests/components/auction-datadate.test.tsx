@@ -11,7 +11,7 @@
  * ③ 空池 ⇒ 按后端 `reason_text` 给出可诊断文案(数据源不可用 ≠ 今日无异常);
  * ④ 表头合规: "盘口意图判定", 不出现"买卖建议"。
  */
-import { cleanup, render, screen } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 const mocks = vi.hoisted(() => ({ fetchAPI: vi.fn() }))
@@ -141,8 +141,47 @@ describe('AuctionAnomalyTab 数据日标注(A-03)', () => {
     render(<AuctionAnomalyTab market="CN" />)
     expect(await screen.findByText(/请求超时/)).toBeTruthy()
     expect(
-      screen.getByText(/未取到竞价数据（请求未返回或超时），请点右上「刷新」重试/),
+      screen.getByText(/未取得.*重新查询/),
     ).toBeTruthy()
     expect(screen.queryByText(/暂无竞价异动数据/)).toBeNull()
   })
+})
+
+it('超时不是零只，错误旁重新查询后仅成功空池才显示零（后端 available 为 bool(records)）', async () => {
+  mocks.fetchAPI.mockRejectedValue(new Error('请求超时'))
+  const { container } = render(<AuctionAnomalyTab />)
+  await screen.findByText(/请求超时/)
+  expect(container.textContent).not.toMatch(/共\s*0\s*只|右上|阶段未知|数据日 --/)
+  const retry = screen.getByRole('button', { name: '重新查询' })
+  expect(retry.closest('[data-auction-empty]')?.textContent).toContain('请求超时')
+  mocks.fetchAPI.mockClear()
+  mockOnce({ available: false, records: [], count: 0, reason: 'no_anomaly' })
+  fireEvent.click(retry)
+  await waitFor(() => expect(container.textContent).toMatch(/共\s*0\s*只/))
+  expect(mocks.fetchAPI).toHaveBeenCalledWith('/auction/anomaly?market=CN', expect.anything())
+  expect(container.textContent).not.toMatch(/未取得|请求超时|暂不可用/)
+})
+
+it.each(['source_unavailable', 'non_trading_day', 'non_auction_session', null])('未取回的空数组不计数：%s', async reason => {
+  mockOnce({ available: false, count: 0, records: [], reason })
+  const { container } = render(<AuctionAnomalyTab />)
+  await screen.findByText('重新查询')
+  expect(container.textContent).not.toMatch(/共\s*0\s*只/)
+  expect(container.textContent).toContain('未取得')
+})
+
+it('成功空数组计 0，回放标日期和阶段，刷新失败不标实时', async () => {
+  mockOnce({ ...BASE, count: 0, records: [], mode: 'replay' })
+  const { container } = render(<AuctionAnomalyTab />)
+  await screen.findByText('重新查询')
+  expect(container.textContent).toMatch(/2026-10-16.*回放.*收盘后.*共\s*0\s*只/)
+  mockOnce({ ...BASE, is_live: true })
+  fireEvent.click(screen.getByText('重新查询'))
+  await screen.findByText('实时')
+  mocks.fetchAPI.mockRejectedValue(new Error('请求超时'))
+  fireEvent.click(screen.getByText('刷新'))
+  await screen.findByText(/请求超时/)
+  expect(screen.queryByText('实时')).toBeNull()
+  expect(container.textContent).toMatch(/上次|旧快照/)
+  expect(screen.getByText('600111')).toBeTruthy()
 })

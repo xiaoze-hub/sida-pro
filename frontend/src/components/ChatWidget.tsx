@@ -75,6 +75,8 @@ function AssistantLauncher({
     try { return storage()?.getItem(storageKey) === '1' } catch { return false }
   })
   const [greeting, setGreeting] = useState(() => Math.floor(Math.random() * GREETINGS.length))
+  // 手机只留可拖动入口，避免首次引导覆盖页面中央的重试操作；不写入关闭偏好。
+  const [compact, setCompact] = useState(() => viewportSize().w < 768)
   const [point, setPoint] = useState<Point | null>(null)
   const drag = useRef<{ startX: number; startY: number; originX: number; originY: number; moved: boolean } | null>(null)
   // 拖拽结束后浏览器会补一个 click；用它挡掉那一次，避免"拖完顺手打开了面板"。
@@ -86,14 +88,14 @@ function AssistantLauncher({
     const size = { w: el?.offsetWidth || 80, h: el?.offsetHeight || 80 }
     const viewport = viewportSize()
     const stored = readLauncherPos(storage())
-    const compact = viewport.w < 768
     setPoint(stored
       ? clampToViewport(stored, size, viewport)
-      : defaultLauncherPoint(size, viewport, compact ? { right: 16, bottom: 80 } : { right: 20, bottom: 20 }))
+      : defaultLauncherPoint(size, viewport, viewport.w < 768 ? { right: 16, bottom: 80 } : { right: 20, bottom: 20 }))
   }, [buttonRef])
 
   useEffect(() => {
     const reclamp = () => {
+      setCompact(viewportSize().w < 768)
       const el = buttonRef.current
       if (!el) return
       setPoint(previous => previous
@@ -109,13 +111,13 @@ function AssistantLauncher({
   }, [buttonRef])
 
   useEffect(() => {
-    if (dismissed || busy || window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return
+    if (compact || dismissed || busy || window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return
     const timer = window.setInterval(() => {
       if (document.visibilityState === 'hidden') return
       setGreeting(previous => (previous + 1 + Math.floor(Math.random() * (GREETINGS.length - 1))) % GREETINGS.length)
     }, 20_000)
     return () => window.clearInterval(timer)
-  }, [busy, dismissed])
+  }, [busy, compact, dismissed])
 
   const dismissGreeting = () => {
     dismissedGreetings.add(storageKey)
@@ -169,7 +171,7 @@ function AssistantLauncher({
       style={point ? { left: point.x, top: point.y } : undefined}
       className={['fixed z-40 flex h-20 w-20 items-center justify-center md:h-24 md:w-24', point ? '' : 'bottom-20 right-4 md:bottom-5 md:right-5'].join(' ')}
     >
-      {!dismissed && <div
+      {!compact && !dismissed && <div
         className={[
           'absolute flex w-48 items-center rounded-xl bg-popover text-popover-foreground shadow-float md:w-56',
           side === 'left' ? 'right-[calc(100%+4px)]' : 'left-[calc(100%+4px)]',

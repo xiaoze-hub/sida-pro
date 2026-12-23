@@ -168,7 +168,7 @@ function StopCell({ row }: { row: PremarketRow }) {
 }
 
 /** 展开行: 受益逻辑/事件/板块 + 止损原文 + 目标 + 证伪条件 + 真实信号明细。 */
-function RowDetail({ row }: { row: PremarketRow }) {
+function RowDetail({ row, pendingT1 }: { row: PremarketRow; pendingT1: boolean }) {
   return (
     <div className="space-y-2 px-2 py-2" data-testid="premarket-row-detail">
       <dl className="grid grid-cols-1 gap-x-6 gap-y-2 sm:grid-cols-2">
@@ -188,7 +188,7 @@ function RowDetail({ row }: { row: PremarketRow }) {
         <Field label="批次">{row.batch || '--'}</Field>
         <Field label="事后表现(收盘价口径 · 事后 · 仅盘前生成计)">
           <span className="font-mono">
-            当日 <Pct value={row.outcome?.t0} /> · T+1 <Pct value={row.outcome?.t1} /> · T+3{' '}
+            当日 <Pct value={row.outcome?.t0} /> · T+1 {pendingT1 && row.outcome?.t1 == null ? '待下一交易日' : <Pct value={row.outcome?.t1} />} · T+3{' '}
             <Pct value={row.outcome?.t3} />
           </span>
           {row.outcome?.note ? <span className="ml-2 text-muted-foreground">{row.outcome.note}</span> : null}
@@ -208,18 +208,38 @@ function RowDetail({ row }: { row: PremarketRow }) {
   )
 }
 
+function upSummary(up: number, scored: number) {
+  if (!(scored > 0)) return '暂无可评估样本'
+  return up == null ? '上涨家数无数据' : `上涨 ${safeInt(up)}/${safeInt(scored)}`
+}
+
+// 保留接口的条件和例外说明，只把技术字段换成读者可理解的名称。
+function premarketNote(note: string) {
+  return note.replace(/\*\*/g, '')
+    .replace(/parsed=false/g, '未解析')
+    .replace(/close_date/g, '收盘日期')
+    .replace(/run_trace_id 与 user scope/g, '运行编号与账户范围')
+    .replace(/premarket_factor_evidence/g, '盘前因子凭证')
+    .replace(/（preopen=false）/g, '').replace(/（preopen=null）/g, '')
+    .replace(/raw_data/g, '原始数据').replace(/（signals\.demon_historical）/g, '')
+}
+
 function PeriodBlock({
   item,
+  asOfDay,
   open,
   onToggle,
 }: {
   item: PremarketItem
+  asOfDay?: string
   open: Record<string, boolean>
   onToggle: (key: string) => void
 }) {
   const s = item.summary
   // 只有能证明「盘前采样」的期次才算当日盘前候选成绩; 盘后重跑/时点不可证明一律不当成绩。
   const notEligible = item.premarket_eligible === false
+  // as_of 是接口的北京时间。旧期缺失不等同于未到期，不能按列表顺序猜。
+  const pendingT1 = item.premarket_eligible === true && item.date === asOfDay && s?.rows > 0 && s.t1_scored === 0
   const ineligibleLabel =
     item.preopen === false ? '非盘前生成 · 不计当日候选成绩' : '生成时点不可证明 · 不计当日候选成绩'
   return (
@@ -252,8 +272,8 @@ function PeriodBlock({
             </>
           ) : (
             <>
-              潜伏 {safeInt(s?.rows)} 只 · 当日上涨 {safeInt(s?.t0_up)}/{safeInt(s?.t0_scored)} · T+1 上涨{' '}
-              {safeInt(s?.t1_up)}/{safeInt(s?.t1_scored)}
+              潜伏 {safeInt(s?.rows)} 只 · 当日{upSummary(s?.t0_up, s?.t0_scored)} · T+1{' '}
+              {pendingT1 ? '待下一交易日' : upSummary(s?.t1_up, s?.t1_scored)}
             </>
           )}
         </span>
@@ -271,7 +291,7 @@ function PeriodBlock({
               : ''}
           </span>
           <span>
-            股性因子: {item.pit.demon_available ?? 0}/{item.row_count} 可用
+            股性因子: {item.row_count > 0 && item.pit.demon_available != null ? `${item.pit.demon_available}/${item.row_count} 可用` : '无数据'}
             {item.pit.demon_asof ? ` · 快照日 ≤ ${item.pit.demon_asof}` : ''}
             {(item.pit.demon_unverified ?? 0) > 0
               ? ` · 历史未验证 ${safeInt(item.pit.demon_unverified)} 行(不纳入成绩)`
@@ -361,7 +381,7 @@ function PeriodBlock({
                         <Pct value={row.outcome?.t0} />
                       </td>
                       <td className="px-2 py-1 text-right">
-                        <Pct value={row.outcome?.t1} />
+                        {pendingT1 && row.outcome?.t1 == null ? '待下一交易日' : <Pct value={row.outcome?.t1} />}
                       </td>
                       <td className="px-2 py-1 text-right">
                         <Pct value={row.outcome?.t3} />
@@ -388,7 +408,7 @@ function PeriodBlock({
                     {expanded && (
                       <tr>
                         <td colSpan={8} className="bg-s2">
-                          <RowDetail row={row} />
+                          <RowDetail row={row} pendingT1={pendingT1} />
                         </td>
                       </tr>
                     )}
@@ -441,9 +461,9 @@ export default function PremarketLedgerSection() {
       <h2 className="text-[16px] font-semibold">盘前分析</h2>
       <p className="mt-0.5 text-[12px] text-muted-foreground">
         盘前报告里潜伏表(事件驱动前瞻 · 双轨制)的标的, 用真实行情对账。盘前信号与事后表现分开:
-        位置只用报告日**之前**的收盘(标真实收盘日, 连板为收盘涨幅推断、非交易所涨停确认),
+        位置只用报告日<strong>之前</strong>的收盘(标真实收盘日, 连板为收盘涨幅推断、非交易所涨停确认),
         股性因子只展示报告生成时冻结、带时区采样时点且证明盘前可见的快照; 当日 / T+1 / T+3
-        是按收盘价算的事后表现, **只有盘前生成且时点可证明的期次**才计入候选成绩 ——
+        是按收盘价算的事后表现, <strong>只有盘前生成且时点可证明的期次</strong>才计入候选成绩 ——
         盘后重跑会标「非盘前生成」并留空。止损只在写了具体价位时判是否跌破;
         潜伏标的由 AI 撰写, 本页只解析、不补造。
       </p>
@@ -471,9 +491,9 @@ export default function PremarketLedgerSection() {
       )}
 
       {data?.available &&
-        items.map((item) => <PeriodBlock key={item.date} item={item} open={open} onToggle={toggle} />)}
+        items.map((item) => <PeriodBlock key={item.date} item={item} asOfDay={data.as_of?.slice(0, 10)} open={open} onToggle={toggle} />)}
 
-      {data?.note && <p className="mt-2 text-[12px] text-muted-foreground">{data.note}</p>}
+      {data?.note && <p className="mt-2 text-[12px] text-muted-foreground">{premarketNote(data.note)}</p>}
     </section>
   )
 }

@@ -448,3 +448,36 @@ html[data-focus-mode='1'] [data-shell-main] { padding-left: 1rem !important; }
     box-shadow: var(--shadow-overlay);
   }
 }
+
+/* 2026-12-23 手机输入与主要触控：只调整表单控件尺寸，不改主题、颜色或桌面字号。
+   热力图画布文字由 Canvas 绘制；搜索框（含外层 label）、扫描输入、对照、龙虎榜与
+   时光机控件都限定在已有语义容器内，44px 是实际点击盒，不只加在外层装饰壳。 */
+@media (max-width: 767px) {
+  :where(input:not([type=checkbox], [type=radio], [type=range], [type=file], [type=hidden]), select, textarea) {
+    font-size: 16px !important;
+  }
+  :where(.login-card, .analysis-section, [data-shell-main] form, [role='dialog'], [data-testid='lhb-page'])
+    :where(input:not([type=checkbox], [type=radio], [type=range], [type=file], [type=hidden]), select) {
+    height: 44px !important;
+    min-height: 44px !important;
+  }
+  :where(.login-card, .analysis-section, [data-shell-main] form, [role='dialog'], [data-testid='lhb-page'])
+    label:has(> :where(input:not([type=checkbox], [type=radio]), select)) {
+    min-height: 44px;
+    height: auto;
+  }
+  :where(.login-card button, [data-shell-main] [data-ui='button'], [data-shell-main] [role='tab'],
+    [role='dialog'] [data-ui='button'], [data-testid='lhb-page'] button, [aria-label='复盘任务'] button,
+    [data-testid='heatmap-anomalies'] button, [data-testid='caliber-compare-shell'] button) {
+    min-height: 44px !important;
+  }
+  :where(.login-card button[aria-label='显示密码'], .login-card button[aria-label='隐藏密码'],
+    [data-shell-main] [data-ui='button'][data-size='icon'], [data-testid='lhb-page'] button[aria-label='刷新榜单'],
+    [data-testid='heatmap-anomalies'] button, [data-testid='caliber-compare-shell'] button) {
+    min-width: 44px !important;
+  }
+  /* 不扩大画布内层图元，也不挤压标签：仅给真实搜索输入和按钮留出触控高度。 */
+  [data-testid='heatmap-canvas'] { touch-action: manipulation; }
+  [data-testid='heatmap-anomalies'] button,
+  [data-testid='caliber-compare-shell'] button { white-space: normal; }
+}

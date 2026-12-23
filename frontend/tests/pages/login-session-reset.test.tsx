@@ -71,9 +71,9 @@ afterEach(() => {
   sessionStorage.clear()
 })
 
-function renderLogin() {
+function renderLogin(path = '/login') {
   return render(
-    <MemoryRouter initialEntries={['/login']}>
+    <MemoryRouter initialEntries={[path]}>
       <ToastProvider>
         <LoginPage />
       </ToastProvider>
@@ -154,4 +154,22 @@ describe('注册: 响应不带 user 同样不能留旧身份', () => {
     await waitFor(() => expect(localStorage.getItem('token')).toBe(B_TOKEN))
     expect(localStorage.getItem('user')).toBeNull()
   })
+})
+
+it('邀请制在切换注册前告知领取方式，保留邀请码输入', async () => {
+  routes['GET /api/auth/status'] = () => ({ initialized: true, register_mode: 'invite' })
+  renderLogin()
+  await waitForForm()
+  fireEvent.click(screen.getByRole('button', { name: '已有邀请码，去注册' }))
+  expect(screen.getByLabelText('邀请码')).toBeTruthy()
+  expect(screen.getByText(/向管理员申请邀请码/)).toBeTruthy()
+})
+
+it('关闭注册时旧注册链接也只显示登录，不再提供无效入口', async () => {
+  routes['GET /api/auth/status'] = () => ({ initialized: true, register_mode: 'closed' })
+  renderLogin('/login?mode=register')
+  await screen.findByLabelText('密码')
+  expect(screen.queryByLabelText('确认密码')).toBeNull()
+  expect(screen.queryByRole('button', { name: /注册/ })).toBeNull()
+  expect(screen.getByText(/暂停注册/)).toBeTruthy()
 })

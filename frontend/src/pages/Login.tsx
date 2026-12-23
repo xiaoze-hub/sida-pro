@@ -358,7 +358,7 @@ export default function LoginPage() {
     )
   }
 
-  const isRegister = mode === 'register'
+  const isRegister = mode === 'register' && registerMode !== 'closed'
   const isEmailCode = mode === 'email-code'
   const isReset = mode === 'reset'
   // 注册关闭(closed)时不给"注册"入口 —— 点了也只会被 403, 不如不显示
@@ -403,7 +403,7 @@ export default function LoginPage() {
                   onClick={() => switchMode(tab.key)}
                   aria-pressed={mode === tab.key}
                   className={
-                    'min-h-10 flex-1 px-1 py-2 text-[12px] rounded-md transition-colors ' +
+                    'min-h-11 flex-1 px-1 py-2 text-[12px] rounded-md transition-colors ' +
                     (mode === tab.key
                       ? 'bg-card text-foreground font-medium shadow-sm ring-1 ring-border'
                       : 'text-muted-foreground hover:text-foreground')
@@ -435,12 +435,11 @@ export default function LoginPage() {
                     onChange={e => setInviteCode(e.target.value.toUpperCase())}
                     placeholder="请输入管理员发放的邀请码"
                     className="pl-10 tracking-widest"
-                    autoFocus
                     autoComplete="off"
                   />
                 </div>
                 <p className="mt-1 text-[12px] text-muted-foreground">
-                  本平台为内测邀请制，邀请码由管理员发放。
+                  本平台为邀请制，请向管理员申请邀请码，再由管理员在后台发放。
                 </p>
               </div>
             )}
@@ -455,8 +454,8 @@ export default function LoginPage() {
                     value={email}
                     onChange={e => setEmail(e.target.value)}
                     placeholder="请输入邮箱地址"
+
                     className="pl-10"
-                    autoFocus
                     autoComplete="email"
                   />
                 </div>
@@ -521,7 +520,6 @@ export default function LoginPage() {
                     onChange={e => setUsername(e.target.value)}
                     placeholder={isRegister ? '可选, 不填则用邮箱前缀' : '请输入用户名'}
                     className="pl-10"
-                    autoFocus={!isRegister}
                     autoComplete="username"
                   />
                 </div>
@@ -546,7 +544,7 @@ export default function LoginPage() {
                     type="button"
                     variant="ghost"
                     size="icon"
-                    className="absolute right-1 top-1/2 -translate-y-1/2 h-8 w-8"
+                    className="absolute right-0 top-1/2 h-11 w-11 -translate-y-1/2"
                     onClick={() => setShowPassword(!showPassword)}
                     aria-label={showPassword ? '隐藏密码' : '显示密码'}
                     aria-pressed={showPassword}
@@ -679,6 +677,8 @@ export default function LoginPage() {
                     密码登录
                   </button>
                 </span>
+              ) : registerMode === 'closed' ? (
+                <span className="text-muted-foreground">本实例暂停注册，已有账户请登录。</span>
               ) : (
                 <span className="text-muted-foreground">
                   还没有账号？{' '}
@@ -687,7 +687,7 @@ export default function LoginPage() {
                     className="text-primary hover:underline font-medium"
                     onClick={() => switchMode('register')}
                   >
-                    注册账号
+                    {registerMode === 'invite' ? '已有邀请码，去注册' : '注册账号'}
                   </button>
                 </span>
               )}
@@ -721,12 +721,12 @@ export default function LoginPage() {
                 <Button
                   type="button"
                   variant="outline"
-                  className="h-8 flex-1 text-[12px]"
+                  className="h-11 flex-1 text-[12px]"
                   onClick={() => void copyIssuedKey()}
                 >
                   复制
                 </Button>
-                <Button type="button" className="h-8 flex-1 text-[12px]" onClick={dismissIssuedKey}>
+                <Button type="button" className="h-11 flex-1 text-[12px]" onClick={dismissIssuedKey}>
                   我已保存
                 </Button>
               </div>

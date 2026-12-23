@@ -58,6 +58,17 @@ import {
  */
 const LOG_PAGE = 20
 
+// 只翻译账本接口约定的术语，保留原始排除条数、阈值和未识别的提示。
+function ledgerNote(note: string) {
+  return note.replace(/\*\*/g, '')
+    .replace(/regime_rows 为按情绪周期分桶\(regime NULL 归 unknown\)/g, '按情绪周期分组，周期缺失归为未知')
+    .replace(/outcome_state='no_anchor'/g, '「无基准价」')
+    .replace(/outcome_state='suspended_gap'/g, '「停牌跨期」')
+    .replace(/t_n_span/g, '交易日间隔')
+    .replace(/span>(\d+)/g, '间隔超过 $1 个交易日')
+    .replace(/为 null/g, '留空')
+}
+
 export default function DecisionLedger({ showResearch = false }: { showResearch?: boolean } = {}) {
   const [stats, setStats] = useState<DecisionStatsResponse | null>(null)
   const [log, setLog] = useState<DecisionLogResponse | null>(null)
@@ -208,7 +219,8 @@ export default function DecisionLedger({ showResearch = false }: { showResearch?
       <section className="analysis-section">
         <h2 className="text-[16px] font-semibold">命中率</h2>
         <p className="mt-0.5 text-[12px] text-muted-foreground">
-          样本按自然日累积(T+5 要等一周), 样本不足时不给数字 —— 拿 3 个样本算出的百分比会误导决策。
+          T+1、T+3、T+5 分别在对应交易日收盘后评估。未回填不计入分母，
+          {stats?.min_sample != null ? `每档有效样本少于 ${stats.min_sample} 条时` : '样本不足时'}不显示命中率。
         </p>
         <div className="mt-2 overflow-x-auto">
           <table className="w-full text-left text-[12px]">
@@ -252,10 +264,12 @@ export default function DecisionLedger({ showResearch = false }: { showResearch?
         </div>
         {allInsufficient && (
           <p className="mt-1.5 text-[12px] text-muted-foreground">
-            目前全部信号都处在「样本不足」阶段(需要等未来的 K 线才算得出来)—— 这是账本刚启用的正常状态, 不是没数据。
+            {rows.every(r => Object.values(r.horizons).every(h => h.n === 0))
+              ? '暂无可评估样本。'
+              : '各档样本不足，暂不显示命中率。'}
           </p>
         )}
-        {stats?.note && <p className="mt-1 text-[12px] text-muted-foreground">{stats.note}</p>}
+        {stats?.note && <p className="mt-1 text-[12px] text-muted-foreground">{ledgerNote(stats.note)}</p>}
       </section>
 
       {/* ①c 盘前分析(2026-11-11): 盘前报告潜伏表 + 真实信号 + 事后对账。
@@ -353,7 +367,7 @@ export default function DecisionLedger({ showResearch = false }: { showResearch?
             ))}
           </div>
         )}
-        {wl?.note && <p className="mt-1 text-[12px] text-muted-foreground">{wl.note}</p>}
+        {wl?.note && <p className="mt-1 text-[12px] text-muted-foreground">{ledgerNote(wl.note)}</p>}
       </div></details>
 
       {/* ② 信号对账(批次D hit-rate) */}
@@ -423,7 +437,7 @@ export default function DecisionLedger({ showResearch = false }: { showResearch?
           <table className="w-full text-left text-[12px]">
             <thead>
               <tr className="border-b border-border text-muted-foreground">
-                <th className="px-2 py-1 font-medium">Horizon</th>
+                <th className="px-2 py-1 font-medium">评估周期</th>
                 <th className="px-2 py-1 font-medium">来源</th>
                 <th className="px-2 py-1 text-right font-medium">样本</th>
                 <th className="px-2 py-1 text-right font-medium">胜率</th>
@@ -434,7 +448,7 @@ export default function DecisionLedger({ showResearch = false }: { showResearch?
               {outcomeRows.length === 0 && (
                 <tr>
                   <td colSpan={5} className="px-2 py-3 text-[12px] text-muted-foreground">
-                    暂无可后验样本 —— 候选到期后由 cron 逐日评估, 尚无到期记录(空即空, 不补造)。
+                    暂无可后验样本。系统在候选到期后逐日评估。
                   </td>
                 </tr>
               )}
@@ -457,7 +471,7 @@ export default function DecisionLedger({ showResearch = false }: { showResearch?
             </tbody>
           </table>
         </div>
-        {outcomes?.note && <p className="mt-1 text-[12px] text-muted-foreground">{outcomes.note}</p>}
+        {outcomes?.note && <p className="mt-1 text-[12px] text-muted-foreground">{ledgerNote(outcomes.note)}</p>}
       </div></details>
 
       {/* ④ 共振回测 */}
@@ -465,7 +479,7 @@ export default function DecisionLedger({ showResearch = false }: { showResearch?
 
         <p className="mt-0.5 text-[12px] text-muted-foreground">
           逐日滚动重算(单股 O(n²), 池 ≤ 50、区间 ≤ 2 年)。明盘历史无源: 默认走「双指标」(缺资金维),
-          与官方四态不可直接比较 —— 结果口径见下方 basis 标记。
+          与官方四态不可直接比较 —— 具体口径见回测结果。
         </p>
         <div className="mt-2 flex flex-wrap items-center gap-2">
           <input
@@ -527,7 +541,7 @@ export default function DecisionLedger({ showResearch = false }: { showResearch?
                 </tbody>
               </table>
             </div>
-            {bt.note && <p className="mt-1 text-[12px] text-muted-foreground">{bt.note}</p>}
+            {bt.note && <p className="mt-1 text-[12px] text-muted-foreground">{ledgerNote(bt.note)}</p>}
           </div>
         )}
       </div></details>
@@ -537,7 +551,8 @@ export default function DecisionLedger({ showResearch = false }: { showResearch?
         <h2 className="text-[16px] font-semibold">信号明细</h2>
         <div className="flex flex-wrap items-center gap-2">
           <p className="text-[12px] text-muted-foreground">
-            共 {numText(total)} 条 · 当前第 {numText(offset + 1)}–{numText(offset + items.length)} 条
+            共 {numText(total)} 条
+            {items.length > 0 && ` · 当前第 ${numText(offset + 1)}–${numText(offset + items.length)} 条`}
           </p>
           <div className="ml-auto flex items-center gap-2">
             <input
@@ -612,7 +627,7 @@ export default function DecisionLedger({ showResearch = false }: { showResearch?
             </tbody>
           </table>
         </div>
-        {log?.note && <p className="mt-1 text-[12px] text-muted-foreground">{log.note}</p>}
+        {log?.note && <p className="mt-1 text-[12px] text-muted-foreground">{ledgerNote(log.note)}</p>}
       </section>
         </>
       )}

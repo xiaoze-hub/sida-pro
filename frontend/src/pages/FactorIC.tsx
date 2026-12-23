@@ -6,7 +6,7 @@
  * - `ic_pooled` 是**参考值**(混入时序变异, 与真实选股能力可能背离) —— 页面显式标"参考";
  * - `ic` 需 **≥3 个截面期数**才算, 不足时后端给 `null` → 页面显示 `--` **并说明"期数不足"**;
  *   这里**不许**自己算 IC, 也不许把 `null` 当 0(那会读成"这因子无效");
- * - 样本外 IC(后 30% 交易日)单独一列 —— 它才是"过拟合没"的判据;
+ * - 样本外 IC 根据接口的切分设置单独展示;
  * - 后端带 `error` 时**照实显示**, 不装作"没数据"。
  *
  * 页面性质: 研究/复核用(不是盘中决策页), 因此允许表格 + 说明, 但仍守终端字阶(≤6 档)。
@@ -125,10 +125,10 @@ const METRIC_GUIDE: { term: string; text: string }[] = [
   { term: 'IC', text: '横截面秩相关（Spearman）按快照日各算一次再取均值。越接近 0 说明「分高的、后来收益并不更好」，预测力越弱；正负号只代表方向。' },
   { term: 't', text: 'IC 的 t 统计量，看这个 IC 像不像随机噪声；|t| 越大越不像偶然（一般 |t| ≥ 2 才谈得上显著）。' },
   { term: 'IR', text: 'IC 均值 ÷ IC 标准差，衡量稳定性：同样的 IC，波动越小 IR 越高。' },
-  { term: '样本外 IC', text: '只用后 30% 交易日单独再算一遍；明显低于样本内 IC 时，要怀疑过拟合。' },
+  { term: '样本外 IC', text: '启用切分后，用日期靠后的样本单独计算，与全期 IC 对照，辅助判断过拟合风险。' },
   { term: '参考值', text: 'pooled Spearman —— 所有样本混在一起算，混入时序变异；只作对照，判定看横截面 IC 与样本外 IC。' },
   { term: '样本', text: '参与评估的因子快照条数（信号 × 快照日）。' },
-  { term: '期数', text: '参与 IC 计算的截面交易日数 / 样本外期数；不足时该格显示 --（不是 0）。' },
+  { term: '期数', text: '全期与样本外分别列出实际可计算的截面交易日数，期数不足时 IC 显示 --。' },
   { term: '近 30 日', text: '每日快照累积的 IC 走势，只连已算出的点。' },
 ]
 
@@ -291,7 +291,7 @@ export default function FactorIC() {
 
       {data && !data.error && rows.length === 0 && (
         <div className="card-surface bg-card rounded p-6 text-[12px] text-muted-foreground">
-          这段区间还没有可评估的因子快照（需要"策略信号快照 + 已评估的前向收益"配对）。
+          暂无可评估样本（需要"策略信号快照 + 已评估的前向收益"配对）。
           把回看天数调大一些再试。
         </div>
       )}
@@ -303,7 +303,7 @@ export default function FactorIC() {
           <p className="mb-2 text-[12px] text-muted-foreground">
             {(() => {
               const usable = rows.filter((r) => r.ic_periods >= MIN_PERIODS && typeof r.ic === 'number')
-              if (usable.length === 0) return '暂无可评估因子（样本期数不足）；IC=预测力，越接近 0 越弱。'
+              if (usable.length === 0) return '暂无可评估样本（横截面期数不足或 IC 缺失），暂不排名。'
               // IC 为 null = 期数不足, **不能当 0 参与排名**(会把"没数据"说成"最弱"),
               // 也不能显示成 IC 0。全窗口都空时如实说不排名。
               const scored = usable.filter((r) => r.ic != null)
@@ -324,10 +324,11 @@ export default function FactorIC() {
                   <th className="px-2 py-1.5 text-right font-medium" title="横截面 IC 均值(主口径)">IC</th>
                   <th className="px-2 py-1.5 text-right font-medium" title="IC 的 t 统计量">t</th>
                   <th className="px-2 py-1.5 text-right font-medium" title="IC 时序的 mean/std">IR</th>
-                  <th className="px-2 py-1.5 text-right font-medium" title="样本外段(后 30% 交易日)的横截面 IC">样本外 IC</th>
+                  <th className="px-2 py-1.5 text-right font-medium" title="启用切分后，日期靠后部分的横截面 IC">样本外 IC</th>
                   <th className="px-2 py-1.5 text-right font-medium" title="pooled Spearman, 混入时序变异 —— 只作对照, 不作决策口径">参考值</th>
                   <th className="px-2 py-1.5 text-right font-medium" title="样本量(因子快照条数)">样本</th>
-                  <th className="px-2 py-1.5 text-right font-medium" title="参与 IC 计算的截面期数 / 样本外期数">期数</th>
+                  <th className="px-2 py-1.5 text-right font-medium" title="全窗口可计算的截面期数">全期期数</th>
+                  <th className="px-2 py-1.5 text-right font-medium" title="样本外实际可计算的截面期数">样本外期数</th>
                   <th className="px-2 py-1.5 text-right font-medium" title="每日快照的 IC 走势(近 30 天; 只连已算出的点)">近 30 日</th>
                 </tr>
               </thead>
@@ -350,10 +351,9 @@ export default function FactorIC() {
                       <td className="px-2 py-1.5 text-right font-mono text-muted-foreground">{num(r.ir, 2)}</td>
                       <td className={`px-2 py-1.5 text-right font-mono ${ho.cls}`} title={ho.title}>{ho.text}</td>
                       <td className="px-2 py-1.5 text-right font-mono text-muted-foreground">{num(r.ic_pooled)}</td>
-                      <td className="px-2 py-1.5 text-right font-mono text-muted-foreground">{r.sample_size}</td>
-                      <td className="px-2 py-1.5 text-right font-mono text-muted-foreground">
-                        {r.ic_periods} / {r.holdout_periods}
-                      </td>
+                      <td className="px-2 py-1.5 text-right font-mono text-muted-foreground">{r.sample_size ?? '--'}</td>
+                      <td className="px-2 py-1.5 text-right font-mono text-muted-foreground">{r.ic_periods ?? '--'}</td>
+                      <td className="px-2 py-1.5 text-right font-mono text-muted-foreground">{r.holdout_periods ?? '--'}</td>
                       <td className="px-2 py-1.5 text-right">
                         <Spark
                           series={hist[r.code] || []}
@@ -414,20 +414,24 @@ export default function FactorIC() {
           <div className="mt-3 space-y-1 text-[12px] text-muted-foreground">
             <div>
               口径：回看 {data.days} 天 · 持有期 {data.horizon} 个交易日 · 市场 {data.market || '全部'} ·
-              样本外占比 {safeFixed(data.holdout_ratio * 100, 0, '--')}%。
+              {data.holdout_ratio === 0
+                ? '未启用样本外切分'
+                : data.holdout_ratio > 0 && data.holdout_ratio < 1
+                  ? `样本外目标切分比例：后 ${safeFixed(data.holdout_ratio * 100, 0)}% 的快照日期`
+                  : '样本外目标切分比例未知'}。实际样本数与有效期数按因子列在表中。
             </div>
             <div>
-              「参考值」是 pooled Spearman（混入时序变异），**只作对照**；判定以横截面 IC 与样本外 IC 为准。
+              「参考值」是 pooled Spearman（混入时序变异），<strong>只作对照</strong>；判定以横截面 IC 与样本外 IC 为准。
             </div>
             <div>
-              IC 需 ≥{MIN_PERIODS} 个截面期数、样本外 IC 需 ≥{MIN_HOLDOUT} 个期数，不足时显示 `--`（不是 0）。
+              IC 需 ≥{MIN_PERIODS} 个截面期数、样本外 IC 需 ≥{MIN_HOLDOUT} 个期数，不足时显示 --（不是 0）。
               {insufficient > 0 ? ` 当前有 ${insufficient} 个因子期数不足。` : ''}
             </div>
             <div>颜色仅表示 |IC| ≥ 0.05 的方向（红=正相关、绿=负相关），不代表买卖建议。</div>
             {/* 诚实说明: IC 时序**不回溯** —— 历史那天的 IC 需要"那天当时看不见的"前向收益, 事后算出来
                 再标成过去日期就是时间穿越。所以曲线从每日快照启用日往后累积。 */}
             <div>
-              「近 30 日」是从每日快照启用（2026-09-19）起累积的：过去的日子**没有快照**，
+              「近 30 日」是从每日快照启用（2026-09-19）起累积的：启用前没有快照，
               也不做回溯推算（那需要当时看不到的未来收益）。刚开始几天曲线会短，属正常。
             </div>
           </div>

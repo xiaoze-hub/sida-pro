@@ -74,3 +74,34 @@ describe('档位页: 公开面字阶', () => {
     expect(page).not.toMatch(/>[^<]{0,80}\*\*/)
   })
 })
+
+import { readFileSync as readCss } from 'node:fs'
+describe('手机输入、主要触控与助手引导', () => {
+  const css = readCss(resolve(root, 'src/index.css'), 'utf-8').split('/* 2026-12-23 手机输入与主要触控')[1]
+  it('限制到表单、主触控、搜索与筛选，不覆盖明暗主题或桌面字号；热力标签由画布绘制', () => {
+    expect(css).toContain('@media (max-width: 767px)')
+    expect(css).toContain(':where(input:not([type=checkbox], [type=radio], [type=range], [type=file], [type=hidden]), select, textarea)')
+    expect(css).toContain('font-size: 16px !important')
+    expect(css).toContain('[data-shell-main] form')
+    expect(css).toContain('font-size: 16px !important')
+    expect(css).toContain('min-height: 44px !important')
+    expect(css).toContain('min-width: 44px !important')
+    expect(css).toContain('height: 44px !important')
+    for (const path of ['.login-card', '.analysis-section', "[data-shell-main] form"])
+      expect(css).toContain(path)
+    expect(css).toContain("[data-testid='heatmap-canvas']")
+    expect(css).toContain("[data-testid='lhb-page']")
+    expect(css).toContain("[aria-label='复盘任务']")
+    expect(css).toContain("[data-testid='caliber-compare-shell'] button")
+    expect(css).toContain("[data-testid='heatmap-anomalies'] button")
+    expect(css).not.toMatch(/--(background|foreground|s[0-4])\s*:/)
+    expect(css).not.toContain('color:')
+  })
+  it('登录不自动聚焦弹出键盘，主要操作保留触控尺寸', () => {
+    const login = readCss(resolve(root, 'src/pages/Login.tsx'), 'utf-8')
+    expect(login).not.toMatch(/\bautoFocus\b/)
+    expect(login).toContain('min-h-11 flex-1')
+    expect(login).toContain('className="w-full"')
+    expect(login).toContain('请向管理员申请邀请码')
+  })
+})

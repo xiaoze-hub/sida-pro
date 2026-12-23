@@ -6,7 +6,7 @@ import Tiers from '@/pages/Tiers'
 import Developers from '@/pages/Developers'
 import { COMMUNITY_REPOSITORY, PROJECT_REPOSITORY } from '@/lib/product-links'
 
-const api = vi.hoisted(() => ({ fetchTiers: vi.fn(), fetchProApplyStatus: vi.fn(), applyPro: vi.fn(), isAuthenticated: vi.fn(), fetchAPI: vi.fn(), getMyPermissions: vi.fn(), getToken: vi.fn(), fetchCapabilities: vi.fn() }))
+const api = vi.hoisted(() => ({ authApi: { status: vi.fn() }, fetchTiers: vi.fn(), fetchProApplyStatus: vi.fn(), applyPro: vi.fn(), isAuthenticated: vi.fn(), fetchAPI: vi.fn(), getMyPermissions: vi.fn(), getToken: vi.fn(), fetchCapabilities: vi.fn() }))
 vi.mock('@sida/api', () => api)
 vi.mock('@/hooks/useI18n', () => ({ useI18n: () => ({ t: (key: string) => key === 'developers.title' ? '开发者文档' : key }) }))
 const tiers = {
@@ -26,6 +26,7 @@ beforeEach(() => {
   vi.clearAllMocks()
   vi.stubGlobal('matchMedia', vi.fn(() => ({ matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn() })))
   api.isAuthenticated.mockReturnValue(false)
+  api.authApi.status.mockResolvedValue({ register_mode: 'invite' })
   api.fetchTiers.mockResolvedValue(tiers)
   api.fetchProApplyStatus.mockResolvedValue({ role: 'member', application: null, has_application: false })
   api.applyPro.mockResolvedValue({ status: 'pending' })
@@ -38,6 +39,38 @@ beforeEach(() => {
 afterEach(() => { cleanup(); vi.unstubAllGlobals() })
 
 describe('公开账户方案', () => {
+  it('先说明邀请码，按服务端分组区分可查、可写、额度和开通方式，保留兼容权限', async () => {
+    api.fetchTiers.mockResolvedValue({
+      ...tiers,
+      tiers: [{ key: 'member', label: '免费', count: 2, groups: [
+        { group: '浏览', items: ['测试查询'] }, { group: '操作', items: ['测试操作'] },
+      ] }, tiers.tiers[1]],
+      capabilities_note: '免费层是只读查询；Pro 含持续跟踪、个人复盘与高阶 API。',
+      capability_groups: ['持续跟踪'],
+      capabilities: [{ code: 'example', name: '测试跟踪', group: '持续跟踪', tier: 'pro', legacy_compat: true }],
+    })
+    const { container } = show(<Tiers />)
+    await screen.findByText('测试跟踪')
+    expect(container.textContent).toContain('向管理员申请邀请码')
+    expect(container.textContent).not.toMatch(/免费层是只读|Pro 专属|注册后申请 Pro/)
+    expect(screen.getByText('测试查询').closest('dd')?.previousElementSibling?.textContent).toContain('可查')
+    expect(screen.getByText('测试操作').closest('dd')?.previousElementSibling?.textContent).toContain('可写')
+    expect(container.textContent).toContain('额度')
+    expect(container.textContent).toContain('开通方式')
+    expect(container.textContent).toContain('兼容存量')
+    expect(screen.getByRole('link', { name: '登录后申请 Pro' }).getAttribute('href')).toBe('/login')
+  })
+
+  it.each(['open', 'closed', 'unknown'])('注册模式 %s 不假定需要邀请码或保证可注册', async mode => {
+    if (mode === 'unknown') api.authApi.status.mockRejectedValue(new Error('offline'))
+    else api.authApi.status.mockResolvedValue({ register_mode: mode })
+    const { container } = show(<Tiers />)
+    await screen.findByText('后端提供的扩展权限')
+    expect(container.textContent).not.toContain('已有邀请码')
+    expect(Boolean(container.querySelector('a[href="/login?mode=register"]'))).toBe(mode === 'open')
+    if (mode === 'closed') expect(container.textContent).toContain('暂停注册')
+    if (mode === 'unknown') expect(container.textContent).toContain('注册方式暂未取得')
+  })
   it('区分社区部署与实例账户，链接正确且额度为后端值（包括零）', async () => {
     show(<Tiers />)
     expect(screen.getByRole('link', { name: /查看开源仓库/ }).getAttribute('href')).toBe(COMMUNITY_REPOSITORY)
@@ -45,7 +78,7 @@ describe('公开账户方案', () => {
     expect(screen.getByRole('heading', { name: '社区开源版 · 免费自行部署' })).toBeTruthy()
     expect(await screen.findByText('后端提供的扩展权限')).toBeTruthy()
     expect(screen.getByText('0').textContent).toBe('0只')
-    expect(screen.getByRole('link', { name: '注册免费账户' }).getAttribute('href')).toBe('/login?mode=register')
+    expect(screen.getByRole('link', { name: '已有邀请码，去注册' }).getAttribute('href')).toBe('/login?mode=register')
     expect(api.fetchProApplyStatus).not.toHaveBeenCalled()
     expect(api.applyPro).not.toHaveBeenCalled()
   })
