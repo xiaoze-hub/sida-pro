@@ -149,7 +149,7 @@ describe('BoardHeatmap 板块热力图', () => {
     expect(await screen.findByRole('heading', { name: '半导体' })).toBeTruthy()
     expect(screen.getByText(/所选板块不在当前涨跌幅区间/)).toBeTruthy()
     expect((screen.getByLabelText('选择板块') as HTMLSelectElement).value).toBe('BK0475')
-    expect(lastTreemapData().map(group => group.name)).toEqual(['下跌 · 1'])
+    await waitFor(() => expect(lastTreemapData().map(group => group.name)).toEqual(['下跌 · 1']))
   })
 
   it('渲染 treemap series 并标注数据截至日期', async () => {
