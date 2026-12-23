@@ -111,6 +111,27 @@ function hasMarketDayRollover(prev: Record<string, number>, next: Record<string,
   return false
 }
 
+// 三个来源独立完成、失败和重试。操作后可能再次读取，旧响应不得覆盖新请求。
+function useStocksSource<T>(url: string, apply: (value: T) => void) {
+  const request = useRef(0)
+  const [status, setStatus] = useState<'loading' | 'ready' | 'failed'>('loading')
+  const reload = useCallback(async () => {
+    const id = ++request.current
+    setStatus('loading')
+    try {
+      const data = await fetchAPI<T>(url, { cacheMode: 'reload' })
+      if (id !== request.current) return
+      apply(data)
+      setStatus('ready')
+    } catch (error) {
+      if (id !== request.current) return
+      logger.warn(`${url} 读取失败`, error)
+      setStatus('failed')
+    }
+  }, [url, apply])
+  return { status, reload }
+}
+
 export function useStocksData(state: ReturnType<typeof useStocksState>) {
   const {
     stocks,
@@ -121,12 +142,10 @@ export function useStocksData(state: ReturnType<typeof useStocksState>) {
     setServices,
     setChannels,
     setLoading,
-    setLoadError,
     portfolio,
     setPortfolio,
     portfolioRaw,
     setPortfolioRaw,
-    setPortfolioLoading,
     setExpandedAccounts,
     quotes,
     setQuotes,
@@ -296,82 +315,7 @@ const loadConfigAsync = useCallback(async () => {
   }
 }, [setAgents, setChannels, setServices])
 
-const load = useCallback(async () => {
-  setLoadError(null)
-  try {
-    // 核心数据（立即需要）
-    const [stockData, accountData] = await Promise.all([
-      fetchAPI<Stock[]>('/stocks', { cacheMode: 'reload' }),
-      fetchAPI<Account[]>('/accounts', { cacheMode: 'reload' }),
-    ])
-    setStocks(stockData)
-    setAccounts(accountData)
-    // 默认展开所有账户
-    setExpandedAccounts(new Set(accountData.map((a: Account) => a.id)))
-  } catch (e) {
-    logger.error(e)
-    const msg = e instanceof Error ? e.message : '加载失败'
-    if (msg.includes('429')) {
-      logger.warn('页面基础数据刷新触发限流退避，沿用当前状态')
-    } else {
-      setLoadError(msg)
-    }
-  } finally {
-    setLoading(false)  // 提前解除阻塞
-  }
 
-  // 非核心数据（后台加载，不阻塞 UI）
-  loadConfigAsync()
-
-  // 市场状态（非核心，失败不影响页面）
-  try {
-    // 2026-10-29: 必须 `reload` —— `fetchAPI` 对 GET 有 30s 内存缓存，命中缓存会让
-    // "市场日期/墙钟"停在缓存那一刻（跨日时旧日期继续给新报价背书）。
-    const marketStatusData = await fetchAPI<MarketStatus[]>('/stocks/markets/status', { cacheMode: 'reload' })
-    setMarketStatus(marketStatusData)
-    // 成功拿到才算一次有效采样（本地有效期起点，见 marketClockSampledAtRef）
-    lastMarketClockRef.current = clockMinutesOfRows(marketStatusData)
-    marketClockSampledAtRef.current = Date.now()
-  } catch (e) {
-    logger.warn('获取市场状态失败:', e)
-  }
-}, [loadConfigAsync, setAccounts, setExpandedAccounts, setLoadError, setLoading, setMarketStatus, setStocks])
-
-// quotes 走 latest-ref: 保持 loadPortfolio 身份稳定, 合并时取最新行情
-// (quotes 由 WS 每 5s 推送, 直接进 deps 会让挂载 effect 反复重拉; E3 2026-09-09)
-const quotesRef = useRef(quotes)
-quotesRef.current = quotes
-const loadPortfolio = useCallback(async () => {
-  setPortfolioLoading(true)
-  try {
-    // 核心数据：仅本地账户/持仓
-    const portfolioData = await fetchAPI<PortfolioSummary>('/portfolio/summary?include_quotes=false')
-    setPortfolioRaw(portfolioData)
-    setPortfolio(mergePortfolioQuotes(portfolioData, quotesRef.current))
-
-    // 市场状态（非核心，失败不影响页面）
-    try {
-      const marketStatusData = await fetchAPI<MarketStatus[]>('/stocks/markets/status', { cacheMode: 'reload' })
-      setMarketStatus(marketStatusData)
-      lastMarketClockRef.current = clockMinutesOfRows(marketStatusData)
-      marketClockSampledAtRef.current = Date.now()
-    } catch (e) {
-      logger.warn('获取市场状态失败:', e)
-    }
-    setLoadError(null)
-  } catch (e) {
-    logger.error(e)
-    const msg = e instanceof Error ? e.message : '加载失败'
-    // 若仅是 429 限流或网络暂态抖动且已有持仓数据，沿用既有快照，不弹红框
-    if (msg.includes('429') && portfolioRaw) {
-      logger.warn('持仓刷新触发限流退避，保留当前数据')
-    } else {
-      setLoadError(msg)
-    }
-  } finally {
-    setPortfolioLoading(false)
-  }
-}, [portfolioRaw, setLoadError, setMarketStatus, setPortfolio, setPortfolioLoading, setPortfolioRaw])
 
 /**
  * 刷新服务器市场状态（2026-10-29 三次复审）。
@@ -420,6 +364,36 @@ const refreshMarketStatus = useCallback(async () => {
     marketStatusInFlightRef.current = null
   }
 }, [setMarketStatus, setQuotes])
+
+const applyStocks = useCallback((rows: Stock[]) => {
+  if (!Array.isArray(rows)) throw new Error('关注列表格式异常')
+  setStocks(rows)
+}, [setStocks])
+const applyAccounts = useCallback((rows: Account[]) => {
+  if (!Array.isArray(rows)) throw new Error('账户列表格式异常')
+  setExpandedAccounts(new Set(rows.map(account => account.id)))
+  setAccounts(rows)
+}, [setAccounts, setExpandedAccounts])
+const quotesRef = useRef(quotes)
+quotesRef.current = quotes
+const applyPortfolio = useCallback((summary: PortfolioSummary) => {
+  if (!Array.isArray(summary?.accounts) || !summary.total || summary.accounts.some(a => !Array.isArray(a.positions))) {
+    throw new Error('持仓摘要格式异常')
+  }
+  const merged = mergePortfolioQuotes(summary, quotesRef.current)
+  setPortfolioRaw(summary)
+  setPortfolio(merged)
+  void refreshMarketStatus()
+}, [refreshMarketStatus, setPortfolioRaw, setPortfolio])
+const { status: watchlistStatus, reload: loadStocks } = useStocksSource('/stocks', applyStocks)
+const { status: accountsStatus, reload: loadAccounts } = useStocksSource('/accounts', applyAccounts)
+const { status: portfolioStatus, reload: loadPortfolio } = useStocksSource('/portfolio/summary?include_quotes=false', applyPortfolio)
+const load = useCallback(async () => {
+  setLoading(false) // 不等最慢的源：计数和空态由各自的状态控制。
+  void loadConfigAsync()
+  void refreshMarketStatus()
+  await Promise.all([loadStocks(), loadAccounts()])
+}, [loadStocks, loadAccounts, loadConfigAsync, refreshMarketStatus, setLoading])
 
 const buildQuoteItems = useCallback((): QuoteRequestItem[] => {
   const items: QuoteRequestItem[] = []
@@ -832,14 +806,13 @@ const scanAndReload = useCallback(async (analyze = false) => {
     await fetchAPI(url, { method: 'POST', timeoutMs: analyze ? 120000 : 30000 })
     await loadPoolSuggestions()
     await refreshKlines()
-    setLastRefreshTime(new Date())
   } catch (e) {
     logger.error('扫描失败:', e)
     toast(e instanceof Error ? e.message : '扫描失败', 'error')
   } finally {
     setScanning(false)
   }
-}, [loadPoolSuggestions, refreshKlines, toast, setLastRefreshTime, setScanning])
+}, [loadPoolSuggestions, refreshKlines, toast, setScanning])
 
 // 首次加载后，按需刷新 K 线摘要与建议池
 const initialKlineDone = useRef(false)
@@ -953,6 +926,18 @@ usePausedInterval(freshnessHeartbeat, FRESHNESS_HEARTBEAT_MS, {
     dropdownRef,
     load,
     loadPortfolio,
+    accountsStatus,
+    watchlistStatus,
+    portfolioStatus,
+    portfolioLoading: portfolioStatus === 'loading',
+    sourceErrors: [
+      { source: '账户', status: accountsStatus, retry: loadAccounts },
+      { source: '持仓', status: portfolioStatus, retry: loadPortfolio },
+      { source: '关注', status: watchlistStatus, retry: loadStocks },
+    ].filter(item => item.status === 'failed').map(item => ({
+      ...item,
+      message: item.source === '持仓' && portfolio ? '刷新失败，以下为上次持仓快照' : '读取失败，请重试',
+    })),
     loadPriceAlertSummaries,
     loadNews,
     openKlineDialog,

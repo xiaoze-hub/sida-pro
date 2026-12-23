@@ -17,7 +17,7 @@ export function WatchlistSection() {
   const {
     stocks,
     agents,
-    loadError,
+    watchlistStatus,
     viewTab,
     setAgentDialogStock,
     runningAgents,
@@ -50,7 +50,7 @@ export function WatchlistSection() {
   return (
     <>
 {/* Watchlist */}
-{viewTab === 'watchlist' && (
+{viewTab === 'watchlist' && watchlistStatus === 'ready' && (
   <div className="border-b border-border pb-4">
     <div className="flex items-center justify-between mb-3">
       <h3 className="text-[14px] font-semibold text-foreground">关注列表</h3>
@@ -93,12 +93,10 @@ export function WatchlistSection() {
       </div>
     </div>
     {stocks.length === 0 ? (
-      loadError ? null : (
         <div className="py-12 text-center">
           <div className="text-[14px] text-muted-foreground">还没有添加关注股票</div>
           <div className="mt-2 text-[12px] text-muted-foreground">点击右上角“添加股票”开始</div>
         </div>
-      )
     ) : (
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
         {stocks

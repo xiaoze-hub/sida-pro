@@ -30,13 +30,10 @@ const [agents, setAgents] = useState<AgentConfig[]>([])
 const [services, setServices] = useState<AIService[]>([])
 const [channels, setChannels] = useState<NotifyChannel[]>([])
 const [loading, setLoading] = useState(true)
-// 初始加载失败提示(失败≠空态:避免把"加载失败"误读为"没有数据")
-const [loadError, setLoadError] = useState<string | null>(null)
 
 // Portfolio
 const [portfolio, setPortfolio] = useState<PortfolioSummary | null>(null)
 const [portfolioRaw, setPortfolioRaw] = useState<PortfolioSummary | null>(null)
-const [portfolioLoading, setPortfolioLoading] = useState(false)
 const [expandedAccounts, setExpandedAccounts] = useState<Set<number>>(new Set())
 
 // Quotes for all stocks (used in stock list)
@@ -166,14 +163,10 @@ const positionDragSnapshotRef = useRef<PortfolioSummary | null>(null)
     channels,
     setChannels,
     setLoading,
-    loadError,
-    setLoadError,
     portfolio,
     setPortfolio,
     portfolioRaw,
     setPortfolioRaw,
-    portfolioLoading,
-    setPortfolioLoading,
     expandedAccounts,
     setExpandedAccounts,
     quotes,

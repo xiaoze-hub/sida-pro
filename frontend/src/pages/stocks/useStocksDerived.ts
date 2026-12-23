@@ -16,9 +16,7 @@ export function useStocksDerived(
     setExpandedAccounts,
     marketStatus,
   } = state
-  const {
-
-  } = data
+  const { portfolioStatus, watchlistStatus } = data
   const { toast } = useToast()
 const positionRatio = useMemo(() => {
   if (!portfolio) return null
@@ -40,12 +38,11 @@ const portfolioMarketStatusLabel = useMemo(() => {
 }, [marketStatus, portfolio])
 
 const positionsCount = useMemo(() => {
-  return (portfolio?.accounts || []).reduce((acc, a) => acc + (a.positions?.length || 0), 0)
-}, [portfolio])
+  if (portfolioStatus !== 'ready' || !portfolio) return null
+  return portfolio.accounts.reduce((acc, a) => acc + a.positions.length, 0)
+}, [portfolio, portfolioStatus])
 
-const watchlistCount = useMemo(() => {
-  return stocks.length
-}, [stocks])
+const watchlistCount = watchlistStatus === 'ready' ? stocks.length : null
 
 const toggleAccountExpanded = (id: number) => {
   setExpandedAccounts(prev => {

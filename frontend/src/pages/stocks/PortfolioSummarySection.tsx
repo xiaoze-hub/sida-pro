@@ -103,12 +103,9 @@ function DailyPnlNote({ coverage }: { coverage?: DailyPnlCoverage }) {
 export function PortfolioSummarySection() {
   const { t } = useI18n()
   const {
-    loadError,
-    setLoadError,
+    sourceErrors,
     portfolio,
     portfolioLoading,
-    load,
-    loadPortfolio,
     positionRatio,
     portfolioMarketStatusLabel,
     formatMoney,
@@ -117,10 +114,7 @@ export function PortfolioSummarySection() {
     <>
 {/* Portfolio Total Summary */}
 {/* 2026-08-17: 加载失败横幅统一为 ErrorBanner(闭环修正 P0-3: 错误体系统一) */}
-<ErrorBanner
-  errors={loadError && !loadError.includes('429') ? [{ source: t('stocks.loadError'), message: loadError, retry: () => { void load(); void loadPortfolio() } }] : []}
-  onDismiss={() => setLoadError && setLoadError(null)}
-/>
+<ErrorBanner errors={sourceErrors ?? []} />
 {portfolioLoading && !portfolio ? (
   // 首次加载时显示骨架屏
   <div className="grid grid-cols-2 md:grid-cols-4 gap-3 md:gap-4 mb-6">

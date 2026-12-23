@@ -53,7 +53,7 @@ export function StocksHeader() {
           <SelectContent><SelectItem value="10">10秒</SelectItem><SelectItem value="30">30秒</SelectItem><SelectItem value="60">1分钟</SelectItem><SelectItem value="120">2分钟</SelectItem></SelectContent>
         </Select>}
       </div>
-      {lastRefreshTime && <StatusChip>更新于 <time className="font-mono">{lastRefreshTime.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit' })}</time></StatusChip>}
+      {lastRefreshTime && <StatusChip>行情读取于 <time className="font-mono">{lastRefreshTime.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit' })}</time></StatusChip>}
       {(poolSuggestionsLoading || Object.keys(poolSuggestions).length > 0) && <StatusChip tone="info">{poolSuggestionsLoading ? '分析中…' : `${Object.keys(poolSuggestions).length} 项技术读数`}</StatusChip>}
     </>} />
   )

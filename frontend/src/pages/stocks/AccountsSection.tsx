@@ -43,6 +43,8 @@ export function AccountsSection() {
   const {
     stocks,
     accounts,
+    accountsStatus,
+    portfolioStatus,
     agents,
     portfolio,
     portfolioRaw,
@@ -111,7 +113,7 @@ export function AccountsSection() {
     <>
 {/* Accounts & Positions */}
 {viewTab === 'positions' && (
-  portfolio && portfolio.accounts.length === 0 ? (
+  accountsStatus === 'ready' && accounts.length === 0 && portfolioStatus === 'ready' && portfolio?.accounts.length === 0 ? (
     <div className="flex flex-col items-center justify-center py-20">
       <div className="w-14 h-14 rounded-xl bg-primary/10 flex items-center justify-center mb-4">
         <Building2 className="w-6 h-6 text-primary" />
@@ -204,7 +206,7 @@ export function AccountsSection() {
               <Button variant="ghost" size="icon" className="h-7 w-7 md:h-8 md:w-8" onClick={() => openPositionDialog(account.id)}>
                 <Plus className="w-3 md:w-3.5 h-3 md:h-3.5" />
               </Button>
-              <Button variant="ghost" size="icon" className="h-7 w-7 md:h-8 md:w-8" onClick={() => openAccountDialog(accounts.find(a => a.id === account.id))}>
+              <Button variant="ghost" size="icon" className="h-7 w-7 md:h-8 md:w-8" disabled={accountsStatus !== 'ready' || !accounts.some(a => a.id === account.id)} onClick={() => openAccountDialog(accounts.find(a => a.id === account.id))}>
                 <Pencil className="w-3 md:w-3.5 h-3 md:h-3.5" />
               </Button>
               <Button variant="ghost" size="icon" className="h-7 w-7 md:h-8 md:w-8 hover:text-destructive" onClick={() => handleDeleteAccount(account.id)}>
