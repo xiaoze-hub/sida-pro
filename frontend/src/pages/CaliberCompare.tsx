@@ -493,7 +493,7 @@ export default function CaliberComparePage() {
           </div>
           <div title={glossaryTooltip(ANPAN)}>
             <span className="text-foreground">{ANPAN.name}</span>
-            <span className="text-muted-foreground"> —— {ANPAN.oneLine}（大单拆成 30 万以下 → 明盘看不到，同一账户买入记为暗盘）</span>
+            <span className="text-muted-foreground"> —— {ANPAN.oneLine}（示例假设拆单；逐笔估计，无法核验是否同一账户）</span>
           </div>
           <div title={glossaryTooltip(GS_SIGNAL)}>
             <span className="text-foreground">{GS_SIGNAL.name}</span>

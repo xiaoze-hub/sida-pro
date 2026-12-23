@@ -127,6 +127,16 @@ describe('口径对照页', () => {
     expect(getMock).toHaveBeenCalledTimes(1) // 没有第二次请求
   })
 
+  it('暗盘词典标为逐笔估计、无法核验同一账户, 不把拆单说成已证实同一账户买入', async () => {
+    render(<CaliberComparePage />)
+    await screen.findByText('明盘 L2 主力净流入（TQ / 同花顺口径）')
+
+    const glossary = screen.getByTestId('caliber-glossary')
+    expect(glossary.textContent).toContain('逐笔估计')
+    expect(glossary.textContent).toMatch(/无法核验/)
+    expect(glossary.textContent).not.toContain('同一账户买入记为暗盘')
+  })
+
   it('每列可见口径标签(契约标签渲染为徽章) + 方向判定提示', async () => {
     // 带上后端契约字段(caliber_type / direction_semantics)的响应
     getMock.mockResolvedValue({

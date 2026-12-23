@@ -42,6 +42,26 @@ function isUnavailable(r: DarkFundTopResp): r is DarkFundTopUnavailable {
   return r.available === false
 }
 
+type DarkFundCoverage = 'rows' | 'universe_missing' | 'compute_failed' | 'empty_valid' | 'coverage_unknown'
+
+/**
+ * 覆盖分态(2026-12-23 体检 06):
+ *  - rows: 正常有榜;
+ *  - universe_missing: 股票池未取到(universe=0) → 无有效覆盖;
+ *  - compute_failed: 股票池有但 computed=0 → 计算失败, 无有效覆盖;
+ *  - empty_valid: universe>0 且 computed>0 但无入榜记录 → 正常空榜, 不是失败;
+ *  - coverage_unknown: 缺少覆盖计数, 不冒充有效覆盖。
+ */
+function classifyCoverage(data: DarkFundTopSnapshot): DarkFundCoverage {
+  if ((data.top?.length ?? 0) > 0) return 'rows'
+  const universe = data.universe
+  const computed = data.computed
+  if (typeof universe === 'number' && universe <= 0) return 'universe_missing'
+  if (typeof computed === 'number' && computed <= 0) return 'compute_failed'
+  if (typeof computed === 'number' && computed > 0) return 'empty_valid'
+  return 'coverage_unknown'
+}
+
 function DarkFundTopSkeleton() {
   return (
     <div className="sida-page-enter space-y-4" aria-busy aria-live="polite">
@@ -146,10 +166,17 @@ export default function DarkFundTopPage() {
   }
 
   if (isSnapshot(data)) {
+    const coverage = classifyCoverage(data)
+    const coverageMessage =
+      coverage === 'universe_missing'
+        ? t('darkFundTop.universeMissing')
+        : coverage === 'compute_failed'
+          ? t('darkFundTop.computeFailed')
+          : t('darkFundTop.coverageUnknown')
     return (
       <div className="sida-page-enter space-y-4">
         {/* 顶部摘要 + 操作栏 */}
-        <div className="border-b border-border pb-3">
+        <div className="border-b border-border pb-3" data-testid="dark-fund-top-meta">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="min-w-0">
               <div className="flex items-center gap-2">
@@ -178,6 +205,7 @@ export default function DarkFundTopPage() {
           </div>
         </div>
 
+        {coverage === 'rows' ? (
         <div className="overflow-hidden">
           {/* 桌面端: 表格 */}
           <div className="hidden md:block overflow-x-auto">
@@ -330,6 +358,18 @@ export default function DarkFundTopPage() {
             </a>
           </div>
         </div>
+        ) : coverage === 'empty_valid' ? (
+          <Card className="p-6 text-center" data-testid="dark-fund-top-empty-valid" role="status">
+            <div className="text-[14px] font-medium text-foreground">{t('darkFundTop.emptyValidTitle')}</div>
+            <p className="mt-1.5 text-[12px] text-muted-foreground">{t('darkFundTop.emptyValid')}</p>
+          </Card>
+        ) : (
+          <Card className="p-6 text-center" data-testid="dark-fund-top-unavailable" role="status">
+            <AlertTriangle className="mx-auto h-7 w-7 text-amber-500" />
+            <div className="mt-3 text-[14px] font-medium text-foreground">{t('darkFundTop.dataUnavailable')}</div>
+            <p className="mt-1.5 text-[12px] text-muted-foreground">{coverageMessage}</p>
+          </Card>
+        )}
       </div>
     )
   }

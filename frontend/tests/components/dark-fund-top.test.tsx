@@ -32,7 +32,7 @@ function row(over: Record<string, unknown> = {}) {
   }
 }
 
-function snapshot(top: Array<Record<string, unknown>>) {
+function snapshot(top: Array<Record<string, unknown>>, over: Record<string, unknown> = {}) {
   return {
     available: true,
     snapshot_date: '2026-09-11',
@@ -42,6 +42,7 @@ function snapshot(top: Array<Record<string, unknown>>) {
     computed: 5100,
     generated_at: '2026-09-11T15:31:02',
     top,
+    ...over,
   }
 }
 
@@ -160,5 +161,61 @@ describe('DarkFundTop 暗盘资金 TOP 榜', () => {
     expect(container.querySelector('[data-caliber="ths"]')).not.toBeNull()
     // 修口径不等于删来源: 页面仍如实显示 thsdk_dde
     expect(screen.getAllByText('thsdk_dde').length).toBeGreaterThan(0)
+  })
+
+  it('无有效覆盖(股票池 0 / 计算 0 / TOP 空) → 标明数据不可用, 保留真实计数/日期/来源, 不展示排名/方向图例/持仓解释', async () => {
+    mocks.darkFundTop.mockResolvedValue(snapshot([], { universe: 0, computed: 0 }))
+    const { container } = render(<DarkFundTopPage />)
+
+    expect(await screen.findByText(/数据不可用/)).toBeTruthy()
+    // 保留真实计数/日期/来源(不藏数据)
+    const meta = screen.getByTestId('dark-fund-top-meta').textContent ?? ''
+    expect(meta).toContain('2026-09-11')
+    expect(meta).toContain('thsdk_dde')
+    expect(meta).toMatch(/股票池\s*0/)
+    expect(meta).toMatch(/实际计算\s*0/)
+    // 无有效覆盖: 不展示排名表、方向(吸筹/派发)图例、持仓股解释
+    expect(screen.queryByRole('table')).toBeNull()
+    expect(container.textContent).not.toMatch(/吸筹|派发/)
+    expect(container.textContent).not.toMatch(/持仓股/)
+    expect(screen.queryByText(/该列已隐藏/)).toBeNull()
+  })
+
+  it('股票池未取到 与 有效池计算失败 分态提示(不混成同一句)', async () => {
+    mocks.darkFundTop.mockResolvedValue(snapshot([], { universe: 0, computed: 0 }))
+    const first = render(<DarkFundTopPage />)
+    expect(await screen.findByText(/股票池未取到/)).toBeTruthy()
+    expect(first.container.textContent).not.toContain('计算失败')
+    cleanup()
+
+    mocks.darkFundTop.mockResolvedValue(snapshot([], { universe: 5141, computed: 0 }))
+    const second = render(<DarkFundTopPage />)
+    expect(await screen.findByText(/计算失败/)).toBeTruthy()
+    expect(second.container.textContent).toContain('数据不可用')
+    expect(second.container.textContent).not.toContain('股票池未取到')
+  })
+
+  it('有效计算成功但空榜 → 不当作失败/数据不可用, 保留计数日期来源', async () => {
+    mocks.darkFundTop.mockResolvedValue(snapshot([], { universe: 5226, computed: 2945 }))
+    const { container } = render(<DarkFundTopPage />)
+
+    expect(await screen.findByText(/有效计算完成/)).toBeTruthy()
+    expect(container.textContent).not.toMatch(/数据不可用|失败/)
+    expect(screen.queryByRole('table')).toBeNull()
+    const meta = screen.getByTestId('dark-fund-top-meta').textContent ?? ''
+    expect(meta).toContain('2026-09-11')
+    expect(meta).toContain('thsdk_dde')
+    expect(meta).toMatch(/股票池\s*5226/)
+    expect(meta).toMatch(/实际计算\s*2945/)
+  })
+
+  it('正常有榜的图例只陈述净流入/净流出, 不写吸筹/派发', async () => {
+    mocks.darkFundTop.mockResolvedValue(snapshot([row()]))
+    const { container } = render(<DarkFundTopPage />)
+    await screen.findAllByText('贵州茅台')
+
+    expect(container.textContent).toContain('主力净流入')
+    expect(container.textContent).toContain('主力净流出')
+    expect(container.textContent).not.toMatch(/吸筹|派发/)
   })
 })

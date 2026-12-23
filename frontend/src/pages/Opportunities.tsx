@@ -374,6 +374,10 @@ export default function OpportunitiesPage() {
     }
   }, [])
   const [error, setError] = useState('')
+  // 2026-12-23 体检 10: 区分「接口读取失败」「尚未取快照」「正常筛选为空」三种空态;
+  // 失败重试只走只读 load(), 不默认刷新扫描(会重新消费筛选/扫描额度)。
+  const [loadError, setLoadError] = useState('')
+  const [noSnapshot, setNoSnapshot] = useState(false)
   const [items, setItems] = useState<StrategySignalItem[]>([])
   const [stats, setStats] = useState<StrategyStatsResponse | null>(null)
   const [strategyCatalog, setStrategyCatalog] = useState<StrategyCatalogItem[]>([])
@@ -620,6 +624,8 @@ export default function OpportunitiesPage() {
     const seq = ++oppSeqRef.current
     setLoading(true)
     setError('')
+    setLoadError('')
+    setNoSnapshot(false)
     try {
       const req = {
         status: 'active' as const,
@@ -683,14 +689,16 @@ export default function OpportunitiesPage() {
       if (seq !== oppSeqRef.current || !oppMountedRef.current) return
       setItems(data.items || [])
       setSnapshotDate(data.snapshot_date || '')
+      setLoadError('')
+      setNoSnapshot(!data.snapshot_date)
       void loadFeedback(data.snapshot_date || '', data.items || [])
-      if (!data.snapshot_date) {
-        setError('暂无机会快照，请点击“刷新”生成一次')
-      }
     } catch (e) {
       if (seq !== oppSeqRef.current || !oppMountedRef.current) return
-      setError(e instanceof Error ? e.message : '加载失败')
+      setLoadError(e instanceof Error ? e.message : '加载失败')
+      setError('')
       setItems([])
+      setSnapshotDate('')
+      setNoSnapshot(false)
     } finally {
       if (seq === oppSeqRef.current && oppMountedRef.current) setLoading(false)
     }
@@ -1118,10 +1126,22 @@ export default function OpportunitiesPage() {
     })
   }, [])
 
+  const filterResultUnavailable = !!loadError || noSnapshot || (loading && items.length === 0)
+
   return (
     <div className="page-container sida-page-enter pb-10">
       <PageHeader title={t('opportunities.title')} description={t('opportunities.subtitle')}
-        metadata={<StatusChip>快照 {snapshotDate || t('opportunities.latestSnapshot')}</StatusChip>}
+        metadata={
+          <StatusChip>
+            {loadError
+              ? t('opportunities.snapshotMissing')
+              : snapshotDate
+                ? `快照 ${snapshotDate}`
+                : loading
+                  ? t('opportunities.latestSnapshot')
+                  : t('opportunities.snapshotNone')}
+          </StatusChip>
+        }
         actions={<>
           <Button
             variant="secondary"
@@ -1196,11 +1216,15 @@ export default function OpportunitiesPage() {
             sub={`${t('opportunities.executable')}: ${globalCoverage?.active_signals ?? '--'}，${t('opportunities.watch')}: ${(globalCoverage?.total_signals != null && globalCoverage?.active_signals != null) ? Math.max(0, globalCoverage.total_signals - globalCoverage.active_signals) : '--'}`}
           />
         </Card>
-        <Card variant="plain" className="pl-3 py-1 p-3">
+        <Card variant="plain" className="pl-3 py-1 p-3" data-testid="opportunities-filter-result">
           <Stat
             label={t('opportunities.filterResult')}
-            value={filteredSummary.total}
-            sub={`${t('opportunities.unheld')}: ${filteredSummary.unheld}，${t('opportunities.marketPool')}: ${filteredSummary.marketPool}`}
+            value={filterResultUnavailable ? '--' : filteredSummary.total}
+            sub={
+              filterResultUnavailable
+                ? '--'
+                : `${t('opportunities.unheld')}: ${filteredSummary.unheld}，${t('opportunities.marketPool')}: ${filteredSummary.marketPool}`
+            }
           />
         </Card>
         <Card variant="plain" className="pl-3 py-1 p-3">
@@ -2050,17 +2074,36 @@ export default function OpportunitiesPage() {
         <div className="border-t border-border pt-2">
           <SkeletonTable rows={6} />
         </div>
-      ) : !loading && groupedItems.length === 0 ? (
+      ) : loadError && groupedItems.length === 0 ? (
         <EmptyState
+          variant="error"
           className="mt-4"
           illustration={<LotionScene scene="grow" size={{ w: 120, h: 72 }} className="text-muted-foreground" />}
-          title={error ? '暂无满足条件的机会' : '暂无机会快照'}
-          description={
-            error
-              ? '当前筛选条件下没有匹配结果，可放宽条件或稍后重试'
-              : '点击右上角「刷新」生成一次全市场扫描'
+          title={t('opportunities.loadFailedTitle')}
+          description={`${loadError} · ${t('opportunities.retryHint')}`}
+          action={
+            <Button variant="outline" size="sm" className="min-h-[44px]" onClick={() => void load()}>
+              <RefreshCw className="mr-1.5 h-3.5 w-3.5" />
+              {t('opportunities.retryRead')}
+            </Button>
           }
         />
+      ) : !loading && groupedItems.length === 0 ? (
+        noSnapshot ? (
+          <EmptyState
+            className="mt-4"
+            illustration={<LotionScene scene="grow" size={{ w: 120, h: 72 }} className="text-muted-foreground" />}
+            title={t('opportunities.noSnapshotTitle')}
+            description={t('opportunities.noSnapshotDesc')}
+          />
+        ) : (
+          <EmptyState
+            className="mt-4"
+            illustration={<LotionScene scene="grow" size={{ w: 120, h: 72 }} className="text-muted-foreground" />}
+            title={t('opportunities.filterEmptyTitle')}
+            description={t('opportunities.filterEmptyDesc')}
+          />
+        )
       ) : (
       <div className="border-t border-border">
         {/* W3.7/D7 去卡片化: 表头(桌面端), 与扫读行列对齐 */}

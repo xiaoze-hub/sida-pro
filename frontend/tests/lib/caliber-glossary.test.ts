@@ -49,16 +49,23 @@ describe('明盘: 单笔 >30 万, 且散户也计入', () => {
   })
 })
 
-describe('暗盘: 拆单口径, 同一账户买入', () => {
-  it('说清"大单拆成 30 万以下 → 不计入明盘"', () => {
+describe('暗盘: 逐笔拆单估计, 无法核验同一账户', () => {
+  it('说清拆单估计口径与"30 万以下不计入明盘"', () => {
     const all = `${ANPAN.oneLine} ${ANPAN.points.join(' ')}`
     expect(all).toMatch(/拆单|拆成/)
+    expect(all).toMatch(/逐笔|估计/)
     expect(all).toContain('30 万以下')
     expect(all).toContain('不计入明盘')
   })
 
-  it('点明"同一账户买入"是判定关键(不是看单子大小)', () => {
-    expect(ANPAN.points.join(' ')).toContain('同一账户')
+  it('拆单示例标为假设, 且明示无法核验同一账户/机构身份', () => {
+    const points = ANPAN.points.join(' ')
+    expect(points).toMatch(/假设|示例/)
+    expect(points).toMatch(/无法核验|不能确认|无法确认/)
+    expect(points).toMatch(/同一账户|账户身份/)
+    // 不得再把"同一账户买入"当成已证实事实
+    expect(points).not.toContain('这些单是同一账户买入的')
+    expect(ANPAN.caveat ?? '').toMatch(/无法核验|不能确认|无法确认/)
   })
 
   it('写明两套口径不可互校/不可相加', () => {
