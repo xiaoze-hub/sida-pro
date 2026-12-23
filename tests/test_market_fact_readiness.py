@@ -197,6 +197,39 @@ def test_no_receipt_is_missing_and_failed_attempt_is_source_failed(db):
     assert failed.failure and failed.failure["attempt"] == 1
 
 
+def test_running_attempt_without_success_is_pending_not_missing(db):
+    from src.core.market_fact_readiness import assess_dataset
+
+    add_job(db, attempt=1, status="running")
+    report = assess_dataset(db, "daily_k", as_of=AFTER_CLOSE, purpose="market_overview")
+    assert (report.status, report.reason, report.disclosure) == ("unknown", "recheck_pending", "pending")
+    assert report.evidence["pending_attempts"] == 1 and report.evidence["failed_attempts"] == 0
+
+
+@pytest.mark.parametrize("dataset", ["daily_k", "breadth"])
+def test_failed_recheck_supersedes_old_success_and_reports_gap(db, dataset: str) -> None:
+    from src.core.market_fact_readiness import assess_dataset
+
+    add_job(db, day=date(2026, 12, 10))
+    add_job(db, attempt=1)
+    add_klines(db)
+    add_breadth(db)
+    add_job(db, attempt=2, status="running", expected=4)
+    pending = assess_dataset(db, dataset, as_of=AFTER_CLOSE, purpose="market_overview")
+    assert pending.reason == "recheck_pending" and not pending.decision_allowed
+    db.execute(text("UPDATE app_jobs SET status='failed' WHERE status='running'"))
+    add_job(db, attempt=3, status="failed", expected=5)
+    report = assess_dataset(db, dataset, as_of=AFTER_CLOSE, purpose="market_overview")
+    assert report.reason == "source_failed" and not report.decision_allowed
+    assert report.failure and report.failure["attempt"] == 3
+    assert report.evidence["failed_attempts"] == 2
+    assert report.evidence["last_success_date"] == "2026-12-11"
+    assert report.evidence["batch_expected"] == 5 and report.evidence["batch_valid"] == 3
+    assert report.evidence["missing_count"] == 2 and report.valid_count is None
+    add_job(db, attempt=4)
+    assert assess_dataset(db, dataset, as_of=AFTER_CLOSE, purpose="market_overview").status == "available"
+
+
 def test_breadth_counts_must_sum_to_symbols(db):
     from src.core.market_fact_readiness import assess_dataset
 

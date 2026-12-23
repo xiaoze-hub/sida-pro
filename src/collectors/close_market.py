@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import math
 import re
+from collections import Counter
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from time import monotonic
@@ -13,13 +14,15 @@ from sqlalchemy import text
 
 from src.collectors.kline_collector import KlineData
 from src.collectors.klines_ingestor import validate_bar
-from src.core.limit_up_calc import limit_up_ratio
+from src.core.limit_up_calc import limit_up_price, limit_up_ratio
 from src.core.trade_phase import CN_TZ
 from src.core.trading_calendar import prev_trading_day
 
 # TQ market=5 证券码表；不能把 .SH 指数或老库里任意裸码塞进分母。
 _STOCK = re.compile(r"(?:(?:60|68)[0-9]{4}\.SH|(?:00|30)[0-9]{4}\.SZ|92[0-9]{4}\.BJ)")
 MIN_LIST = 5000
+_BAR_ERRORS = frozenset({"ambiguous_date", "misaligned", "invalid_bar", "bad_previous",
+                         "missing_previous", "quality_rejected"})
 
 
 @dataclass(frozen=True)
@@ -60,7 +63,17 @@ def parse_bar(node: dict, code: str, name: str, day: date, *, listing: date | No
         raise ValueError("missing_previous")
     kline = KlineData(day.isoformat(), o, c, h, low, volume)
     # 主板风险警示股 2026-07-06 起执行 10%，不能用 is_st=None 的保守 5% 代替。
-    if validate_bar(code[:6], kline, previous, is_st=limit_up_ratio(code, name, day) == 0.05):
+    ratio = limit_up_ratio(code, name, day)
+    rejection = validate_bar(code[:6], kline, previous, is_st=ratio == 0.05)
+    if rejection == "jump_beyond_limit" and previous is not None:
+        # 低价股的整分限价可能超过比例近似（0.48 → 0.43）。只认精确触板，
+        # 前收及 OHLC 必须都是整分，且整根在同日法定价笼内；不修约源价。
+        lower = limit_up_price(previous, -ratio)
+        upper = limit_up_price(previous, ratio)
+        if (_STOCK.fullmatch(code) and c in (lower, upper) and 0 < lower <= low <= h <= upper
+                and all(round(p, 2) == p for p in (previous, o, c, h, low))):
+            rejection = None
+    if rejection:
         raise ValueError("quality_rejected")
     amount = None
     try:
@@ -102,18 +115,22 @@ def _fetch(day: date, rpc: Callable) -> tuple[set[str], dict[str, ClosingBar], d
     codes = sorted(k for k in names if k[:6] not in halted)
     expected = (prior | {k[:6] for k in codes}) - halted
     bars: dict[str, ClosingBar] = {}
+    rejected = dict.fromkeys(expected - {k[:6] for k in codes}, "missing_from_list")
     zero = inactive = lookups = 0
     deadline = monotonic() + 180
     for start in range(0, len(codes), 20):
         if monotonic() >= deadline:
+            rejected.update(dict.fromkeys((k[:6] for k in codes[start:]), "deadline"))
             break
         batch = codes[start:start + 20]
         try:
             data = rpc("get_market_data", {"stock_list": batch, "period": "1d", "count": 8,
                                            "dividend_type": "front", "fill_data": False}, timeout=12)
         except Exception:
+            rejected.update(dict.fromkeys((k[:6] for k in batch), "batch_failure"))
             continue
         if not isinstance(data, dict) or data.get("ErrorId") not in (None, 0, "0"):
+            rejected.update(dict.fromkeys((k[:6] for k in batch), "batch_error"))
             continue
         for code in batch:
             symbol = code[:6]
@@ -123,8 +140,13 @@ def _fetch(day: date, rpc: Callable) -> tuple[set[str], dict[str, ClosingBar], d
                 listing = None
                 if (not dates or dates[0] == day) and symbol not in prior and lookups < 30:
                     lookups += 1
-                    info = rpc("get_stock_info", {"stock_code": code, "field_list": []}, timeout=4)
-                    if info.get("ErrorId") != "0":
+                    try:
+                        info = rpc("get_stock_info", {"stock_code": code, "field_list": []}, timeout=4)
+                    except Exception:
+                        rejected[symbol] = "listing_lookup_failed"
+                        continue
+                    if not isinstance(info, dict) or info.get("ErrorId") != "0":
+                        rejected[symbol] = "listing_lookup_failed"
                         continue
                     # 无上市日起点且总股本、流通股本同为零的未激活码单列，不把单纯缺 bar 当停牌。
                     if not dates and info.get("J_start") == "0" and all(
@@ -138,6 +160,9 @@ def _fetch(day: date, rpc: Callable) -> tuple[set[str], dict[str, ClosingBar], d
                         inactive += 1
                         expected.discard(symbol)
                         continue
+                if day not in dates:
+                    rejected[symbol] = "missing_target"
+                    continue
                 j = dates.index(day)
                 if (sorted(set(dates)) == dates and len(node["Volume"]) == len(dates)
                         and float(node["Volume"][j]) == 0 and len(node["Amount"]) == len(dates)
@@ -146,9 +171,10 @@ def _fetch(day: date, rpc: Callable) -> tuple[set[str], dict[str, ClosingBar], d
                     expected.discard(symbol)
                     continue
                 bars[symbol] = parse_bar(node, code, names[code], day, listing=listing)
-            except (KeyError, TypeError, ValueError, IndexError, AttributeError, TimeoutError):
-                continue
-    return expected, bars, {"list_count": len(names), "zero_trade": zero, "inactive": inactive,
+            except (KeyError, TypeError, ValueError, IndexError, AttributeError, TimeoutError) as exc:
+                reason = str(exc)
+                rejected[symbol] = reason if reason in _BAR_ERRORS else "invalid_response"
+    return expected, bars, {"rejected": rejected, "list_count": len(names), "zero_trade": zero, "inactive": inactive,
                             "halted": len(names) - len(codes)}
 
 
@@ -222,11 +248,16 @@ def collect(day: date, *, rpc: Callable | None = None) -> dict:
                        for s, item in bars.items()])
     valid = _read_bars(day, bars)
     complete = expected == valid.keys()
+    rejected = counts.pop("rejected", {})
+    missing = sorted(expected - valid.keys())
+    reasons = {s: rejected.get(s, "readback_mismatch" if s in bars else "unknown") for s in missing}
     receipt = {"trade_date": day.isoformat(), "started_at": now.isoformat(), **counts,
                "expected_count": len(expected), "valid_count": len(valid),
                "universe": "tq_market5_active_sh_sz_bj", "caliber": "tq_front_traded_ohlcv",
                "universe_sha256": hashlib.sha256(",".join(sorted(expected)).encode()).hexdigest(),
-               "missing": sorted(expected - valid.keys())[:20],
+               "missing": missing[:20], "missing_count": len(missing),
+               "missing_reasons": dict(Counter(reasons.values())),
+               "missing_sample": {s: reasons[s] for s in missing[:20]},
                "status": "complete" if complete else "partial" if valid else "empty", "ok": False}
     if complete:
         receipt.update(_breadth(day, valid))

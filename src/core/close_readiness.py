@@ -109,10 +109,12 @@ def _locked(db: Connection, step: str, day: date, now: datetime) -> dict:
         elif last["status"] == "succeeded":
             if previous.get("digest") == current:
                 return {"ok": True, "status": "verified", "trade_date": day.isoformat()}
-            previous = {}  # 回执指向旧内容 → 必须重采，重采后指纹一致才算完成
+            attempt_no = int(previous.get("attempt", 0)) + 1
+            previous = {}  # 回执指向旧内容 → 新尝试留下诊断，不能复用成功序号
         elif int(previous.get("attempt", 0)) >= MAX_ATTEMPTS and age < 3600:
             return {"ok": False, "status": "exhausted"}
-        attempt_no = int(previous.get("attempt", 0) if last["status"] != "succeeded" else 0) + 1
+        if last["status"] != "succeeded":
+            attempt_no = int(previous.get("attempt", 0)) + 1
         key = prefix + str(attempt_no)
     meta: dict[str, Any] = {"started": now.isoformat(), "trade_date": day.isoformat(), "attempt": attempt_no}
     db.execute(text("""
@@ -128,7 +130,9 @@ def _locked(db: Connection, step: str, day: date, now: datetime) -> dict:
         ok = out.get("ok") is True and out.get("trade_date") == day.isoformat()
         meta["finished"] = now.isoformat()
         meta.update({k: out[k] for k in ("expected_count", "valid_count", "directional_count", "amount_count",
-                                         "breadth_count", "errors", "status") if k in out})
+                                         "breadth_count", "errors", "status", "missing_count",
+                                         "missing_reasons", "missing_sample", "zero_trade", "inactive",
+                                         "halted", "list_count") if k in out})
         if ok:
             # 采集后必须重算指纹: 存采集前的值会让下一次运行永远判"内容变了",
             # 于是每个交易日白跑一遍全市场采集(实测约 5.5k 标的)。
@@ -138,6 +142,7 @@ def _locked(db: Connection, step: str, day: date, now: datetime) -> dict:
         db.rollback()
         logger.error("收盘采集失败 date=%s step=%s type=%s", day, step, type(exc).__name__)
         ok = False
+        meta["failure_type"] = type(exc).__name__
     meta["fails"] = 0 if ok else int(previous.get("fails", 0)) + 1
     db.execute(text("""
         UPDATE app_jobs SET status=:status, progress=100, message=:msg, error=:error,
@@ -193,5 +198,9 @@ def run_due(now: datetime | None = None) -> dict:
             logger.error("收盘对账异常 step=%s type=%s", step, type(exc).__name__)
             result[step] = {"ok": False, "status": "unverified"}
         log = logger.info if result[step]["ok"] else logger.warning
-        log("收盘对账 date=%s step=%s receipt=%s", day, step, result[step])
+        receipt = result[step]
+        log("收盘对账 date=%s step=%s status=%s attempt=%s valid=%s expected=%s missing=%s reasons=%s type=%s",
+            day, step, receipt.get("status"), receipt.get("attempt"), receipt.get("valid_count"),
+            receipt.get("expected_count"), receipt.get("missing_count"), receipt.get("missing_reasons"),
+            receipt.get("failure_type"))
     return result

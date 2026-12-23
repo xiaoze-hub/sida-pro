@@ -35,16 +35,21 @@ DEFAULT_BATCH = 200
 INT32_SENTINEL = 2_147_483_000
 
 
-def _load_codes_and_names(l2) -> tuple[dict[str, str], dict[str, list[str]]]:
+def _load_codes_and_names(
+    l2, *, diagnostics: dict | None = None
+) -> tuple[dict[str, str], dict[str, list[str]]]:
     """拉全市场代码表 → (6位代码→名称映射, 市场→6位代码列表)。
 
     get_stock_cn_lists 返回 THS 代码(USZA002346), 剥前缀得 6 位代码。
+    诊断只保留异常类型：SDK 异常/日志可能携带账户信息，不返回原始文本。
     """
     name_map: dict[str, str] = {}
     by_market: dict[str, list[str]] = {}
     try:
         df = l2.get_stock_cn_lists()
         if df is None or len(df) == 0:
+            if diagnostics is not None:
+                diagnostics["code_list_error"] = "empty_code_list"
             return name_map, by_market
         for _, row in df.iterrows():
             raw = str(row.get("代码", ""))
@@ -54,9 +59,29 @@ def _load_codes_and_names(l2) -> tuple[dict[str, str], dict[str, list[str]]]:
             six = raw[4:]
             name_map[six] = str(row.get("名称", "") or "")
             by_market.setdefault(prefix, []).append(six)
+        if not name_map and diagnostics is not None:
+            diagnostics["code_list_error"] = "no_valid_codes"
     except Exception as e:  # noqa: BLE001
-        logger.warning("[暗盘TOP] 全市场代码表拉取失败: %s", e)
+        logger.warning("[暗盘TOP] 全市场代码表拉取失败: %s", type(e).__name__)
+        if diagnostics is not None:
+            diagnostics["code_list_error"] = type(e).__name__
     return name_map, by_market
+
+
+def coverage_status(result: dict) -> str:
+    """Apply publication gate; missing/partial scan is not a complete ranking."""
+    universe = int(result.get("universe") or 0)
+    computed = int(result.get("computed") or 0)
+    if universe <= 0:
+        return "universe_missing"
+    if computed <= 0:
+        return "computed_empty"
+    if result.get("empty_batches") or result.get("failed_batches"):
+        return "partial"
+    batches = result.get("batches")
+    if not isinstance(batches, int) or isinstance(batches, bool) or batches <= 0:
+        return "unverified"
+    return "complete"
 
 
 def scan_dark_fund_top(
@@ -95,7 +120,7 @@ def scan_dark_fund_top(
     uni = scan_dde_universe(markets=markets, batch_size=batch_size, l2=l2)
     rows = list(uni["rows"])
     rows.sort(key=lambda x: -x["main_net_wan"])
-    return {
+    result = {
         "generated_at": uni["generated_at"],
         "universe": uni["universe"],
         "computed": uni["computed"],
@@ -105,10 +130,13 @@ def scan_dark_fund_top(
         "empty_batches": uni.get("empty_batches"),
         "failed_batches": uni.get("failed_batches"),
         "last_error": uni.get("last_error") or None,
+        "code_list_error": uni.get("code_list_error") or None,
         # P1: 返回值带 caliber(B3/3.4), 下游不得据此做主力意图/方向性判定
         "caliber": "ths",
         "direction_semantics": DIRECTION_THS,
     }
+    result["coverage_status"] = coverage_status(result)
+    return result
 
 
 def scan_dde_universe(
@@ -142,7 +170,8 @@ def scan_dde_universe(
 
         l2 = THSDKL2()
 
-    name_map, by_market = _load_codes_and_names(l2)
+    diagnostics: dict[str, str] = {}
+    name_map, by_market = _load_codes_and_names(l2, diagnostics=diagnostics)
     universe = sum(len(v) for v in by_market.values())
 
     all_rows: list[dict] = []
@@ -197,6 +226,7 @@ def scan_dde_universe(
         "empty_batches": empty_batches,
         "failed_batches": failed_batches,
         "last_error": last_error,
+        "code_list_error": diagnostics.get("code_list_error"),
     }
 
 

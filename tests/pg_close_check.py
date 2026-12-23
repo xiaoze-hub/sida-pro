@@ -71,8 +71,11 @@ def check_market() -> None:
                         "VALUES ('600000','2026-12-10 00:00+08','CN','1d','tencent','qfq',10,10000)"))
     out = market.collect(DAY, rpc=partial)
     assert not out["ok"] and out["valid_count"] == 2 and out["expected_count"] == 3, out
+    assert out["missing_count"] == 1 and out["missing_reasons"] == {"missing_target": 1}, out
+    assert out["missing_sample"] == {"000001": "missing_target"}, out
     out = market.collect(DAY, rpc=bad)
     assert not out["ok"] and out.get("amount_count") == 1 and out["directional_count"] == 2, out
+    assert out["missing_count"] == 0 and out["missing_reasons"] == {}, out
     with engine.connect() as db:
         assert db.execute(text("SELECT up_amount,down_amount,up_amount_ratio FROM market_breadth_daily "
                                "WHERE trade_date='2026-12-11'")).one() == (None, None, None)

@@ -43,6 +43,29 @@ class _FakeDb:
         pass
 
 
+def test_invalidated_success_appends_diagnostic_attempt(monkeypatch) -> None:
+    from src.core import close_readiness as cr
+
+    class PreviousSuccess(_FakeDb):
+        def execute(self, sql, params=None):
+            if str(sql).startswith("SELECT id,status,message"):
+                return _Res([{"id": "close:market:2026-12-11:4", "status": "succeeded",
+                              "message": json.dumps({"attempt": 4, "digest": "old"}),
+                              "created_at": cr.db_now_naive()}])
+            return super().execute(sql, params)
+
+    db = PreviousSuccess()
+    monkeypatch.setattr(cr, "_digest", lambda *args: "changed")
+    gaps = {"missing_count": 1, "missing_reasons": {"missing_previous": 1},
+            "missing_sample": {"000001": "missing_previous"}, "zero_trade": 2, "inactive": 1, "halted": 0}
+    monkeypatch.setattr(cr, "_collect", lambda step, day: {
+        "ok": False, "status": "partial", "trade_date": day.isoformat(), **gaps})
+    result = cr._locked(db, "market", date(2026, 12, 11), cr.cn_now())
+    assert result["attempt"] == 5 and not result["ok"]
+    assert db.calls[-1][1]["id"] == "close:market:2026-12-11:5"
+    assert gaps.items() <= db.messages[-1].items()
+
+
 def test_receipt_stores_post_collect_digest(monkeypatch) -> None:
     from src.core import close_readiness as cr
 

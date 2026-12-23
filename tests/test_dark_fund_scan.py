@@ -47,6 +47,41 @@ class FakeL2:
         return pd.DataFrame(rows)
 
 
+def test_empty_code_table_is_unavailability_not_an_empty_ranking() -> None:
+    r = ds.scan_dark_fund_top(top_n=5, l2=FakeL2([]))
+    assert r["coverage_status"] == "universe_missing"
+    assert r["top"] == [] and r["caliber"] == "ths"
+
+
+def test_partial_and_complete_scan_coverage_are_distinct() -> None:
+    class PartialL2(FakeL2):
+        def __init__(self):
+            super().__init__([("USHA600000", "甲"), ("USHA600001", "乙"), ("USZA000001", "丙")])
+            self.n = 0
+
+        def get_dde_flow(self, codelist, market="USZA", detail=False):
+            self.n += 1
+            if codelist == "600001":
+                return pd.DataFrame()
+            return super().get_dde_flow(codelist, market, detail)
+
+    r = ds.scan_dark_fund_top(top_n=5, batch_size=1, l2=PartialL2())
+    assert r["computed"] == 2 and r["coverage_status"] == "partial"
+    full = ds.scan_dark_fund_top(top_n=5, l2=FakeL2([("USZA000001", "丙")]))
+    assert full["coverage_status"] == "complete"
+
+
+def test_code_list_exception_is_retained_without_raw_error_text() -> None:
+    class BrokenL2(FakeL2):
+        def get_stock_cn_lists(self):
+            raise RuntimeError("account=private-account password=secret")
+
+    r = ds.scan_dark_fund_top(top_n=5, l2=BrokenL2())
+    assert r["universe"] == 0 and r["coverage_status"] == "universe_missing"
+    assert r["code_list_error"] == "RuntimeError"
+    assert "private-account" not in str(r) and "secret" not in str(r)
+
+
 def test_empty_codes():
     l2 = FakeL2([])
     r = ds.scan_dark_fund_top(top_n=5, l2=l2)

@@ -153,26 +153,33 @@ def get_dark_fund_top(
 
     enforce_perm(user, PERM_VIEW_DARK, db)
     from src.core.hv_api_log import log_high_value_call
+    from src.core.market_scan_jobs import describe_dark_fund_snapshot
 
     log_high_value_call(db, user, "dark_fund")
-    row = (
+    rows = (
         db.query(DarkFundTopSnapshot)
         .filter(DarkFundTopSnapshot.stock_market == market)
         .order_by(DarkFundTopSnapshot.snapshot_date.desc(), DarkFundTopSnapshot.id.desc())
-        .first()
+        .limit(60)
+        .all()
     )
-    if not row:
+    if not rows:
         return {
             "available": False,
             "note": "暂无暗盘资金 TOP 快照(盘后 15:30 cron 落库, 或 POST /dark-fund-top/refresh 手动触发)",
         }
-    payload = row.payload if isinstance(row.payload, dict) else {}
+    described = [
+        describe_dark_fund_snapshot(row.payload if isinstance(row.payload, dict) else {}, row.snapshot_date,
+                                    row.stock_market, row.created_at.isoformat() if row.created_at else None)
+        for row in rows
+    ]
+    latest = described[0]
+    last_valid = next((item for item in described if item["available"]), None)
+    if latest["available"]:
+        return latest
     return {
-        "available": True,
-        "snapshot_date": row.snapshot_date,
-        "market": row.stock_market,
-        "updated_at": row.created_at.isoformat() if row.created_at else None,
-        **payload,
+        **latest,
+        "last_valid_snapshot_date": last_valid["snapshot_date"] if last_valid else None,
     }
 
 

@@ -261,8 +261,8 @@ def _iso(dt: datetime | None) -> str | None:
 # ─────────────────────────── 批次回执 ───────────────────────────
 
 
-def _batches(db: Any, spec: DatasetSpec, day: date) -> tuple[list[dict], list[dict]]:
-    """读取某交易日该步的 app_jobs 尝试记录 → (成功批次, 失败批次)。"""
+def _batches(db: Any, spec: DatasetSpec, day: date) -> tuple[list[dict], list[dict], list[dict]]:
+    """读取某交易日该步的 app_jobs 尝试记录 → (成功, 失败, 仍在验证)。"""
     prefix = f"close:{spec.job_step}:{day.isoformat()}:"
     rows = db.execute(
         text(
@@ -273,6 +273,7 @@ def _batches(db: Any, spec: DatasetSpec, day: date) -> tuple[list[dict], list[di
     ).mappings().all()
     ok: list[dict] = []
     failed: list[dict] = []
+    pending: list[dict] = []
     for row in rows:
         try:
             msg = json.loads(row["message"] or "{}")
@@ -291,7 +292,9 @@ def _batches(db: Any, spec: DatasetSpec, day: date) -> tuple[list[dict], list[di
             ok.append(item)
         elif row["status"] in ("failed", "cancelled"):
             failed.append(item)
-    return ok, failed
+        elif row["status"] == "running":
+            pending.append(item)
+    return ok, failed, pending
 
 
 def _attempt(batch: dict) -> int | None:
@@ -424,24 +427,58 @@ def _assess_receipt_dataset(
     db: Any, spec: DatasetSpec, *, as_of: datetime, target: date, purpose: str,
 ) -> FactReport:
     """日K / 宽度 / 期指：回执 + 独立重算 + 时间线，任一不符即 unknown。"""
-    batches, failures = _batches(db, spec, target)
+    batches, failures, pending = _batches(db, spec, target)
     if not batches:
-        if failures:
-            last = failures[0]
-            readiness = Readiness("unknown", "source_failed", _contract_purpose(purpose))
+        attempts = sorted(failures + pending, key=lambda b: (_attempt(b) or 0), reverse=True)
+        if attempts:
+            last = attempts[0]
+            running = last["status"] == "running"
+            readiness = Readiness("unknown", "recheck_pending" if running else "source_failed",
+                                  _contract_purpose(purpose))
             return _report(
-                spec, readiness, purpose=purpose, trade_date=target, disclosure="failed",
+                spec, readiness, purpose=purpose, trade_date=target,
+                disclosure="pending" if running else "failed",
                 failure={
                     "attempt": _attempt(last),
-                    "error": last["error"] or str(last["message"].get("status") or ""),
+                    "error": last["error"] or ("recheck_running" if running else "close_unverified"),
                     "finished_at": _iso(last["finished_at"]),
+                    "expected_count": _int(last["message"].get("expected_count")),
+                    "valid_count": _int(last["message"].get("valid_count")),
+                    "missing_reasons": last["message"].get("missing_reasons"),
+                    "missing_sample": last["message"].get("missing_sample"),
                 },
-                evidence={"batch_count": 0, "failed_attempts": len(failures)},
+                evidence={"batch_count": 0, "failed_attempts": len(failures),
+                          "pending_attempts": len(pending)},
             )
         readiness = Readiness("missing", "no_batch_receipt", _contract_purpose(purpose))
         return _report(spec, readiness, purpose=purpose, trade_date=target, disclosure="unknown")
 
     batches.sort(key=lambda b: (_attempt(b) or 0), reverse=True)
+    ok_attempt = _attempt(batches[0])
+    later_attempts = sorted(failures + pending, key=lambda b: (_attempt(b) or 0), reverse=True)
+    superseding = [b for b in later_attempts
+                   if (_attempt(b) or 0) > (ok_attempt or 0) or (batches[0]["finished_at"]
+                       and b["finished_at"] and b["finished_at"] > batches[0]["finished_at"])]
+    if superseding:
+        last = superseding[0]
+        expected = _int(last["message"].get("expected_count"))
+        valid = _int(last["message"].get("valid_count"))
+        failure = {
+            "attempt": _attempt(last),
+            "error": last["error"] or ("recheck_running" if last["status"] == "running" else "close_unverified"),
+            "finished_at": _iso(last["finished_at"]), "expected_count": expected, "valid_count": valid,
+            "missing_reasons": last["message"].get("missing_reasons"),
+            "missing_sample": last["message"].get("missing_sample"),
+        }
+        readiness = Readiness("unknown", "recheck_pending" if last["status"] == "running" else "source_failed",
+                              _contract_purpose(purpose))
+        evidence = {"batch_count": len(batches), "failed_attempts": len(failures),
+                    "last_success_date": batches[0]["message"].get("trade_date"),
+                    "last_success_finished_at": _iso(batches[0]["finished_at"]),
+                    "batch_expected": expected, "batch_valid": valid,
+                    "missing_count": expected - valid if expected is not None and valid is not None else None}
+        return _report(spec, readiness, purpose=purpose, trade_date=target, disclosure="failed",
+                       failure=failure, evidence=evidence)
     batch = batches[0]
     attempt = _attempt(batch)
     latest = attempt
