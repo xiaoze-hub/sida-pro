@@ -229,6 +229,63 @@ describe('后端 quality: 真实缺口与风险必须被接收并显示', () => 
   })
 })
 
+describe('质量与风险说明默认折叠: 首行保留可见诚实提示, 展开后风险语义不删', () => {
+  it('长质量说明/风险/交叉提示/写入窗口折叠, 摘要含日期/条数/定性, 内容原文可读', async () => {
+    archiveApi.dragonTiger.mockResolvedValue(dayOk([dt()]))
+    renderPage()
+
+    const note = await screen.findByTestId('lhb-quality-note')
+    expect(note.tagName).toBe('DETAILS')
+    expect((note as HTMLDetailsElement).open).toBe(false)
+    const summary = note.querySelector('summary') as HTMLElement
+    expect(summary.textContent).toContain('2026-11-06')
+    expect(summary.textContent).toContain('未经核对')
+    expect(summary.textContent).toContain('1 只 / 1 条原因行')
+    // 长说明留在详情正文(不占默认可见首行)
+    expect(summary.textContent).not.toContain('不声明完整')
+    expect(note.textContent).toContain('不声明完整')
+
+    // 风险/交叉提示/写入窗口同处折叠详情: 摘要提示风险条数, 原文完整保留
+    const risks = screen.getByTestId('lhb-quality-risks')
+    const riskDetails = risks.closest('details') as HTMLDetailsElement
+    expect(riskDetails).toBeTruthy()
+    expect(riskDetails.open).toBe(false)
+    expect((riskDetails.querySelector('summary') as HTMLElement).textContent).toContain('风险提示 2 条')
+    // 展开风险详情后原文仍在
+    fireEvent.click(riskDetails.querySelector('summary') as HTMLElement)
+    expect(riskDetails.open).toBe(true)
+    expect(risks.textContent).toContain('最早写入')
+    // 质量说明本身也默认收起、可展开
+    fireEvent.click(summary)
+    expect((note as HTMLDetailsElement).open).toBe(true)
+    expect(note.textContent).toContain('不声明完整')
+    const cross = screen.getByTestId('lhb-quality-crosscheck')
+    expect(cross.closest('details')).toBe(riskDetails)
+    expect(cross.textContent).toContain('不能据此判定任何一方完整')
+    const win = screen.getByTestId('lhb-quality-write-window')
+    expect(win.closest('details')).toBe(riskDetails)
+    expect(win.textContent).toContain('15:02')
+  })
+
+  it('无风险时不留空详情; 触达上限的截断提示仍在可见摘要中', async () => {
+    const rows = Array.from({ length: 2000 }, (_, i) => dt({ symbol: String(600000 + i) }))
+    archiveApi.dragonTiger.mockResolvedValue(
+      dayOk(rows, quality({
+        warnings: [], early_freeze_note: '', cross_check: null,
+        first_write_at: '', last_write_at: '', publish_ready_after: '',
+      })),
+    )
+    renderPage()
+
+    const note = await screen.findByTestId('lhb-quality-note')
+    expect(note.tagName).toBe('DETAILS')
+    const summary = note.querySelector('summary') as HTMLElement
+    expect(summary.textContent).toContain('已触达上限')
+    expect(screen.queryByTestId('lhb-quality-risks')).toBeNull()
+    expect(screen.queryByTestId('lhb-quality-crosscheck')).toBeNull()
+  })
+})
+
 describe('席位条数: 同营业部多原因多行不得说成独立席位', () => {
   it('2 行同营业部 → 「2 条记录 / 1 家营业部」并说明不等于独立席位', async () => {
     archiveApi.dragonTiger.mockResolvedValue(dayOk([dt()]))

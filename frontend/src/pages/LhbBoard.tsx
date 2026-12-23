@@ -382,7 +382,7 @@ export default function LhbBoardPage() {
         条数、是否可能被截断、后端定性(缺口/风险)三件事必须能被读到。没有 quality 就写"未知"。
       */}
       {coverage && (
-        <p
+        <details
           data-testid="lhb-quality-note"
           className={cn(
             'rounded-lg px-2.5 py-2 text-xs',
@@ -391,33 +391,52 @@ export default function LhbBoardPage() {
               : 'bg-role-opp/10 text-role-opp',
           )}
         >
-          {coverage.text}
-        </p>
+          {/* 默认只留一行可见诚实提示: 数据日期/定性/条数/截断风险, 长质量说明在详情内 */}
+          <summary className="cursor-pointer">
+            质量说明 · {formatTradeDate(dataDate)} · {quality.label}
+            {dayStatus === 'ready' && ` · 上榜 ${safeInt(groups.length)} 只 / ${safeInt(day?.items.length)} 条原因行`}
+            {coverage.truncated && ' · 已触达上限，可能被截断'}
+          </summary>
+          <p className="mt-1 whitespace-pre-line">{coverage.text}</p>
+        </details>
       )}
 
-      {/* 后端给的风险提示(早写风险等): 逐条展示, 不合并成一句含糊的"可能有问题" */}
-      {quality.risks.length > 0 && (
-        <ul data-testid="lhb-quality-risks" className="space-y-1 rounded-lg bg-muted px-2.5 py-2 text-xs text-muted-foreground">
-          {quality.risks.map((risk) => (
-            <li key={risk}>风险提示：{risk}</li>
-          ))}
-        </ul>
-      )}
+      {(quality.risks.length > 0 || quality.crossCheck || quality.writeWindow) && (
+        <details
+          data-testid="lhb-quality-details"
+          className="rounded-lg bg-muted px-2.5 py-2 text-xs text-muted-foreground"
+        >
+          <summary className="cursor-pointer">
+            口径与风险详情
+            {quality.risks.length > 0 && ` · 风险提示 ${quality.risks.length} 条`}
+          </summary>
+          <div className="mt-1 space-y-1">
+            {/* 后端给的风险提示(早写风险等): 逐条展示, 不合并成一句含糊的"可能有问题" */}
+            {quality.risks.length > 0 && (
+              <ul data-testid="lhb-quality-risks" className="space-y-1">
+                {quality.risks.map((risk) => (
+                  <li key={risk}>风险提示：{risk}</li>
+                ))}
+              </ul>
+            )}
 
-      {/*
-        交叉提示只说明两张表对不上, 不据此判定任何一方完整 —— 后端 note 原话已经写明,
-        这里原样转述, 不改写成"发现问题/数据缺失"。
-      */}
-      {quality.crossCheck && (
-        <p data-testid="lhb-quality-crosscheck" className="rounded-lg bg-s2 px-2.5 py-2 text-xs text-muted-foreground">
-          {quality.crossCheck}
-        </p>
-      )}
+            {/*
+              交叉提示只说明两张表对不上, 不据此判定任何一方完整 —— 后端 note 原话已经写明,
+              这里原样转述, 不改写成"发现问题/数据缺失"。
+            */}
+            {quality.crossCheck && (
+              <p data-testid="lhb-quality-crosscheck" className="rounded bg-s2 px-2.5 py-2">
+                {quality.crossCheck}
+              </p>
+            )}
 
-      {quality.writeWindow && (
-        <p data-testid="lhb-quality-write-window" className="rounded-lg bg-s2 px-2.5 py-2 text-xs text-muted-foreground">
-          {quality.writeWindow}
-        </p>
+            {quality.writeWindow && (
+              <p data-testid="lhb-quality-write-window" className="rounded bg-s2 px-2.5 py-2">
+                {quality.writeWindow}
+              </p>
+            )}
+          </div>
+        </details>
       )}
 
       <div className="grid gap-3 lg:grid-cols-[minmax(0,1.15fr)_minmax(0,0.85fr)]">

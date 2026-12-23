@@ -867,3 +867,43 @@ describe('StockWorkbench 三带骨架', () => {
     expect(screen.getByTestId('kline').getAttribute('data-support-pressure') ?? '').toBe('')
   })
 })
+
+describe('首屏密度: 说明折叠不挤出主图, 风险/准入状态不藏进折叠', () => {
+  it('归档声明折叠为默认收起详情; 主图区上移且不落在折叠内; 准入失败仍可见', async () => {
+    const archiveAt = encodeURIComponent('2026-12-22T06:00:00.000Z')
+    renderAt(`/stocks/002636?archiveAt=${archiveAt}`)
+
+    const kline = await screen.findByTestId('kline')
+    const arena = screen.getByTestId('workbench-chart-arena')
+    expect(arena.contains(kline)).toBe(true)
+    // 主图区不再被卡片/说明包裹, 顶部只留一条 hairline; 起点间距收紧(原 pt-2)
+    expect(arena.className).toContain('border-t border-border')
+    expect(arena.className).toContain('pt-1')
+    expect(arena.closest('details')).toBeNull()
+
+    // 归档时点声明改为默认收起的 details: 摘要一行, 原文保留
+    const archiveNote = screen.getByTestId('workbench-archive-note') as HTMLDetailsElement
+    expect(archiveNote.tagName).toBe('DETAILS')
+    expect(archiveNote.open).toBe(false)
+    expect((archiveNote.querySelector('summary') as HTMLElement).textContent).toContain('历史研究时点')
+    expect(archiveNote.textContent).toContain('本页显示当前行情与成分信息')
+    // 展开可见原文(默认收起不占主图上方高度)
+    fireEvent.click(archiveNote.querySelector('summary') as HTMLElement)
+    expect(archiveNote.open).toBe(true)
+    // 折叠在前(不占正文高度), 主图仍在其后
+    expect(archiveNote.compareDocumentPosition(arena) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+
+    // 市场级校验(准入/错误)是风险状态: 必须可见且不在任何折叠内
+    const readiness = screen.getByText(/数据就绪状态读取失败/).closest('div') as HTMLElement
+    expect(readiness.closest('details')).toBeNull()
+    expect(readiness.compareDocumentPosition(arena) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    // 主图前的其它 details(如有)只允许默认收起
+    const before = Array.from(document.querySelectorAll('details')).filter(
+      (d) => d !== archiveNote && d.contains(arena) === false &&
+        (d.compareDocumentPosition(arena) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0,
+    )
+    for (const d of before) expect((d as HTMLDetailsElement).open).toBe(false)
+    // 页面顶部容器间距收紧(space-y-2 → space-y-1)
+    expect(screen.getByTestId('workbench-top-stack').className).toContain('space-y-1')
+  })
+})

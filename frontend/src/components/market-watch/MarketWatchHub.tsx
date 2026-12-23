@@ -213,27 +213,35 @@ export default function MarketWatchHub({ myPerms, initialView }: MarketWatchHubP
         </Link>
       </div>
 
-      {/* 两视图来源/口径边界: 常驻同屏, 明确本工作区不合并、不换算、不为单只 ETF 背书 */}
-      <div className="mb-3 rounded-lg bg-s2 px-3 py-2 text-[12px]" data-testid="market-watch-caliber-bar">
-        <div className="text-muted-foreground">
-          口径边界: 两个视图各自独立取数、各自口径; 本工作区不做合并、换算或互相补数。
+      {/* 口径详情: 默认收起为一行摘要, 展开后保留两视图来源/口径边界(不合并、不换算、不为单只 ETF 背书) */}
+      <details
+        className="mb-3 rounded-lg bg-s2 px-3 py-2 text-[12px] text-muted-foreground"
+        data-testid="market-watch-caliber-bar"
+      >
+        <summary className="cursor-pointer">
+          口径详情 · 两个视图各自取数，不做合并、换算或互相补数
+        </summary>
+        <div className="mt-1">
+          <div className="text-muted-foreground">
+            口径边界: 两个视图各自独立取数、各自口径; 本工作区不做合并、换算或互相补数。
+          </div>
+          <div className="mt-1 flex flex-col gap-1">
+            {visible.map((v) => (
+              <div
+                key={v.key}
+                data-testid={`market-watch-caliber-${v.key}`}
+                className={`flex flex-wrap items-baseline gap-x-2 gap-y-0.5 ${
+                  v.key === active.key ? 'text-foreground' : 'text-muted-foreground'
+                }`}
+              >
+                <span className="font-medium">{v.label}</span>
+                <span className="font-mono text-[12px]">{v.source}</span>
+                <span className="w-full whitespace-pre-line leading-relaxed">{v.caliber}</span>
+              </div>
+            ))}
+          </div>
         </div>
-        <div className="mt-1 flex flex-col gap-1">
-          {visible.map((v) => (
-            <div
-              key={v.key}
-              data-testid={`market-watch-caliber-${v.key}`}
-              className={`flex flex-wrap items-baseline gap-x-2 gap-y-0.5 ${
-                v.key === active.key ? 'text-foreground' : 'text-muted-foreground'
-              }`}
-            >
-              <span className="font-medium">{v.label}</span>
-              <span className="font-mono text-[12px]">{v.source}</span>
-              <span className="w-full whitespace-pre-line leading-relaxed">{v.caliber}</span>
-            </div>
-          ))}
-        </div>
-      </div>
+      </details>
 
       <div
         role="tabpanel"

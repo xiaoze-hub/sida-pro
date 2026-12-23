@@ -87,6 +87,33 @@ const fmtSignedPct = (v: number | null | undefined) => safePercent(v, 2, true)
 const fmtDate = (d: string | null | undefined) =>
   d && d.length >= 10 ? d.slice(0, 10).replace(/-/g, '/') : '--'
 
+/** 数据日期统一 YYYY-MM-DD(接口给什么显示什么; 缺则 null, 不拿浏览器时间补) */
+const isoDay = (d: string | null | undefined): string | null => {
+  const s = typeof d === 'string' ? d.slice(0, 10) : ''
+  return /^\d{4}-\d{2}-\d{2}$/.test(s) ? s : null
+}
+
+/** 当前北京时间日期(en-CA = YYYY-MM-DD), 只用于「是否非当日」判断, 不用于补数据日期 */
+const todayCst = (): string =>
+  new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Shanghai',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(new Date())
+
+type FgDateState = { text: string; label: string | null }
+
+/** 指数读数的数据日期状态: 缺日期如实说未返回, 非当日标历史(不改数、不外推) */
+function fgDateState(it: Pick<FgItem, 'as_of' | 'stale'>, today: string): FgDateState {
+  const d = isoDay(it.as_of)
+  if (!d) {
+    return { text: '未返回日期', label: it.stale ? '数据滞后' : null }
+  }
+  if (d < today) return { text: `截至 ${d}`, label: '历史（非当日）' }
+  return { text: `截至 ${d}`, label: it.stale ? '数据滞后' : null }
+}
+
 /** 坐标保留 2 位（不用 toFixed：UI 门禁 R6 要求数字格式化统一走 @/lib/format）。 */
 const round2 = (n: number) => String(Math.round(n * 100) / 100)
 
@@ -236,12 +263,14 @@ function FgSpark({
   label,
   value,
   regime,
+  dateNote,
   showAxis,
 }: {
   series: SeriesPoint[]
   label: string
   value: number | null
   regime: string | null
+  dateNote?: string
   showAxis?: boolean
 }) {
   const H = 34
@@ -252,7 +281,10 @@ function FgSpark({
   const lastIdx = series.reduce((acc, p, i) => (p.value !== null ? i : acc), -1)
   return (
     <div className="flex items-center gap-3 border-b border-border py-1.5 last:border-b-0">
-      <span className="w-[72px] shrink-0 text-[14px]">{label}</span>
+      <span className="flex w-[104px] shrink-0 flex-col text-[14px] leading-tight">
+        <span>{label}</span>
+        {dateNote ? <span className="text-xs font-normal text-muted-foreground">{dateNote}</span> : null}
+      </span>
       <span className="w-6 shrink-0 text-right font-mono text-xs tabular-nums text-muted-foreground">
         {showAxis ? '100' : ''}
       </span>
@@ -391,6 +423,12 @@ export default function MarketFearGreedPage() {
 
   const item = useMemo(() => latest?.items.find((i) => i.symbol === selected) ?? null, [latest, selected])
   const series = seriesMap[selected]?.items ?? []
+  const today = todayCst()
+  const selectedDate = item ? fgDateState(item, today) : null
+  const itemDateNote = (it: FgItem) => {
+    const ds = fgDateState(it, today)
+    return ds.label === '历史（非当日）' ? `${ds.text} · 历史` : ds.text
+  }
 
   return (
     <div className="page-container space-y-4">
@@ -432,6 +470,7 @@ export default function MarketFearGreedPage() {
         <div className="grid grid-cols-2 md:grid-cols-4 md:divide-x divide-border">
           {(latest?.items ?? []).map((it) => {
             const active = it.symbol === selected
+            const ds = fgDateState(it, today)
             return (
               <button
                 key={it.symbol}
@@ -443,10 +482,17 @@ export default function MarketFearGreedPage() {
                   active ? 'bg-s3' : 'hover:bg-s2',
                 )}
               >
-                <span className="text-xs text-muted-foreground">
-                  {it.short}
-                  {it.as_of ? <span className="ml-1">·{fmtDate(it.as_of).slice(5)}</span> : null}
+                <span className="text-xs text-muted-foreground" data-testid={`fg-item-date-${it.symbol}`}>
+                  <span>{it.short}</span> · {ds.text}
                 </span>
+                {ds.label ? (
+                  <span
+                    className="text-xs text-amber-600 dark:text-amber-500"
+                    data-testid={`fg-item-state-${it.symbol}`}
+                  >
+                    {ds.label}
+                  </span>
+                ) : null}
                 <span className="font-mono text-[20px] leading-tight tabular-nums">{fmt1(it.value)}</span>
                 <span className="text-xs text-muted-foreground">{it.regime ?? '无数据'}</span>
                 <span className="font-mono text-xs tabular-nums text-muted-foreground">
@@ -555,6 +601,18 @@ export default function MarketFearGreedPage() {
           <h2 className="text-[16px]">
             {item?.short ?? '--'} · 收盘与恐贪
             <span className="ml-2 text-xs font-normal text-muted-foreground">近 {SERIES_DAYS} 个交易日</span>
+            {selectedDate ? (
+              <span
+                className={cn(
+                  'ml-2 text-xs font-normal',
+                  selectedDate.label ? 'text-amber-600 dark:text-amber-500' : 'text-muted-foreground',
+                )}
+                data-testid="fg-chart-date"
+              >
+                {selectedDate.text}
+                {selectedDate.label ? ` · ${selectedDate.label}` : ''}
+              </span>
+            ) : null}
           </h2>
           {item?.reason ? <p className="text-[14px] text-muted-foreground">{item.reason}</p> : null}
           <CloseAndFgChart series={series} />
@@ -594,6 +652,7 @@ export default function MarketFearGreedPage() {
             label={it.short}
             value={it.value}
             regime={it.regime}
+            dateNote={itemDateNote(it)}
             showAxis={i === 0}
           />
         ))}

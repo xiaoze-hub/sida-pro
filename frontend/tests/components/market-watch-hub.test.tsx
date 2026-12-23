@@ -261,6 +261,33 @@ describe('MarketWatchHub 大盘观察工作区', () => {
     expect(screen.queryByText('盘中分钟观测')).toBeNull()
   })
 
+  it('口径边界折叠为默认收起的口径详情: 首屏仅一行摘要, 展开后原文与风险边界不丢', async () => {
+    renderHub()
+    await screen.findByText('盘面指数')
+
+    const bar = screen.getByTestId('market-watch-caliber-bar')
+    expect(bar.tagName).toBe('DETAILS')
+    expect((bar as HTMLDetailsElement).open).toBe(false)
+    const summary = bar.querySelector('summary') as HTMLElement
+    expect(summary).toBeTruthy()
+    expect(summary.textContent).toContain('口径详情')
+    expect(summary.textContent).toContain('不做合并、换算或互相补数')
+    // 摘要只占一行口径边界: API 路径/表名/长口径说明不得留在默认可见行里
+    expect(summary.textContent).not.toContain('tdx_index_agg')
+    expect(summary.textContent).not.toContain('SC8')
+    // 展开后内容保持原样(逐视图来源 + 口径边界 + 不合并/不换算/不背书)
+    fireEvent.click(summary)
+    expect((bar as HTMLDetailsElement).open).toBe(true)
+    const inner = bar.textContent ?? ''
+    expect(inner).toContain('tdx_index_agg')
+    expect(inner).toContain('不提供单只净申购')
+    expect(inner).toContain('不可换算')
+    expect(inner).toContain('不做合并、换算或互相补数')
+    // 详情在视图面板之前(默认收起不把首个读数挤出首屏)
+    const panel = screen.getByTestId('market-watch-view-panel')
+    expect(bar.compareDocumentPosition(panel) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+  })
+
   it('「单独打开」指向当前视图的原路由, 老页面 /indexes、/etf-watch 不被破坏', async () => {
     renderHub()
     await screen.findByText('盘面指数')

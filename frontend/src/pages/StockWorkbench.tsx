@@ -654,12 +654,20 @@ export default function StockWorkbench() {
   if (!symbol) return <div className="p-4 text-[12px] text-muted-foreground">缺少代码</div>
 
   return (
-    <div className="page-container min-w-0 space-y-2">
+    <div className="page-container min-w-0 space-y-1" data-testid="workbench-top-stack">
       {/* 带1: 顶部信息带(吸顶, 三类型共享)。**不挂 key** —— 刷新时它自己只重取自身行情(tick), 不重挂载 */}
-      {Number.isFinite(archiveAt) && <p className="my-2 text-[12px] text-muted-foreground">
-        历史研究时点 {new Date(archiveAt).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false })}（北京时间）。
-        本页显示当前行情与成分信息。
-      </p>}
+      {Number.isFinite(archiveAt) && (
+        /* 历史时点声明默认折叠为一行摘要, 不占主图上方高度; 原文保留可展开 */
+        <details className="my-1 text-[12px] text-muted-foreground" data-testid="workbench-archive-note">
+          <summary className="cursor-pointer py-0.5">
+            历史研究时点 {new Date(archiveAt).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false })}（北京时间）
+          </summary>
+          <p className="mt-1">
+            历史研究时点 {new Date(archiveAt).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false })}（北京时间）。
+            本页显示当前行情与成分信息。
+          </p>
+        </details>
+      )}
       <HeaderBand
         symbol={symbol}
         market={MARKET}
@@ -674,8 +682,8 @@ export default function StockWorkbench() {
         symbolPicker={<QuoteSymbolPicker symbol={symbol} market={MARKET} type={type} defaultIndex={sp.get('default') === '1'} compact />}
       />
 
-      {/* 行情事实快照就绪（2026-12-12 P0b）：交易日/覆盖/可见时间/决策准入，一行 hairline */}
-      <MarketFactReadinessStrip className="mt-2" compact />
+      {/* 行情事实快照就绪（2026-12-12 P0b）：交易日/覆盖/可见时间/决策准入，一行 hairline；属准入状态不折叠 */}
+      <MarketFactReadinessStrip className="mt-1" compact />
 
       {/* 市场退潮/冰点期冷静期警示条 (个股视图专属) */}
       {type === 'stock' ? <DisciplineCoolDownBanner /> : null}
@@ -707,7 +715,7 @@ export default function StockWorkbench() {
         /* 个股分支**保留** `key={refreshKey}`: `KlineChart`/`QuickRail`/六个标签都没有
            `refreshToken` 这类入参(各自"挂载即取数"), 重挂载是它们唯一的整棵重取数手段;
            给它们逐个加 token 属跨组件改造, 不在本批范围(见 tranche-4 报告 concern)。 */
-        <div key={refreshKey} className="space-y-3">
+        <div key={refreshKey} className="space-y-2">
           {/* ── 【舱 2：主力博弈主战场 Kline Arena】 ────────────────────────
               W1(2026-10-23 走查 P0): K 线**不许卡片包裹**。原先 `section`(圆角+边框+`bg-card`
               +`shadow-sm`+`p-2.5`) 与内层 `div`(边框+`bg-background`+`p-2`)**双层**包着图表,
@@ -716,7 +724,11 @@ export default function StockWorkbench() {
               不占横向宽度、不加卡片底与阴影; `shadow-float` 全站仅限框选即问浮条)。
               内层保留 `min-w-0 flex-1`(承重: 没有 `min-w-0`, 图表 canvas 会撑破与右栏并排的 flex 行),
               但去掉边框/底色/内边距 ⇒ 图表直接占满列宽。右栏挤压逻辑(`w-[320px]`/`w-12` + `gap-3`)不变。 */}
-          <section className="border-t border-border pt-2" aria-label="行情主图">
+          <section
+            className="border-t border-border pt-1"
+            aria-label="行情主图"
+            data-testid="workbench-chart-arena"
+          >
             {/* 服务端标注状态带(2026-10-28; 2026-10-29 加撤销): 图上每条价位线都要能说清
                 "哪来的、能不能撤"。撤销必须用户二次确认（组件内展开确认条），
                 真正的删行与读回由 `revokeAnnotation` 负责 —— 这里只交标注 id。

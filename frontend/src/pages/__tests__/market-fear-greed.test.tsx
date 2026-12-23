@@ -112,4 +112,72 @@ describe('MarketFearGreed 分指数恐贪页', () => {
     await mount()
     await waitFor(() => expect(screen.getByText(latest.caliber)).toBeTruthy())
   })
+
+  it('每个指数读数可见数据日期: 当日不标历史, 非当日标历史, 缺日期如实说未返回日期', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date('2026-12-23T10:00:00+08:00'))
+    const item = (over: Record<string, unknown>) => ({
+      symbol: '000001', name: '上证指数', short: '上证', as_of: null, lag_days: null, stale: false,
+      close: 3600, chg_pct: 0.5, value: 55, regime: '中性', components: {}, bars: 250, reason: null,
+      ...over,
+    })
+    const items = [
+      item({ symbol: '000001', short: '上证', as_of: '2026-12-23' }),
+      item({ symbol: '000300', short: '沪深300', as_of: '2026-12-04', value: 40 }),
+      item({ symbol: '000688', short: '科创50', as_of: null, value: null, regime: null, reason: '无日K' }),
+    ]
+    api.fetchAPI.mockImplementation(async (url: string) => {
+      if (url.startsWith('/market/fear-greed/latest')) return { ...latest, as_of: '2026-12-23', items }
+      if (url.startsWith('/market/fear-greed/series')) {
+        const symbol = new URL(`http://x${url}`).searchParams.get('symbol') || ''
+        return { symbol, name: symbol, count: 1, items: [{ trade_date: '2026-12-23', value: 50, regime: '中性', close: 3600 }] }
+      }
+      if (url.startsWith('/market/fear-greed/components')) {
+        return { symbol: '000001', name: '上证指数', available: true, reason: null, latest: null, prev: null, dims: [] }
+      }
+      return {}
+    })
+    try {
+      await mount()
+      await waitFor(() => expect(screen.getByTestId('fg-item-date-000001').textContent).toContain('截至 2026-12-23'))
+      expect(screen.getByTestId('fg-item-date-000001').textContent).toContain('上证')
+      expect(screen.queryByTestId('fg-item-state-000001')).toBeNull()
+      expect(screen.getByTestId('fg-item-date-000300').textContent).toContain('截至 2026-12-04')
+      expect(screen.getByTestId('fg-item-state-000300').textContent).toContain('历史')
+      expect(screen.getByTestId('fg-item-date-000688').textContent).toContain('未返回日期')
+      // 主图标题也跟随当前选中指数的数据日期与过期状态
+      expect(screen.getByTestId('fg-chart-date').textContent).toContain('截至 2026-12-23')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('选中非当日的指数时主图标题标历史提示, 不外推成当日', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date('2026-12-23T10:00:00+08:00'))
+    api.fetchAPI.mockImplementation(async (url: string) => {
+      if (url.startsWith('/market/fear-greed/latest')) {
+        return {
+          ...latest,
+          as_of: '2026-12-04',
+          items: [{ ...latest.items[0], as_of: '2026-12-04' }],
+        }
+      }
+      if (url.startsWith('/market/fear-greed/series')) {
+        return { symbol: '000001', name: '上证指数', count: 1, items: [] }
+      }
+      if (url.startsWith('/market/fear-greed/components')) {
+        return { symbol: '000001', name: '上证指数', available: true, reason: null, latest: null, prev: null, dims: [] }
+      }
+      return {}
+    })
+    try {
+      await mount()
+      await waitFor(() => expect(screen.getByTestId('fg-chart-date').textContent).toContain('截至 2026-12-04'))
+      expect(screen.getByTestId('fg-chart-date').textContent).toContain('历史')
+      expect(screen.getByTestId('fg-item-state-000001').textContent).toContain('历史')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })
