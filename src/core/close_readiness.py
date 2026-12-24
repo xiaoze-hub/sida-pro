@@ -43,8 +43,11 @@ def _digest(db: Connection, step: str, day: date) -> str:
         """), _bounds(day))
         for row in rows:
             digest.update(repr(tuple(row)).encode())
-        result = db.execute(text("SELECT * FROM market_breadth_daily WHERE trade_date=:day"),
-                            {"day": day.isoformat()})
+        # 补齐前序缺日后，本日 ADL/分位等派生值也需重算，不能沿用旧成功。
+        from src.collectors.market_breadth_series import DEFAULT_DAYS
+        result = db.execute(text("SELECT * FROM market_breadth_daily WHERE trade_date<=:day "
+                                 "ORDER BY trade_date DESC LIMIT :limit"),
+                            {"day": day.isoformat(), "limit": DEFAULT_DAYS + 1})
     else:
         result = db.execute(text("SELECT * FROM index_futures_daily WHERE trade_date=:day ORDER BY product"),
                             {"day": day})
@@ -84,7 +87,8 @@ def _collect(step: str, day: date) -> dict:
     out = collect(day)
     _save_receipt(out)
     if out["status"] == "complete":
-        refresh_factors({"coverage_receipt": out})
+        result = refresh_factors({"coverage_receipt": out})
+        out["factor_refresh"] = result["factor_refresh"]
     return out
 
 
@@ -128,11 +132,12 @@ def _locked(db: Connection, step: str, day: date, now: datetime) -> dict:
     try:
         out = _collect(step, day)
         ok = out.get("ok") is True and out.get("trade_date") == day.isoformat()
-        meta["finished"] = now.isoformat()
+        meta["finished"] = cn_now().isoformat()
         meta.update({k: out[k] for k in ("expected_count", "valid_count", "directional_count", "amount_count",
                                          "breadth_count", "errors", "status", "missing_count",
                                          "missing_reasons", "missing_sample", "zero_trade", "inactive",
-                                         "halted", "list_count") if k in out})
+                                         "halted", "list_count", "amount_missing_count", "amount_missing_sample",
+                                         "breadth_status", "exceptions", "factor_refresh", "universe_sha256") if k in out})
         if ok:
             # 采集后必须重算指纹: 存采集前的值会让下一次运行永远判"内容变了",
             # 于是每个交易日白跑一遍全市场采集(实测约 5.5k 标的)。
