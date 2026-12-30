@@ -57,6 +57,16 @@ _DAILY_ROWS = {
 _DAILY_VOLUME_SHARES = 178_441_360     # 股
 
 
+@pytest.fixture(autouse=True)
+def _isolated_snapshot_liveness(monkeypatch):
+    """快照活性门禁跨用例累积、并按真实墙钟判连续竞价；静态样本在盘中或污染后会误判陈旧。
+    本文件只锁单位契约，固定为非交易时段并清空进程级观测。"""
+    tqmod._reset_liveness()
+    monkeypatch.setattr(tqmod, "cn_session_state", lambda moment: ("test:closed", False))
+    yield
+    tqmod._reset_liveness()
+
+
 def _patch_rpc(monkeypatch, handler):
     """把 tqmod._rpc 换成纯函数 handler(method, params) → 响应。"""
     def fake_rpc(method, params, timeout=None, **kw):  # noqa: ARG001
