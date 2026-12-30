@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import math
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
 from time import monotonic
 from typing import Callable
 
@@ -93,6 +93,76 @@ def checked_amount(front: dict, raw: dict, code: str, day: date, blocks: Callabl
     return None
 
 
+def _ref_from_rows(rows: list, day: date, prior: date, close: float) -> float | None:
+    """前复权序列目标日须仍为原始成交价（无后续复权），前一根日期与停牌缺口一致。"""
+    try:
+        pairs = [(date.fromisoformat(str(r[0])), float(r[2])) for r in rows]
+        if len(pairs) < 2 or pairs[-1][0] != day or pairs[-2][0] != prior:
+            return None
+        if any(b[0] <= a[0] for a, b in zip(pairs, pairs[1:])):
+            return None
+        if abs(pairs[-1][1] - close) > 0.0051:
+            return None
+        value = pairs[-2][1]
+        return round(value, 2) if math.isfinite(value) and 0 < value < 100000 else None
+    except (TypeError, ValueError, IndexError):
+        return None
+
+
+def tx_ex_ref(code: str, day: date, prior: date, close: float) -> float | None:
+    """腾讯前复权日线：前一根收盘即除权参考价（目标日仍为原始成交价）。"""
+    try:
+        prefix = {"SH": "sh", "SZ": "sz"}.get(code[-2:])
+        if prefix is None:
+            return None
+        sym = prefix + code[:6]
+        payload = _get_json("https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get", {
+            "param": f"{sym},day,{(day - timedelta(days=20)).isoformat()},{day.isoformat()},40,qfq"})
+        node = (payload.get("data") or {}).get(sym) or {}
+        return _ref_from_rows(node.get("qfqday") or [], day, prior, close)
+    except (requests.RequestException, AttributeError, TypeError, ValueError):
+        return None
+
+
+def sohu_ex_ref(code: str, day: date, prior: date, close: float) -> float | None:
+    """搜狐日线：用当日涨跌额与涨跌幅两种口径反推除权参考价，并核对为前一交易日。"""
+    try:
+        if code[-2:] not in ("SH", "SZ"):
+            return None
+        payload = _get_json("https://q.stock.sohu.com/hisHq", {
+            "code": "cn_" + code[:6], "start": (day - timedelta(days=20)).strftime("%Y%m%d"),
+            "end": day.strftime("%Y%m%d"), "stat": "1", "order": "D", "period": "d", "rt": "json"})
+        block = payload[0]
+        if block.get("status") != 0:
+            return None
+        rows = sorted((str(r[0]), r) for r in block.get("hq") or [] if isinstance(r, list) and len(r) >= 5)
+        dates = [d for d, _ in rows]
+        if day.isoformat() not in dates or dates.index(day.isoformat()) == 0:
+            return None
+        k = dates.index(day.isoformat())
+        if dates[k - 1] != prior.isoformat():
+            return None
+        r = rows[k][1]
+        c, change = float(r[2]), float(r[3])
+        pct = float(str(r[4]).rstrip("%")) / 100
+        if abs(c - close) > 0.0051 or pct <= -1:
+            return None
+        by_change = round(c - change, 2)
+        by_pct = round(c / (1 + pct), 2)
+        if by_change <= 0 or abs(by_change - by_pct) > 0.011:
+            return None
+        return round((by_change + by_pct) / 2, 2)
+    except (requests.RequestException, AttributeError, TypeError, ValueError, IndexError):
+        return None
+
+
+def _get_json(url: str, params: dict | None, timeout: float = 6) -> object:
+    response = requests.get(url, params=params, headers={"User-Agent": "Mozilla/5.0"},
+                            timeout=timeout, allow_redirects=False)
+    response.raise_for_status()
+    return response.json()
+
+
 class Evidence:
     """只在异常时访问；缓存及预算限于本轮。"""
     def __init__(self, rpc: Callable, day: date, deadline: float, count: int):
@@ -103,6 +173,7 @@ class Evidence:
         self.calls = 0
         self.halts: dict[date, list[dict]] = {}
         self.audit: dict[str, list[str]] = {}
+        self.refs: dict[tuple[str, date], float | None] = {}
 
     def allow(self) -> bool:
         self.calls += 1
@@ -116,6 +187,26 @@ class Evidence:
             self.halts[last] = report("RPT_CUSTOM_SUSPEND_DATA_INTERFACE",
                                       f"(DATETIME='{last}')(MARKET=\"全部\")") if self.allow() else []
         return full_halt(self.halts[last], code, first, last, resume=resume)
+
+    def ex_rights(self, code: str, day: date, prior: date, previous: float, close: float) -> float | None:
+        """除权除息参考价：腾讯前复权前收与搜狐涨跌额反推同时一致才采用；未调整或不等则不采用。"""
+        key = (code, day)
+        if key in self.refs:
+            return self.refs[key]
+        self.refs[key] = None
+        if not self.allow():
+            return None
+        tx = tx_ex_ref(code, day, prior, close)
+        if tx is None or not self.allow():
+            return None
+        sh = sohu_ex_ref(code, day, prior, close)
+        if sh is None or abs(tx - sh) > 0.0051:
+            return None
+        ref = round((tx + sh) / 2, 2)
+        if ref <= 0 or abs(ref - previous) < 0.005:
+            return None
+        self.refs[key] = ref
+        return ref
 
     def amount(self, node: dict, code: str) -> float | None:
         if not self.allow():

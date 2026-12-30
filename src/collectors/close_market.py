@@ -89,6 +89,13 @@ def parse_bar(node: dict, code: str, name: str, day: date,
         if (_STOCK.fullmatch(code) and c in (lower, upper) and 0 < lower <= low <= h <= upper
                 and all(round(p, 2) == p for p in (previous, o, c, h, low))):
             rejection = None
+    if rejection == "jump_beyond_limit" and evidence and previous is not None and j:
+        # 除权除息日按除权参考价计涨跌，不能拿权前最后成交价比较；两源前复权一致才采用。
+        reference = evidence.ex_rights(code, day, dates[j - 1], previous, c)
+        if reference is not None and validate_bar(code[:6], kline, reference, is_st=ratio == 0.05) is None:
+            previous = reference
+            rejection = None
+            evidence.mark("ex_rights", code)
     if rejection:
         raise ValueError("quality_rejected")
     amount = None

@@ -123,3 +123,101 @@ def test_tq_ipo_lookup_even_if_traded_yesterday(monkeypatch):
     assert "301639" in bars and ct["exceptions"]["ipo"] == ["301639.SZ"]
     info.clear()
     assert not cm._fetch(DAY, rpc, evidence=True)[1]
+
+
+EXDAY = date(2026, 12, 28)
+EX_NODE = {"Date": ["20261223", "20261224", "20261228", "20261229"], "Open": [6.68, 6.60, 5.72, 6.29],
+           "High": [7.15, 6.79, 5.72, 6.29], "Low": [6.61, 6.46, 5.72, 6.29], "Close": [6.82, 6.51, 5.72, 6.29],
+           "Volume": [9068382, 6946745, 246800, 83300], "Amount": [6262.43, 4555.88, 141.17, 52.40]}
+
+
+def _fake_refs(monkeypatch, tx_rows, sohu_hq, tx_status=200, sohu_status=0):
+    from src.collectors import close_evidence as ev
+
+    class Response:
+        def __init__(self, payload, status):
+            self.payload, self.status = payload, status
+
+        def raise_for_status(self):
+            if self.status >= 400:
+                raise ev.requests.HTTPError("bad")
+
+        def json(self):
+            return self.payload
+
+    def fake_get(url, params=None, **kw):
+        if "proxy.finance.qq.com" in url:
+            assert "sz000610,day" in params["param"] and params["param"].endswith(",qfq")
+            return Response({"data": {"sz000610": {"qfqday": tx_rows}}}, tx_status)
+        assert "q.stock.sohu.com" in url and params["code"] == "cn_000610" and params["order"] == "D"
+        return Response([{"status": sohu_status, "hq": sohu_hq}], 200)
+
+    monkeypatch.setattr(ev.requests, "get", fake_get)
+
+
+def _evidence():
+    from time import monotonic
+    from src.collectors import close_evidence as ev
+    return ev.Evidence(lambda *a, **k: None, EXDAY, monotonic() + 60, 24)
+
+
+def test_ex_rights_requires_two_matching_providers(monkeypatch):
+    tx = [["2026-12-24", "5.272", "5.200", "5.424", "5.160", "69467"],
+          ["2026-12-28", "5.720", "5.720", "5.720", "5.720", "2468"]]
+    # 搜狐 hq 顺序为日期倒序：日,开,收,涨跌额,涨跌幅%,低,高,量(手),额(万)...
+    hq = [["2026-12-28", "5.72", "5.72", "0.52", "10.00%", "5.72", "5.72", "2468", "141.17"],
+          ["2026-12-24", "6.60", "6.51", "-0.31", "-4.55%", "6.46", "6.79", "69467", "4555.88"]]
+    _fake_refs(monkeypatch, tx, hq)
+    assert _evidence().ex_rights("000610.SZ", EXDAY, date(2026, 12, 24), 6.51, 5.72) == 5.2
+    # 前收未调整（与原始收盘相同）不是除权事件
+    assert _evidence().ex_rights("000610.SZ", EXDAY, date(2026, 12, 24), 6.51, 6.51) is None
+    # 涨跌额与涨跌幅反推不一致、缺口日期不符、目标日收盘不符：不采用
+    bad_hq = [
+        [["2026-12-28", "5.72", "5.72", "0.52", "8.00%", "5.72", "5.72", "2468", "141.17"], hq[1]],
+        [hq[0], ["2026-12-25", "6.60", "6.51", "-0.31", "-4.55%", "6.46", "6.79", "69467", "4555.88"]],
+        [["2026-12-28", "5.72", "5.70", "0.50", "9.61%", "5.70", "5.70", "2468", "141.17"], hq[1]],
+    ]
+    for case in bad_hq:
+        _fake_refs(monkeypatch, tx, case)
+        assert _evidence().ex_rights("000610.SZ", EXDAY, date(2026, 12, 24), 6.51, 5.72) is None
+    # 两源前收相差一分：不采用
+    _fake_refs(monkeypatch, [["2026-12-24", "5.272", "5.210", "5.424", "5.160", "69467"], tx[1]], hq)
+    assert _evidence().ex_rights("000610.SZ", EXDAY, date(2026, 12, 24), 6.51, 5.72) is None
+    # 任一源失败：不采用
+    _fake_refs(monkeypatch, tx, hq, tx_status=500)
+    assert _evidence().ex_rights("000610.SZ", EXDAY, date(2026, 12, 24), 6.51, 5.72) is None
+    _fake_refs(monkeypatch, tx, hq, sohu_status=1)
+    assert _evidence().ex_rights("000610.SZ", EXDAY, date(2026, 12, 24), 6.51, 5.72) is None
+
+
+def test_parse_bar_accepts_resumed_ex_rights_day(monkeypatch):
+    from src.collectors import close_evidence as ev
+    calls = {}
+
+    class FakeEvidence:
+        def halt(self, code, first, last, *, resume):
+            return code == "000610.SZ" and first == last == date(2026, 12, 25) and resume
+
+        def ex_rights(self, code, day, prior, previous, close):
+            calls.update(code=code, day=day, prior=prior, previous=previous, close=close)
+            return 5.2
+
+        def mark(self, kind, code):
+            calls.setdefault("marks", []).append(kind)
+
+        def amount(self, node, code):
+            return None
+
+    bar = cm.parse_bar(EX_NODE, "000610.SZ", "*ST西旅", EXDAY, evidence=FakeEvidence())
+    assert bar.previous == 5.2 and bar.kline.close == 5.72
+    assert calls["marks"] == ["resumed", "ex_rights"]
+    assert calls["day"] == EXDAY and calls["prior"] == date(2026, 12, 24) and calls["previous"] == 6.51
+    with pytest.raises(ValueError):
+        cm.parse_bar(EX_NODE, "000610.SZ", "*ST西旅", EXDAY)
+
+    class BadRef(FakeEvidence):
+        def ex_rights(self, *a):
+            return 4.0
+
+    with pytest.raises(ValueError):
+        cm.parse_bar(EX_NODE, "000610.SZ", "*ST西旅", EXDAY, evidence=BadRef())
