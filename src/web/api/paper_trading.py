@@ -2,13 +2,13 @@
 
 import logging
 from datetime import datetime, timezone
+from decimal import Decimal
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
-from zoneinfo import ZoneInfo
 
-from src.config import Settings
+from src.core.money import q2, to_dec
 from src.core.paper_trading_engine import (
     ALL_MARKETS,
     ENGINE,
@@ -18,6 +18,7 @@ from src.core.paper_trading_engine import (
 )
 from src.core.portfolio_diagnostics import diagnose_paper_portfolio
 from src.core.quant_adapters import available_backends
+from src.core.timezone import beijing_now, to_beijing, to_utc
 from src.web.api._scope import scoped
 from src.web.api.auth import get_current_user, require_owner
 from src.web.database import get_db
@@ -34,17 +35,8 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
-def _format_dt(dt) -> str:
-    if not dt:
-        return ""
-    tz_name = Settings().app_timezone or "UTC"
-    try:
-        tzinfo = ZoneInfo(tz_name)
-    except Exception:
-        tzinfo = timezone.utc
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=tzinfo)
-    return dt.astimezone(tzinfo).isoformat(timespec="seconds")
+def _format_dt(dt: datetime | None) -> str:
+    return to_beijing(dt).isoformat(timespec="seconds") if dt else ""
 
 
 class ToggleBody(BaseModel):
@@ -111,73 +103,41 @@ def _serialize_account_dict(
     return out
 
 
-def _build_equity_curve(
-    db: Session, acc: PaperTradingAccount, market: str | None
-) -> tuple[list[dict], float, float]:
-    """构建收益曲线，返回 (curve, peak, max_drawdown_pct)。market=None 为全市场。"""
-    ratio = market_allocations_or_default(acc).get(market, 0.0) if market else 1.0
-    base = acc.initial_capital * ratio if market else acc.initial_capital
-
-    tq = (
-        db.query(PaperTradingTrade)
-        .filter(*_user_scope_trade(acc))
-        .order_by(PaperTradingTrade.closed_at.asc())
-    )
-    if market:
-        tq = tq.filter(PaperTradingTrade.stock_market == market)
-    trades = tq.all()
-
-    pq = (
-        db.query(PaperTradingPosition)
-        .filter(PaperTradingPosition.status == "open", *_user_scope_pos(acc))
-    )
-    if market:
-        pq = pq.filter(PaperTradingPosition.stock_market == market)
-    open_positions = pq.all()
-
-    by_date: dict[str, float] = {}
+def _build_curves(
+    trades: list[PaperTradingTrade],
+    base: float,
+    total_equity_now: float,
+    created: datetime | None,
+) -> tuple[list[dict], list[dict] | None, float, float]:
+    """同一批平仓记录生成权益、已实现盈亏两条曲线。仅权益包含当前持仓市值。"""
+    by_date: dict[str, Decimal] = {}
+    complete = True
     for t in trades:
         if not t.closed_at:
+            complete = False
             continue
-        dt = t.closed_at
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=ZoneInfo(Settings().app_timezone or "UTC"))
-        date_str = dt.strftime("%Y-%m-%d")
-        by_date.setdefault(date_str, 0.0)
-        by_date[date_str] += t.pnl
+        date_str = to_beijing(t.closed_at).date().isoformat()
+        by_date[date_str] = by_date.get(date_str, Decimal(0)) + to_dec(t.pnl)
 
     curve: list[dict] = []
-    running = base
-    for date_str in sorted(by_date.keys()):
+    realized_curve: list[dict] = []
+    running = Decimal(0)
+    for date_str in sorted(by_date):
         running += by_date[date_str]
-        curve.append({"date": date_str, "equity": round(running, 2)})
+        realized_curve.append({"date": date_str, "pnl": float(q2(running))})
+        curve.append({"date": date_str, "equity": float(q2(to_dec(base) + running))})
 
-    today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    positions_value = sum(
-        (p.current_price or p.entry_price) * p.quantity for p in open_positions
-    )
-    if market:
-        realized = sum(t.pnl for t in trades)
-        open_cost = sum(p.entry_price * p.quantity for p in open_positions)
-        cash_now = compute_market_cash(acc.initial_capital, ratio, realized, open_cost)
-    else:
-        cash_now = acc.current_capital
-    total_equity_now = cash_now + positions_value
+    today_str = beijing_now().date().isoformat()
     if curve and curve[-1]["date"] == today_str:
         curve[-1]["equity"] = round(total_equity_now, 2)
     else:
         curve.append({"date": today_str, "equity": round(total_equity_now, 2)})
 
-    if len(curve) == 1:
-        created = acc.created_at
-        if created:
-            if created.tzinfo is None:
-                created = created.replace(tzinfo=ZoneInfo(Settings().app_timezone or "UTC"))
-            start_str = created.strftime("%Y-%m-%d")
-            if start_str != today_str:
-                curve.insert(0, {"date": start_str, "equity": round(base, 2)})
-            else:
-                curve.insert(0, {"date": today_str + " 00:00", "equity": round(base, 2)})
+    if len(curve) == 1 and created:
+        start_str = to_beijing(created).date().isoformat()
+        if start_str == today_str:
+            start_str += " 00:00"
+        curve.insert(0, {"date": start_str, "equity": round(base, 2)})
 
     peak = base
     max_dd = 0.0
@@ -189,96 +149,79 @@ def _build_equity_curve(
             dd = (peak - eq) / peak * 100
             if dd > max_dd:
                 max_dd = dd
-    return curve, peak, max_dd
+    # [] 表示没有平仓，None 表示有平仓缺少日期，禁止展示不完整累计值。
+    return curve, realized_curve if complete else None, peak, max_dd
 
 
 def _account_summary(db: Session, acc: PaperTradingAccount, market: str | None) -> dict:
-    """账户汇总。market=None 为全账户（沿用引擎维护的回撤）；否则按该市场子池口径。"""
-    if not market or market not in ALL_MARKETS:
-        open_positions = (
-            db.query(PaperTradingPosition)
-            .filter(PaperTradingPosition.status == "open", *_user_scope_pos(acc))
-            .all()
-        )
-        unrealized = sum(p.unrealized_pnl or 0 for p in open_positions)
-        positions_value = sum(
-            (p.current_price or p.entry_price) * p.quantity for p in open_positions
-        )
-        return _serialize_account_dict(
-            acc,
-            initial=acc.initial_capital,
-            cash=acc.current_capital,
-            total_equity=acc.current_capital + positions_value,
-            total_pnl=acc.total_pnl,
-            unrealized=unrealized,
-            total_trades=acc.total_trades,
-            winning_trades=acc.winning_trades,
-            max_dd=acc.max_drawdown_pct,
-            peak=acc.peak_capital,
-        )
+    return _portfolio(db, acc, market, include_metrics=False)["account"]
 
-    alloc = market_allocations_or_default(acc)
-    ratio = alloc.get(market, 0.0)
-    open_positions = (
-        db.query(PaperTradingPosition)
-        .filter(
-            PaperTradingPosition.status == "open",
-            PaperTradingPosition.stock_market == market,
-            *_user_scope_pos(acc),
-        )
-        .all()
+
+def _portfolio(
+    db: Session, acc: PaperTradingAccount, market: str | None, *, include_metrics: bool
+) -> dict:
+    """在用户与市场过滤后只取一次全量成交和持仓，供账户、曲线、策略绩效复用。"""
+    pq = db.query(PaperTradingPosition).filter(
+        PaperTradingPosition.status == "open", *_user_scope_pos(acc)
     )
-    trades = (
-        db.query(PaperTradingTrade)
-        .filter(
-            PaperTradingTrade.stock_market == market,
-            *_user_scope_trade(acc),
-        )
-        .all()
-    )
-    realized = sum(t.pnl for t in trades)
-    open_cost = sum(p.entry_price * p.quantity for p in open_positions)
-    cash = compute_market_cash(acc.initial_capital, ratio, realized, open_cost)
+    if market:
+        pq = pq.filter(PaperTradingPosition.stock_market == market)
+    open_positions = pq.all()
     positions_value = sum(
         (p.current_price or p.entry_price) * p.quantity for p in open_positions
     )
-    winning = sum(1 for t in trades if t.pnl > 0)
-    _, peak, max_dd = _build_equity_curve(db, acc, market)
     unrealized = sum(p.unrealized_pnl or 0 for p in open_positions)
-    return _serialize_account_dict(
+    initial, cash, realized = acc.initial_capital, acc.current_capital, acc.total_pnl
+    count, winning = acc.total_trades, acc.winning_trades
+    peak, max_dd = acc.peak_capital, acc.max_drawdown_pct
+    ratio = None
+    result: dict = {}
+    if market or include_metrics:
+        tq = db.query(PaperTradingTrade).filter(*_user_scope_trade(acc))
+        if market:
+            tq = tq.filter(PaperTradingTrade.stock_market == market)
+        trades = tq.all()
+        count = len(trades)
+        winning = sum(1 for t in trades if t.pnl > 0)
+        realized = float(sum((to_dec(t.pnl) for t in trades), Decimal(0)))
+        if market:
+            ratio = market_allocations_or_default(acc).get(market, 0.0)
+            initial = acc.initial_capital * ratio
+            open_cost = sum(p.entry_price * p.quantity for p in open_positions)
+            cash = compute_market_cash(acc.initial_capital, ratio, realized, open_cost)
+        equity, realized_curve, curve_peak, curve_dd = _build_curves(
+            trades, initial, cash + positions_value, acc.created_at
+        )
+        if market:  # 全账户回撤沿用引擎维护值
+            peak, max_dd = curve_peak, curve_dd
+        if include_metrics:
+            result.update(
+                equity_curve=equity,
+                realized_pnl_curve=realized_curve,
+                open_positions=len(open_positions),
+                strategy_performance=_strategy_performance(trades, open_positions),
+            )
+    result["account"] = _serialize_account_dict(
         acc,
-        initial=acc.initial_capital * ratio,
+        initial=initial,
         cash=cash,
         total_equity=cash + positions_value,
-        total_pnl=realized,
+        total_pnl=float(q2(to_dec(realized))),
         unrealized=unrealized,
-        total_trades=len(trades),
+        total_trades=count,
         winning_trades=winning,
         max_dd=max_dd,
         peak=peak,
         market=market,
         ratio=ratio,
     )
+    return result
 
 
-def _strategy_performance(db: Session, market: str | None, acc: PaperTradingAccount) -> list[dict]:
-    """按策略聚合绩效（已平仓 + 持仓中），可按市场过滤。2026-09-08 T6: 按账户归属过滤。"""
-    tq = db.query(PaperTradingTrade).filter(*_user_scope_trade(acc))
-    if market:
-        tq = tq.filter(PaperTradingTrade.stock_market == market)
-    all_trades = tq.all()
-
-    pq = (
-        db.query(PaperTradingPosition)
-        .filter(
-            PaperTradingPosition.status == "open",
-            *_user_scope_pos(acc),
-        )
-    )
-    if market:
-        pq = pq.filter(PaperTradingPosition.stock_market == market)
-    open_positions = pq.all()
-
+def _strategy_performance(
+    all_trades: list[PaperTradingTrade], open_positions: list[PaperTradingPosition]
+) -> list[dict]:
+    """按策略聚合当前用户所选市场的绩效（已平仓 + 持仓中）。"""
     strategy_stats: dict[str, dict] = {}
     for t in all_trades:
         code = t.strategy_code or "unknown"
@@ -329,11 +272,8 @@ def _strategy_performance(db: Session, market: str | None, acc: PaperTradingAcco
 def _position_response(p: PaperTradingPosition) -> dict:
     holding_days = 0
     if p.opened_at:
-        from datetime import datetime, timezone as tz
-        now = datetime.now(tz.utc)
-        opened = p.opened_at
-        if opened.tzinfo is None:
-            opened = opened.replace(tzinfo=tz.utc)
+        now = datetime.now(timezone.utc)
+        opened = to_utc(p.opened_at)
         holding_days = max(0, (now - opened).days)
     return {
         "id": p.id,
@@ -425,7 +365,7 @@ def list_trades(
         base = base.filter(PaperTradingTrade.stock_market == market)
     total = base.count()
     rows = (
-        base.order_by(PaperTradingTrade.closed_at.desc())
+        base.order_by(PaperTradingTrade.closed_at.desc(), PaperTradingTrade.id.desc())
         .offset(max(0, offset))
         .limit(max(1, min(limit, 200)))
         .all()
@@ -445,25 +385,7 @@ def get_metrics(
     acc = ENGINE._get_or_create_account(db, user.id)
     mkt = market if market in ALL_MARKETS else None
 
-    pq = (
-        db.query(PaperTradingPosition)
-        .filter(
-            PaperTradingPosition.status == "open",
-            PaperTradingPosition.user_id == user.id,
-        )
-    )
-    if mkt:
-        pq = pq.filter(PaperTradingPosition.stock_market == mkt)
-    open_count = pq.count()
-
-    equity_curve, _peak, _max_dd = _build_equity_curve(db, acc, mkt)
-
-    return {
-        "account": _account_summary(db, acc, mkt),
-        "equity_curve": equity_curve,
-        "open_positions": open_count,
-        "strategy_performance": _strategy_performance(db, mkt, acc),
-    }
+    return _portfolio(db, acc, mkt, include_metrics=True)
 
 
 @router.get("/diagnostics")

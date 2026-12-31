@@ -28,4 +28,12 @@ describe('computeDrawdownSeries (B5.1)', () => {
     expect(computeDrawdownSeries([])).toEqual([])
     expect(maxDrawdownOf([])).toBe(0)
   })
+
+  it('首个交易日已亏损时从初始本金计算，创新高后滚动更新峰值', () => {
+    const data = [99800, 99820, 110000, 108900].map((equity, i) => ({
+      date: `2025-01-0${i + 1}`, equity,
+    }))
+    expect(computeDrawdownSeries(data, 100000).map(p => p.dd)).toEqual([-0.2, -0.18, 0, -1])
+    expect(computeDrawdownSeries(data, Number.NaN)).toEqual(computeDrawdownSeries(data))
+  })
 })

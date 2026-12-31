@@ -16,9 +16,10 @@ export interface DrawdownPoint {
   dd: number
 }
 
-export function computeDrawdownSeries(data: EquityPoint[]): DrawdownPoint[] {
+export function computeDrawdownSeries(data: EquityPoint[], initialCapital?: number): DrawdownPoint[] {
   const out: DrawdownPoint[] = []
-  let peak = Number.NEGATIVE_INFINITY
+  // 交易日序列可能从第一笔亏损开始。以本金作为起始峰值，不虚构首日或交易点。
+  let peak = initialCapital != null && Number.isFinite(initialCapital) ? initialCapital : Number.NEGATIVE_INFINITY
   for (const p of data) {
     const equity = Number(p?.equity)
     if (!Number.isFinite(equity)) continue

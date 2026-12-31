@@ -92,6 +92,8 @@ export interface StrategyPerformanceItem {
 export interface PaperTradingMetricsResponse {
   account: PaperTradingAccountResponse | null
   equity_curve: EquityCurvePoint[]
+  /** 当前用户所选市场的全量已实现盈亏，按平仓日累计。null 表示历史记录缺日期。 */
+  realized_pnl_curve: { date: string; pnl: number }[] | null
   open_positions: number
   strategy_performance: StrategyPerformanceItem[]
 }
@@ -162,7 +164,7 @@ export const paperTradingApi = {
     }),
 
   scan: () =>
-    fetchAPI<{ status: string; opened: number; closed: number }>('/paper-trading/scan', {
+    fetchAPI<{ status: 'ok'; opened: number; closed: number } | { status: 'disabled' | 'error' }>('/paper-trading/scan', {
       method: 'POST',
       timeoutMs: 30000,
     }),

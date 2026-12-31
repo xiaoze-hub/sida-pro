@@ -12,6 +12,8 @@
 """
 from __future__ import annotations
 
+from datetime import datetime, timedelta
+
 import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
@@ -102,6 +104,70 @@ def test_account_per_user_isolated(db_session):
     # 同一用户再次获取不新建
     acc_a2 = ENGINE._get_or_create_account(db, USER_A)
     assert acc_a2.id == acc_a.id
+
+
+def _trade(user_id: str, market: str, closed_at: datetime, pnl: float) -> PaperTradingTrade:
+    return PaperTradingTrade(
+        user_id=user_id, stock_symbol="600519" if market == "CN" else "00700",
+        stock_market=market, entry_price=10, exit_price=10 + pnl / 100,
+        closed_at=closed_at, pnl=pnl, strategy_code="test",
+    )
+
+
+def test_realized_curve_scoped_and_independent_of_pagination(db_session, monkeypatch):
+    from src.web.api.paper_trading import get_metrics, list_trades
+
+    db, _ = db_session
+    monkeypatch.setenv("TZ", "Asia/Shanghai")
+    user = db.get(User, USER_A)
+    start = datetime(2025, 1, 1, 3)
+    db.add_all([
+        _trade(USER_A, "CN", start + timedelta(days=i), -100 if i < 2 else 1)
+        for i in range(22)
+    ])
+    db.add(_trade(USER_A, "HK", start, 75))
+    db.add(_trade(USER_B, "CN", start, 999))
+    db.commit()
+    first = list_trades(limit=20, offset=0, market="CN", db=db, user=user)
+    second = list_trades(limit=20, offset=20, market="CN", db=db, user=user)
+    assert [sum(t["pnl"] for t in page["items"]) for page in (first, second)] == [20, -200]
+    metrics = get_metrics(market="CN", db=db, user=user)
+    assert metrics["account"]["total_trades"] == 22
+    assert metrics["account"]["total_pnl"] == -180
+    series = metrics["realized_pnl_curve"]
+    assert len(series) == 22
+    assert series[0] == {"date": "2025-01-01", "pnl": -100}
+    assert series[-1] == {"date": "2025-01-22", "pnl": -180}
+    assert metrics["strategy_performance"][0]["total_pnl"] == -180
+    assert get_metrics(market="HK", db=db, user=user)["realized_pnl_curve"] == [
+        {"date": "2025-01-01", "pnl": 75}
+    ]
+    assert get_metrics(market="US", db=db, user=user)["realized_pnl_curve"] == []
+    assert get_metrics(db=db, user=user)["realized_pnl_curve"][-1]["pnl"] == -105
+
+
+def test_realized_curve_uses_detail_timezone_and_rounds_after_sum(db_session, monkeypatch):
+    from src.web.api.paper_trading import get_metrics, list_trades
+
+    db, _ = db_session
+    monkeypatch.setenv("TZ", "Asia/Shanghai")
+    monkeypatch.delenv("DATABASE_URL_WRITE", raising=False)
+    monkeypatch.delenv("SIDA_DB_URL", raising=False)
+    user = db.get(User, USER_A)
+    # SQLite 的 naive UTC 跨日，转到应用时区后两笔同日。每笔先舍入会丢失 1 分。
+    trades = [_trade(USER_A, "CN", dt, 0.004) for dt in (
+        datetime(2025, 1, 1, 18), datetime(2025, 1, 2, 1),
+    )]
+    db.add_all(trades)
+    db.commit()
+    assert {t["closed_at"][:10] for t in list_trades(db=db, user=user)["items"]} == {"2025-01-02"}
+    metrics = get_metrics(db=db, user=user)
+    assert metrics["realized_pnl_curve"] == [{"date": "2025-01-02", "pnl": 0.01}]
+    assert metrics["account"]["total_pnl"] == 0.01
+    # 老记录缺日期时，聚合不能伪装为已完整对账。
+    trades[0].closed_at = None
+    db.commit()
+    assert get_metrics(db=db, user=user)["realized_pnl_curve"] is None
 
 
 def test_scheduler_path_account_belongs_to_owner(db_session):

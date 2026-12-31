@@ -1,21 +1,23 @@
-import { useEffect, useState, useCallback } from 'react'
+import { useEffect, useState } from 'react'
 import { safeFixed, safeNum, safeThousand } from '@/lib/format'
 import { computeEquityAxis } from '@/lib/equity-axis'
 import { ChartEmpty } from '@/components/ChartEmpty'
 import { DrawdownChart, RealizedPnlChart } from '@/components/PnlCharts'
 import KlineChart from '@sida/biz-ui/components/KlineChart'
-import { RefreshCw, Power, RotateCcw, X, TrendingUp, TrendingDown, Trophy, BarChart3, Wallet, Activity, Play, Bell, SlidersHorizontal } from 'lucide-react'
+import { RefreshCw, Power, RotateCcw, X, TrendingUp, TrendingDown, Trophy, BarChart3, Wallet, Play, Bell, SlidersHorizontal } from 'lucide-react'
 import {
   paperTradingApi,
-  type PaperTradingAccountResponse,
+  type PaperTradingMetricsResponse,
   type PaperTradingPositionItem,
   type PaperTradingTradeItem,
+  type PaperTradingTradesResponse,
   type EquityCurvePoint,
-  type StrategyPerformanceItem,
   type NotifyChannelItem,
   type MarketView,
 } from '@sida/api'
 import { Button } from '@sida/base-ui/components/ui/button'
+import { StatusChip } from '@sida/base-ui/components/ui/status-chip'
+import PageHeader from '@/components/PageHeader'
 import { Switch } from '@sida/base-ui/components/ui/switch'
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } from '@sida/base-ui/components/ui/dialog'
 import { useToast } from '@sida/base-ui/components/ui/toast'
@@ -96,7 +98,7 @@ function EquityChart({ data }: { data: EquityCurvePoint[] }) {
   const yLabels = axis.ticks.map((t, i) => ({ v: t.value, label: t.label, y: pad.top + h - (i / yTicks) * h }))
 
   // X axis labels (show first, middle, last)
-  const xIndices = [0, Math.floor(data.length / 2), data.length - 1]
+  const xIndices = [...new Set([0, Math.floor(data.length / 2), data.length - 1])]
   const xLabels = xIndices.map(i => ({ label: data[i].date.slice(5), x: points[i].x }))
 
   return (
@@ -124,20 +126,35 @@ function EquityChart({ data }: { data: EquityCurvePoint[] }) {
   )
 }
 
+const tradesPageSize = 20
+const markets = { ALL: '全部', CN: 'A股', HK: '港股', US: '美股' }
+
+type Snapshot = {
+  metrics: PaperTradingMetricsResponse
+  positions: PaperTradingPositionItem[]
+}
+
 export default function PaperTradingPage() {
   const { toast } = useToast()
-  const [account, setAccount] = useState<PaperTradingAccountResponse | null>(null)
-  const [positions, setPositions] = useState<PaperTradingPositionItem[]>([])
-  const [trades, setTrades] = useState<PaperTradingTradeItem[]>([])
-  const [tradesTotal, setTradesTotal] = useState(0)
-  const [equityCurve, setEquityCurve] = useState<EquityCurvePoint[]>([])
+  const [snapshot, setSnapshot] = useState<Snapshot | null>(null)
+  const [revision, setRevision] = useState(0)
+  const [settled, setSettled] = useState(-1)
+  const loading = revision !== settled
+  const [loadFailed, setLoadFailed] = useState(false)
+  const account = snapshot?.metrics.account
+  const positions = snapshot?.positions ?? []
+  const equityCurve = snapshot?.metrics.equity_curve ?? []
+  const realizedCurve = snapshot?.metrics.realized_pnl_curve
+  const latestPnl = realizedCurve?.[realizedCurve.length - 1]
+  const strategyPerf = snapshot?.metrics.strategy_performance ?? []
+  const [tradeData, setTradeData] = useState<PaperTradingTradesResponse | 'error' | null>(null)
+  const [tradeRetry, setTradeRetry] = useState(0)
+  const trades = tradeData && tradeData !== 'error' ? tradeData.items : []
+  const tradesTotal = tradeData && tradeData !== 'error' ? tradeData.total : account?.total_trades
   const [klineTrade, setKlineTrade] = useState<PaperTradingTradeItem | null>(null)
-  const [strategyPerf, setStrategyPerf] = useState<StrategyPerformanceItem[]>([])
-  const [loading, setLoading] = useState(true)
-  const [loadError, setLoadError] = useState<string | null>(null)  // 2026-08-17 闭环修正:错误态系统统一
+  const [toggling, setToggling] = useState(false)
   const [scanning, setScanning] = useState(false)
   const [tradesPage, setTradesPage] = useState(0)
-  const tradesPageSize = 20
 
   // 市场视图（分段单选，切换即按该市场口径刷新统计）
   const [marketView, setMarketView] = useState<MarketView>('ALL')
@@ -160,40 +177,74 @@ export default function PaperTradingPage() {
   const [notifySaving, setNotifySaving] = useState(false)
   const [notifyTesting, setNotifyTesting] = useState(false)
 
-  const loadData = useCallback(async () => {
-    setLoading(true)
-    try {
-      const mkt = marketView === 'ALL' ? undefined : marketView
-      const [acc, pos, tradeData, metrics] = await Promise.all([
-        paperTradingApi.getAccount(mkt),
-        paperTradingApi.listPositions('open', mkt),
-        paperTradingApi.listTrades(tradesPageSize, tradesPage * tradesPageSize, mkt),
-        paperTradingApi.getMetrics(mkt),
-      ])
-      setAccount(acc)
-      setPositions(pos)
-      setTrades(tradeData.items)
-      setTradesTotal(tradeData.total)
-      setEquityCurve(metrics.equity_curve)
-      setStrategyPerf(metrics.strategy_performance || [])
-    } catch (e) {
-      console.error(e)
-      setLoadError(e instanceof Error ? e.message : '加载失败')
-    } finally {
-      setLoading(false)
-    }
-  }, [tradesPage, marketView])
+  // 写操作可能在切换市场后才结束。只触发重读，由当前视图决定请求范围。
+  const loadData = () => setRevision(v => v + 1)
+  const mkt = marketView === 'ALL' ? undefined : marketView
+  useEffect(() => {
+    let active = true
+    Promise.all([paperTradingApi.getMetrics(mkt), paperTradingApi.listPositions('open', mkt)])
+      .then(([metrics, rows]) => {
+        if (!active) return
+        if (!metrics.account || metrics.account.market !== mkt || !Array.isArray(rows)
+          || (mkt && rows.some(p => p.stock_market !== mkt))) {
+          throw new Error('模拟盘数据与当前市场不一致')
+        }
+        setSnapshot({ metrics, positions: rows })
+        setLoadFailed(false)
+      })
+      .catch(() => { if (active) setLoadFailed(true) })
+      .finally(() => { if (active) setSettled(revision) })
+    return () => { active = false }
+  }, [mkt, revision])
 
-  useEffect(() => { loadData() }, [loadData])
+  const changeMarket = (next: MarketView) => {
+    if (next === marketView) return
+    setMarketView(next)
+    setSnapshot(null)
+    setLoadFailed(false)
+    setTradesOpen(false)
+    setTradeData(null)
+    setTradesPage(0)
+    setKlineTrade(null)
+    loadData()
+  }
+
+  // 明细只在打开时读取，翻页失败保留账户指标，重试也不重跑汇总。
+  useEffect(() => {
+    if (!tradesOpen) return
+    let active = true
+    paperTradingApi.listTrades(tradesPageSize, tradesPage * tradesPageSize, mkt)
+      .then(data => {
+        if (!active) return
+        if (!Array.isArray(data.items) || (mkt && data.items.some(t => t.stock_market !== mkt))) {
+          throw new Error('模拟盘明细与当前市场不一致')
+        }
+        if (tradesPage > 0 && tradesPage * tradesPageSize >= data.total) {
+          setTradesPage(0)
+          return
+        }
+        setTradeData(data)
+      })
+      .catch(() => { if (active) setTradeData('error') })
+    return () => { active = false }
+  }, [mkt, tradesOpen, tradesPage, tradeRetry])
 
   const handleToggle = async () => {
-    if (!account) return
+    if (!account || toggling) return
+    setToggling(true)
     try {
       const res = await paperTradingApi.toggleAccount(!account.enabled)
-      setAccount(res)
+      // 返回的是全账户汇总，只采用启停状态，再按当前选中的市场读取。
+      setSnapshot(prev => {
+        if (!prev?.metrics.account) return prev
+        return { ...prev, metrics: { ...prev.metrics, account: { ...prev.metrics.account, enabled: res.enabled } } }
+      })
+      loadData()
       toast(res.enabled ? '模拟盘已启动' : '模拟盘已暂停', 'success')
     } catch {
       toast('操作失败', 'error')
+    } finally {
+      setToggling(false)
     }
   }
 
@@ -202,6 +253,7 @@ export default function PaperTradingPage() {
     try {
       await paperTradingApi.resetAccount()
       toast('模拟盘已重置', 'success')
+      setSnapshot(null)
       loadData()
     } catch {
       toast('重置失败', 'error')
@@ -212,7 +264,11 @@ export default function PaperTradingPage() {
     setScanning(true)
     try {
       const res = await paperTradingApi.scan()
-      toast(`扫描完成: 建仓 ${res.opened ?? 0} 笔, 平仓 ${res.closed ?? 0} 笔`, 'success')
+      if (res.status === 'ok') {
+        toast(`全账户扫描完成，建仓 ${res.opened} 笔，平仓 ${res.closed} 笔`, 'success')
+      } else {
+        toast(res.status === 'disabled' ? '没有启用的模拟盘账户，本次未扫描' : '模拟盘扫描失败', 'error')
+      }
       loadData()
     } catch {
       toast('扫描失败', 'error')
@@ -340,97 +396,81 @@ export default function PaperTradingPage() {
     })
   }
 
-  const totalPages = Math.ceil(tradesTotal / tradesPageSize)
+  const totalPages = tradesTotal == null ? null : Math.ceil(tradesTotal / tradesPageSize)
+  const totalPnl = account ? account.total_pnl + account.unrealized_pnl : null
   const ratioSum = (Number(cfgRatios.CN) || 0) + (Number(cfgRatios.HK) || 0) + (Number(cfgRatios.US) || 0)
 
   return (
-    <div className="sida-page-enter space-y-5">
-      {/* 2026-08-17 闭环修正(B 报告 P0-3):错误态系统统一 */}
-      <ErrorBanner
-        errors={loadError ? [{ source: '模拟盘', message: loadError, retry: () => void loadData() }] : []}
-        onDismiss={() => setLoadError(null)}
-      />
-      {/* Header */}
-      <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
-        <div className="flex items-center gap-2">
-          <div className="w-8 h-8 rounded-xl bg-primary flex items-center justify-center shrink-0">
-            <Activity className="w-4 h-4 text-primary-foreground" />
-          </div>
-          <h1 className="text-[16px] font-bold">模拟盘</h1>
-          {account && (
-            <span className={`text-xs px-2 py-0.5 rounded-full ${account.enabled ? 'bg-success/10 text-success' : 'bg-muted text-muted-foreground'}`}>
-              {account.enabled ? '运行中' : '已暂停'}
-            </span>
-          )}
-        </div>
-        <div className="flex items-center gap-2">
-          {tradesTotal > 0 && (
-            <Button variant="outline" size="sm" className="h-8" onClick={() => setTradesOpen(true)}>
+    <div className="page-container sida-page-enter space-y-5">
+      <PageHeader
+        title="模拟盘"
+        description={account && <StatusChip tone={account.enabled ? 'success' : 'neutral'}>{account.enabled ? '运行中' : '已暂停'}</StatusChip>}
+        actions={<>
+          {account && account.total_trades > 0 && (
+            <Button variant="outline" size="sm" onClick={() => setTradesOpen(true)}>
               <BarChart3 className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline ml-1">平仓记录 ({tradesTotal})</span>
-              <span className="sm:hidden ml-1">{tradesTotal}</span>
+              平仓记录 ({account.total_trades})
             </Button>
           )}
-          <Button variant="outline" size="sm" className="h-8" onClick={handleOpenNotify}>
+          <Button variant="outline" size="sm" aria-label="通知" onClick={handleOpenNotify}>
             <Bell className="w-3.5 h-3.5" />
-            <span className="hidden sm:inline ml-1">通知</span>
+            <span className="hidden sm:inline">通知</span>
           </Button>
-          <Button variant="outline" size="sm" className="h-8" onClick={handleScan} disabled={scanning}>
-            <Play className="w-3.5 h-3.5 mr-1" />
-            <span className="hidden sm:inline">{scanning ? '扫描中...' : '立即扫描'}</span>
-            <span className="sm:hidden">{scanning ? '扫描中' : '扫描'}</span>
+          <Button variant="outline" size="sm" onClick={handleScan} disabled={scanning}>
+            <Play className="w-3.5 h-3.5" />
+            {scanning ? '扫描中…' : '立即扫描'}
           </Button>
-          <Button variant="outline" size="sm" className="h-8" onClick={loadData} disabled={loading}>
+          <Button variant="outline" size="sm" aria-label="刷新" onClick={loadData} disabled={loading}>
             <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-            <span className="hidden sm:inline ml-1">刷新</span>
+            <span className="hidden sm:inline">刷新</span>
           </Button>
-          <Button variant="outline" size="sm" className="h-8" onClick={handleToggle}>
-            <Power className="w-3.5 h-3.5" />
-            <span className="hidden sm:inline ml-1">{account?.enabled ? '暂停' : '启动'}</span>
-          </Button>
-          <Button variant="outline" size="sm" className="h-8 text-destructive hover:text-destructive" onClick={handleReset}>
+          {account && (
+            <Button variant="outline" size="sm" onClick={handleToggle} disabled={loading || toggling || loadFailed}>
+              <Power className="w-3.5 h-3.5" />
+              {account.enabled ? '暂停' : '启动'}
+            </Button>
+          )}
+          <Button variant="outline" size="sm" aria-label="重置模拟盘" className="text-destructive hover:text-destructive" onClick={handleReset} disabled={!account || loading || loadFailed}>
             <RotateCcw className="w-3.5 h-3.5" />
-            <span className="hidden sm:inline ml-1">重置</span>
+            <span className="hidden sm:inline">重置</span>
           </Button>
+        </>}
+      />
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div role="group" aria-label="交易市场" className="flex flex-wrap items-center gap-1">
+          {(['ALL', 'CN', 'HK', 'US'] as const).map(m => {
+            const ratio = m !== 'ALL' ? account?.market_allocations?.[m] : undefined
+            return (
+              <Button
+                key={m}
+                variant="ghost"
+                size="sm"
+                aria-label={markets[m]}
+                aria-pressed={marketView === m}
+                onClick={() => changeMarket(m)}
+                className={marketView === m ? 'bg-s3 font-semibold' : 'text-muted-foreground'}
+              >
+                {markets[m]}{ratio != null ? ` ${Math.round(ratio * 100)}%` : ''}
+              </Button>
+            )
+          })}
         </div>
+        <Button variant="outline" size="sm" aria-label="资金配置" onClick={handleOpenConfig}>
+          <SlidersHorizontal className="w-3.5 h-3.5" />
+          <span className="hidden sm:inline">资金配置</span>
+        </Button>
       </div>
-
-      {/* Market View Filter + 资金配置 */}
-      {account && (
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2 text-[14px]">
-            <span className="text-muted-foreground text-xs">交易市场:</span>
-            {(['ALL', 'CN', 'HK', 'US'] as const).map(m => {
-              const label = m === 'ALL' ? '全部' : m === 'CN' ? 'A股' : m === 'HK' ? '港股' : '美股'
-              const active = marketView === m
-              const ratio = m !== 'ALL' ? account.market_allocations?.[m] : undefined
-              const isOff = m !== 'ALL' && (ratio ?? 0) <= 0
-              return (
-                <button
-                  key={m}
-                  onClick={() => setMarketView(m)}
-                  className={`px-2.5 py-1 rounded-md text-xs font-medium transition-[background-color,color,box-shadow] ${
-                    active
-                      ? 'bg-primary text-primary-foreground'
-                      : isOff
-                      ? 'bg-s2 text-muted-foreground'
-                      : 'bg-primary/10 text-primary ring-1 ring-primary/20'
-                  }`}
-                >
-                  {label}{m !== 'ALL' && ratio != null ? ` ${Math.round(ratio * 100)}%` : ''}
-                </button>
-              )
-            })}
-          </div>
-          <Button variant="outline" size="sm" className="h-8" onClick={handleOpenConfig}>
-            <SlidersHorizontal className="w-3.5 h-3.5" />
-            <span className="hidden sm:inline ml-1">资金配置</span>
-          </Button>
-        </div>
+      {loading && <p role="status" className="text-[14px] text-muted-foreground">{account ? '正在刷新' : '正在读取'}{markets[marketView]}模拟盘…</p>}
+      {!loading && loadFailed && (
+        <ErrorBanner errors={[{
+          source: markets[marketView] + '模拟盘',
+          message: account ? '刷新失败，当前显示上次成功读取的数据' : '读取失败，请重试',
+          retry: loadData,
+        }]} />
       )}
+      {account && <>
 
       {/* Summary Cards */}
-      {account && (
         <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
           <div className="border-l border-border pl-3">
             <div className="flex items-center gap-1.5 text-muted-foreground text-xs mb-1" title="账户总权益 = 可用资金 + 持仓市值">
@@ -441,18 +481,18 @@ export default function PaperTradingPage() {
           </div>
           <div className="border-l border-border pl-3">
             <div className="flex items-center gap-1.5 text-muted-foreground text-xs mb-1" title="总收益 = 已实现盈亏 + 持仓浮动盈亏(相对初始资金)">
-              {account.total_pnl >= 0 ? <TrendingUp className="w-3.5 h-3.5" /> : <TrendingDown className="w-3.5 h-3.5" />}
+              {totalPnl != null && (totalPnl >= 0 ? <TrendingUp className="w-3.5 h-3.5" /> : <TrendingDown className="w-3.5 h-3.5" />)}
               总收益
             </div>
-            <div className="text-[16px] font-bold"><PnlText value={account.total_pnl} /></div>
+            <div className="text-[16px] font-bold"><PnlText value={totalPnl} /></div>
           </div>
           <div className="border-l border-border pl-3">
             <div className="flex items-center gap-1.5 text-muted-foreground text-xs mb-1" title="胜率 = 盈利平仓笔数 / 已平仓笔数">
               <Trophy className="w-3.5 h-3.5" />
               胜率
             </div>
-            <div className="text-[16px] font-bold">{safeFixed(account.win_rate, 1)}%</div>
-            <div className="text-xs text-muted-foreground">{account.winning_trades}/{account.total_trades} 笔</div>
+            <div className="text-[16px] font-bold">{account.total_trades > 0 ? `${safeFixed(account.win_rate, 1)}%` : '--'}</div>
+            <div className="text-xs text-muted-foreground">{account.total_trades > 0 ? `${account.winning_trades}/${account.total_trades} 笔` : '暂无平仓样本'}</div>
           </div>
           <div className="border-l border-border pl-3">
             <div className="flex items-center gap-1.5 text-muted-foreground text-xs mb-1" title="权益曲线自峰值起算的最大回撤幅度(%), 越深代表风险越大">
@@ -469,8 +509,6 @@ export default function PaperTradingPage() {
             <div className="text-[16px] font-bold">{formatCurrency(account.current_capital)}</div>
           </div>
         </div>
-      )}
-
       {/* Equity Curve */}
       <div className="analysis-section">
         <h2 className="text-[14px] font-semibold mb-3">收益曲线</h2>
@@ -483,16 +521,24 @@ export default function PaperTradingPage() {
           回撤曲线
           <span className="ml-2 text-xs font-normal text-muted-foreground">从峰值回撤(%), 越深风险越大</span>
         </h2>
-        <DrawdownChart data={equityCurve} />
+        <DrawdownChart data={equityCurve} initialCapital={account.initial_capital} />
       </div>
 
       {/* Realized PnL (B5.2) */}
       <div className="analysis-section">
-        <h2 className="text-[14px] font-semibold mb-3">
+        <h2 className="flex flex-wrap items-baseline gap-2 text-[16px] font-semibold mb-3">
           已实现盈亏
-          <span className="ml-2 text-xs font-normal text-muted-foreground">按平仓日累计(元)</span>
+          <span className="text-xs font-normal text-muted-foreground">{markets[marketView]} · 按平仓日累计（元）</span>
+          {latestPnl && (
+            <span className="ml-auto text-[14px] tabular-nums">
+              <span className="mr-2 text-xs font-normal text-muted-foreground">截至 {latestPnl.date}</span>
+              <PnlText value={latestPnl.pnl} />
+            </span>
+          )}
         </h2>
-        <RealizedPnlChart trades={trades} />
+        {realizedCurve ? <RealizedPnlChart series={realizedCurve} /> : (
+          <p className="text-[14px] text-muted-foreground">平仓历史数据不完整，无法展示累计盈亏。</p>
+        )}
       </div>
 
       {/* Strategy Performance */}
@@ -526,7 +572,7 @@ export default function PaperTradingPage() {
                       ) : '-'}
                     </td>
                     <td className="text-right py-2 px-2"><PnlText value={s.total_pnl} /></td>
-                    <td className="text-right py-2 px-2"><PnlPctText value={s.avg_pnl_pct} /></td>
+                    <td className="text-right py-2 px-2">{s.total_trades > 0 ? <PnlPctText value={s.avg_pnl_pct} /> : '--'}</td>
                     <td className="text-right py-2 px-2">{s.total_trades > 0 ? `${s.avg_holding_days}天` : '-'}</td>
                     <td className="text-right py-2 px-2">{s.open_positions > 0 ? s.open_positions : '-'}</td>
                     <td className="text-right py-2 pl-2">
@@ -583,6 +629,7 @@ export default function PaperTradingPage() {
                         variant="ghost"
                         size="sm"
                         className="h-7 px-2 text-destructive hover:text-destructive"
+                        disabled={loading || loadFailed}
                         onClick={() => handleClosePosition(p.id)}
                       >
                         <X className="w-3.5 h-3.5 mr-0.5" />
@@ -597,14 +644,28 @@ export default function PaperTradingPage() {
         )}
       </div>
 
+      </>}
       {/* Trade History Dialog */}
-      <Dialog open={tradesOpen} onOpenChange={setTradesOpen}>
+      <Dialog open={tradesOpen} onOpenChange={open => {
+        setTradesOpen(open)
+        if (!open) {
+          setTradeData(null)
+          setTradesPage(0)
+        }
+      }}>
         <DialogContent placement="right" className="max-w-4xl">
           <DialogHeader>
-            <DialogTitle>已平仓记录 ({tradesTotal})</DialogTitle>
-            <DialogDescription>历史交易详情</DialogDescription>
+            <DialogTitle>已平仓记录 ({tradesTotal ?? '--'})</DialogTitle>
+            <DialogDescription>{markets[marketView]} · 历史交易详情</DialogDescription>
           </DialogHeader>
-          {trades.length === 0 ? (
+          {tradeData === null ? (
+            <p role="status">正在读取平仓记录…</p>
+          ) : tradeData === 'error' ? (
+            <ErrorBanner errors={[{
+              source: '平仓记录', message: '读取失败，请重试',
+              retry: () => { setTradeData(null); setTradeRetry(v => v + 1) },
+            }]} />
+          ) : trades.length === 0 ? (
             <div className="text-center text-muted-foreground text-[14px] py-8">暂无交易记录</div>
           ) : (
             <>
@@ -646,13 +707,13 @@ export default function PaperTradingPage() {
                   </tbody>
                 </table>
               </div>
-              {totalPages > 1 && (
+              {totalPages != null && totalPages > 1 && (
                 <div className="flex items-center justify-center gap-2 mt-3">
                   <Button
                     variant="outline"
                     size="sm"
                     disabled={tradesPage === 0}
-                    onClick={() => setTradesPage(p => Math.max(0, p - 1))}
+                    onClick={() => { setTradeData(null); setTradesPage(p => Math.max(0, p - 1)) }}
                   >
                     上一页
                   </Button>
@@ -663,7 +724,7 @@ export default function PaperTradingPage() {
                     variant="outline"
                     size="sm"
                     disabled={tradesPage >= totalPages - 1}
-                    onClick={() => setTradesPage(p => p + 1)}
+                    onClick={() => { setTradeData(null); setTradesPage(p => p + 1) }}
                   >
                     下一页
                   </Button>
