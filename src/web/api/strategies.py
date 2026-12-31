@@ -21,6 +21,8 @@ from src.core.strategy_library import (  # noqa: F401  (W4.2: 实现下沉 core,
     effective_config,
     rounding_safe,
     strategy_params,
+    strategy_unavailable_reason,
+    valid_price,
 )
 
 router = APIRouter()
@@ -40,6 +42,15 @@ def _load_strategies() -> dict:
         raise HTTPException(500, f"策略文件解析失败: {e}")
 
 
+def _strategy(data: dict, strategy_id: str, *, require_ready: bool = False) -> dict:
+    cfg = data.get(strategy_id)
+    if strategy_id == "data_completeness" or not isinstance(cfg, dict):
+        raise HTTPException(404, "策略不存在")
+    if require_ready and (reason := strategy_unavailable_reason(cfg)):
+        raise HTTPException(422, reason)
+    return cfg
+
+
 @router.get("/list")
 async def list_strategies():
     """列出所有可用策略。"""
@@ -51,6 +62,7 @@ async def list_strategies():
         if key == "data_completeness" or not isinstance(cfg, dict):
             continue
         strategy_data_status = completeness.get("strategy_data_status", {}).get(key, {})
+        reason = strategy_unavailable_reason(cfg)
         items.append({
             "id": key,
             "display_name": cfg.get("display_name", key),
@@ -63,7 +75,8 @@ async def list_strategies():
             "eod_fields": list(_eod_fields(cfg)),  # 需要的盘后字段
             "params": strategy_params(cfg),         # 可编辑参数(前端据此自动渲染表单)
             "data_window": strategy_data_status.get("available_in", "realtime"),
-            "available_now": strategy_data_status.get("available_in", "realtime") == "realtime",
+            "available_now": not reason and strategy_data_status.get("available_in", "realtime") == "realtime",
+            "unavailable_reason": reason,
         })
     return {"items": items, "total": len(items)}
 
@@ -72,9 +85,8 @@ async def list_strategies():
 async def get_strategy(strategy_id: str):
     """查看单个策略详情。"""
     data = _load_strategies()
-    if strategy_id not in data:
-        raise HTTPException(404, f"策略不存在: {strategy_id}")
-    cfg = data[strategy_id]
+    cfg = _strategy(data, strategy_id)
+    reason = strategy_unavailable_reason(cfg)
     completeness = data.get("data_completeness", {}).get("strategy_data_status", {}).get(strategy_id, {})
     return {
         "id": strategy_id,
@@ -89,6 +101,8 @@ async def get_strategy(strategy_id: str):
         "ui_badge": cfg.get("ui_badge", ""),
         "source": cfg.get("source", ""),
         "data_window": completeness.get("available_in", "realtime"),
+        "available_now": not reason and completeness.get("available_in", "realtime") == "realtime",
+        "unavailable_reason": reason,
     }
 
 
@@ -103,7 +117,7 @@ class ApplyRequest(BaseModel):
 class ScanRequest(BaseModel):
     strategy_id: str
     market: str = "CN"
-    limit: int = 50          # 返回 top N
+    limit: int = Field(50, ge=1)  # 返回 top N
     universe: str = "all"    # all=全市场, watchlist=自选+种子池
     min_score: float = 0.0   # 最低分过滤
     symbol_limit: int = 0    # 0=不限, 否则限制扫描股票数(调试用)
@@ -131,16 +145,14 @@ async def scan_strategy(
     from marketdata import Symbol
 
     data = _load_strategies()
-    if req.strategy_id not in data:
-        raise HTTPException(404, f"策略不存在: {req.strategy_id}")
-    cfg = effective_config(data[req.strategy_id], req.overrides)
+    cfg = effective_config(_strategy(data, req.strategy_id, require_ready=True), req.overrides)
 
     # 1. 确定扫描股票池
     mkt = (req.market or "CN").strip().upper()
     if req.symbols:
         # 自定义股票池(共振查询): 只保留 6 位数字码, 去重, 截断 100
         symbols = list(dict.fromkeys(s.strip() for s in req.symbols if str(s).strip().isdigit()))
-        symbols = [s for s in symbols if s.startswith(("60", "00", "30", "68"))][:100]
+        symbols = [s for s in symbols if len(s) == 6 and s.startswith(("60", "00", "30", "68"))][:100]
     elif req.universe == "watchlist":
         from src.web.database import SessionLocal
         from src.web.models import Stock
@@ -161,7 +173,11 @@ async def scan_strategy(
         from src.core.entry_candidates import MARKET_SCAN_SEED_SYMBOLS
         symbols += [s for s in MARKET_SCAN_SEED_SYMBOLS.get(mkt, []) if s not in symbols]
     else:
-        all_stocks = get_stock_list()
+        try:
+            all_stocks = get_stock_list()
+        except Exception as exc:
+            logger.warning("获取股票池失败", exc_info=True)
+            raise HTTPException(503, "股票池读取失败，请重试。") from exc
         symbols = []
         for s in all_stocks:
             code = str(s.get("symbol") or s.get("code") or "").strip()
@@ -178,12 +194,14 @@ async def scan_strategy(
             if mkt == "CN" and not code.startswith(("60", "00", "30", "68")):
                 continue
             symbols.append(code)
-        symbols = list(dict.fromkeys(symbols))
-
+    symbols = list(dict.fromkeys(symbols))
     if req.symbol_limit and req.symbol_limit > 0:
         symbols = symbols[: req.symbol_limit]
     if not symbols:
-        return {"items": [], "total": 0, "scanned": 0, "message": "股票池为空"}
+        if not req.symbols and req.universe != "watchlist":
+            raise HTTPException(503, "未获取到该市场的股票池，请重试。")
+        return {"items": [], "total": 0, "scanned": 0, "quoted": 0, "evaluated": 0,
+                "coverage": "empty", "evaluated_symbols": [], "message": "股票池内没有可扫描的标的。"}
 
     # 2. 腾讯批量行情(100只/批)
     vendor = TencentQuoteVendor()
@@ -196,18 +214,24 @@ async def scan_strategy(
             quotes = vendor.fetch(syms, {})
             for q in quotes:
                 d = _quote_to_dict(q)
-                quote_map[str(q.symbol)] = d
+                code = str(d.get("symbol") or "")
+                if code in batch and d.get("market", mkt) == mkt and valid_price(d):
+                    quote_map[code] = d
         except Exception as e:
             logger.warning(f"[scan] 批量行情失败 {i}..{i+batch_size}: {e}")
 
     # 3. 逐只评估
     results = []
+    evaluated = []
     for code in symbols:
         q = quote_map.get(code)
-        if not q or not q.get("current_price"):
+        if not q:
             continue
         r = _evaluate_strategy(cfg, q, req.strategy_id, code, mkt)
-        if r["passed"] and r["score"] >= req.min_score:
+        if not r["evaluated"]:
+            continue
+        evaluated.append(code)
+        if r["passed"] and r["score"] is not None and r["score"] >= req.min_score:
             results.append(r)
 
     # 4. 按分数排序, 取 top N
@@ -229,6 +253,11 @@ async def scan_strategy(
         "total": len(results),
         "scanned": len(symbols),
         "quoted": len(quote_map),
+        "evaluated": len(evaluated),
+        "coverage": ("complete" if len(evaluated) == len(symbols)
+                     else "partial" if evaluated else "unavailable"),
+        # 共振精筛只对明确评估过的标的显示未通过。全市场不回传数千个代码。
+        "evaluated_symbols": evaluated if req.symbols else None,
     }
 
 
@@ -236,14 +265,12 @@ async def scan_strategy(
 async def apply_strategy(req: ApplyRequest):
     """应用策略到单只股票: 硬过滤 + 因子打分。
 
-    用现有 quotes 拿实时字段; 盘后字段如果有则用, 没有则跳过对应过滤项。
+    缺少必要字段时明确返回未评估。
     """
     from src.core.marketdata_client import get_market_data
 
     data = _load_strategies()
-    if req.strategy_id not in data:
-        raise HTTPException(404, f"策略不存在: {req.strategy_id}")
-    cfg = effective_config(data[req.strategy_id], req.overrides)
+    cfg = effective_config(_strategy(data, req.strategy_id, require_ready=True), req.overrides)
 
     # 拉取股票行情(用 quotes, 通用接口)
     try:
@@ -253,8 +280,8 @@ async def apply_strategy(req: ApplyRequest):
         quotes = []
 
     q = _quote_to_dict(quotes[0]) if quotes else None
-    if not q or not q.get("current_price"):
-        raise HTTPException(404, f"未找到行情: {req.symbol} ({req.market})")
+    if not q or not valid_price(q) or str(q.get("symbol")) != req.symbol or q.get("market") != req.market:
+        raise HTTPException(503, "该标的行情暂不可用，请重试。")
 
     return _evaluate_strategy(cfg, q, req.strategy_id, req.symbol, req.market)
 

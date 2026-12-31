@@ -24,7 +24,7 @@ dual_low:
     change_pct_min: -4.5
     change_pct_max: 4.5
     turnover_rate_min: 0.5  # 避免死水低估值
-  # 东财字段(盘后可拿,缺则跳过)
+  # 估值与市值字段缺失时不参与评估
   pe_ttm_min: 0.01   # PE 必须为正,排除亏损公司(负 PE 不是低估值)
   pe_ttm_max: 15
   pb_max: 2.0
@@ -206,7 +206,7 @@ event_catalyst:
 
 dark_flow_tracking:
   display_name: "暗盘资金跟随"
-  description: "暗盘净流入>800万+明盘流出(拆单吸筹)，价格未涨时潜伏"
+  description: "暗盘净额至少 800 万元、当日涨幅不超过 3%，结合明暗盘背离强度与量比评分"
   category: "capital_flow"
   tags: ["dark_flow", "capital_flow", "accumulation"]
   filter:

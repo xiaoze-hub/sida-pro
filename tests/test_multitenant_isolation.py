@@ -507,7 +507,7 @@ class TestStrategiesScanC3:
             seen.append(symbol)
             return {
                 "strategy_id": strategy_id, "symbol": symbol, "market": market,
-                "passed": True, "score": 99.0, "score_breakdown": [],
+                "evaluated": True, "passed": True, "score": 99.0, "score_breakdown": [],
                 "failed_filters": [], "missing_fields": [], "current_data": {},
             }
 

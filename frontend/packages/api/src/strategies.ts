@@ -25,6 +25,7 @@ export interface StrategyItem {
   eod_fields: string[]
   data_window: 'realtime' | 'eod'
   available_now: boolean
+  unavailable_reason?: string | null
 }
 
 export interface StrategyListResponse {
@@ -54,7 +55,8 @@ export interface ApplyResult {
   name?: string | null
   market: string
   passed: boolean
-  score: number
+  evaluated: boolean
+  score: number | null
   score_breakdown: ScoreFactor[]
   failed_filters: { field: string; actual: number; required: string; threshold: number }[]
   missing_fields: string[]
@@ -90,6 +92,9 @@ export interface ScanResult {
   total: number
   scanned: number
   quoted: number
+  evaluated: number
+  coverage: 'empty' | 'unavailable' | 'partial' | 'complete'
+  evaluated_symbols?: string[] | null
   message?: string
 }
 

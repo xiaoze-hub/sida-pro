@@ -12,7 +12,7 @@ import {
   tdxApi,
   wencaiApi,
   type EntryCandidateItem,
-  type ScanItem,
+  type ScanResult,
   type StrategyCatalogItem,
   type StrategyItem,
   type StrategySignalItem,
@@ -71,7 +71,7 @@ type ResonanceRow = {
   fromWencai: boolean
   tdxRank: number | null
   wencaiRank: number | null
-  strategyPassed: boolean | null // null=未启用精筛
+  strategyPassed: boolean | null // 未启用精筛或缺少有效评估
   strategyScore: number | null
 }
 
@@ -500,15 +500,25 @@ export default function OpportunitiesPage() {
   // 策略库弹窗(合并自原独立页面 /strategies)
   const [strategyLibOpen, setStrategyLibOpen] = useState(false)
   const [scanning, setScanning] = useState(false)
-  const [scanResult, setScanResult] = useState<{ items: ScanItem[]; total: number; scanned: number; quoted: number } | null>(null)
+  const [scanResult, setScanResult] = useState<ScanResult | null>(null)
   const [scanError, setScanError] = useState('')
+  const [strategyListError, setStrategyListError] = useState(false)
+  const scanRequest = useRef(0)
+  useEffect(() => {
+    scanRequest.current++
+    setScanResult(null)
+    setScanError('')
+    setScanning(false)
+  }, [scanStrategyId, scanUniverse, market])
 
   const loadScanStrategies = useCallback(async () => {
+    setStrategyListError(false)
     try {
       const res = await strategiesApi.list()
       setScanStrategies(res.items || [])
     } catch {
       setScanStrategies([])
+      setStrategyListError(true)
     }
   }, [])
 
@@ -516,6 +526,7 @@ export default function OpportunitiesPage() {
 
   const doScan = useCallback(async () => {
     if (!scanStrategyId) return
+    const request = ++scanRequest.current
     setScanning(true)
     setScanError('')
     setScanResult(null)
@@ -527,11 +538,11 @@ export default function OpportunitiesPage() {
         universe: scanUniverse,
         min_score: 0,
       })
-      setScanResult(res)
-    } catch (e) {
-      setScanError(e instanceof Error ? e.message : '策略扫描失败')
+      if (request === scanRequest.current) setScanResult(res)
+    } catch {
+      if (request === scanRequest.current) setScanError('策略扫描失败，请重试。')
     } finally {
-      setScanning(false)
+      if (request === scanRequest.current) setScanning(false)
     }
   }, [scanStrategyId, market, scanUniverse])
 
@@ -759,6 +770,7 @@ export default function OpportunitiesPage() {
   const [resRows, setResRows] = useState<ResonanceRow[]>([])
   const [resFiltering, setResFiltering] = useState(false)
   const [resFilterDown, setResFilterDown] = useState(false)
+  const resRequest = useRef(0)
   const [resLastQuery, setResLastQuery] = useState('')
   const [resMeta, setResMeta] = useState<{ tdx: number; wencai: number; strategy: number; dropped: number; enginesDown: string } | null>(null)
   const [resError, setResError] = useState('')
@@ -766,34 +778,39 @@ export default function OpportunitiesPage() {
 
   // 策略精筛: 只对缓存的双引擎合并结果调 scan(symbols ≤100), 与并发查询解耦
   const applyResFilter = useCallback(async (strategyId: string, base: ResonanceRow[]) => {
+    const request = ++resRequest.current
     if (base.length === 0) return
+    setResFilterDown(false)
+    setResRows(sortResRows(base))
     if (!strategyId) {
       // 不精筛: 纯本地清除策略列, 零 API 调用
-      setResRows(sortResRows(base.map((r) => ({ ...r, strategyPassed: null, strategyScore: null }))))
+      setResFiltering(false)
       setResMeta((m) => (m ? { ...m, strategy: 0 } : m))
-      setResFilterDown(false)
       return
     }
     setResFiltering(true)
     try {
       const symbols = base.map((r) => r.symbol).slice(0, 100)
       const scan = await strategiesApi.scan({ strategy_id: strategyId, market: 'CN', limit: 100, symbols, min_score: 0 })
+      if (request !== resRequest.current) return
       const passed = new Map(scan.items.map((it) => [it.symbol, it.score]))
+      const evaluated = new Set(scan.evaluated_symbols ?? [])
       const rows = base.map((r) => (
         passed.has(r.symbol)
           ? { ...r, strategyPassed: true, strategyScore: passed.get(r.symbol) ?? null }
-          : { ...r, strategyPassed: false, strategyScore: null }
+          : { ...r, strategyPassed: evaluated.has(r.symbol) ? false : null, strategyScore: null }
       ))
       setResRows(sortResRows(rows))
       setResMeta((m) => (m ? { ...m, strategy: passed.size } : m))
-      setResFilterDown(false)
+      setResFilterDown(!evaluated.size && !passed.size)
     } catch {
+      if (request !== resRequest.current) return
       // 精筛失败: 退回未精筛结果并标注, 不影响已有数据
       setResRows(sortResRows(base))
       setResMeta((m) => (m ? { ...m, strategy: 0 } : m))
       setResFilterDown(true)
     } finally {
-      setResFiltering(false)
+      if (request === resRequest.current) setResFiltering(false)
     }
   }, [])
 
@@ -803,6 +820,8 @@ export default function OpportunitiesPage() {
       setResError('请输入题材或选股条件')
       return
     }
+    resRequest.current++
+    setResFiltering(false)
     setResLoading(true)
     setResError('')
     setResRows([])
@@ -1461,6 +1480,12 @@ export default function OpportunitiesPage() {
             </details>
           </div>
           {/* 共振查询(2026-08-22): 一句输入 → 问小达+问财并发 → 策略库精筛 → 共振排序 */}
+          {strategyListError && (toolTab === 'strategy' || toolTab === 'resonance') && (
+            <div role="alert" className="flex items-center gap-2 text-[14px] text-muted-foreground">
+              策略列表读取失败
+              <Button variant="outline" size="sm" onClick={loadScanStrategies}>重试读取策略</Button>
+            </div>
+          )}
           <TabsContent value="resonance">
             <div className="flex items-center gap-2 flex-wrap">
               <Input
@@ -1487,7 +1512,9 @@ export default function OpportunitiesPage() {
                 <SelectContent>
                   <SelectItem value="none">不精筛</SelectItem>
                   {scanStrategies.map((s) => (
-                    <SelectItem key={s.id} value={s.id}>{s.display_name}</SelectItem>
+                    <SelectItem key={s.id} value={s.id} disabled={!!s.unavailable_reason}>
+                      {s.display_name}{s.unavailable_reason ? ' · 暂不可用' : ''}
+                    </SelectItem>
                   ))}
                 </SelectContent>
               </Select>
@@ -1513,12 +1540,16 @@ export default function OpportunitiesPage() {
                 <span>
                   「{resLastQuery}」合并 <span className="text-foreground font-medium">{resRows.length}</span> 只
                   (问小达 {resMeta.tdx} · 问财 {resMeta.wencai}
-                  {resStrategyId ? ` · 策略通过 ${resMeta.strategy}` : ''})
+                  {resStrategyId && !resFiltering && !resFilterDown && !resError
+                    ? ` · 已评估 ${resRows.filter(r => r.strategyPassed != null).length} 只 · 通过 ${resMeta.strategy} 只` : ''})
                 </span>
                 {resMeta.dropped > 0 && <span>无法识别 {resMeta.dropped} 行已忽略</span>}
                 {resFiltering && <span className="text-primary">策略精筛中…</span>}
-                {resFilterDown && (
-                  <span className="text-amber-600 dark:text-amber-500">⚠ 策略精筛不可用,已显示未精筛结果</span>
+                {resStrategyId && !resFiltering && !resLoading && resRows.some(r => r.strategyPassed == null) && (
+                  <>
+                    <span>{resFilterDown ? '精筛暂不可用，保留原始结果' : '部分标的未评估，单次最多精筛 100 只'}</span>
+                    <Button size="sm" variant="outline" onClick={() => void applyResFilter(resStrategyId, resBaseRows)}>重试精筛</Button>
+                  </>
                 )}
                 {resMeta.enginesDown && (
                   <span className="text-amber-600 dark:text-amber-500">⚠ {resMeta.enginesDown} 不可用,基于剩余引擎共振</span>
@@ -1615,7 +1646,7 @@ export default function OpportunitiesPage() {
                           </td>
                           <td className="py-1.5 pr-2 text-center">
                             {r.strategyPassed == null
-                              ? <span className="text-muted-foreground">—</span>
+                              ? <span className="text-muted-foreground">{resStrategyId ? (resFiltering ? '评估中' : '未评估') : '—'}</span>
                               : r.strategyPassed
                                 ? <span className="text-primary font-semibold">✓ {r.strategyScore?.toFixed(0)}</span>
                                 : <span className="text-muted-foreground">✗</span>}
@@ -1648,7 +1679,9 @@ export default function OpportunitiesPage() {
                 </SelectTrigger>
                 <SelectContent>
                   {scanStrategies.map((s) => (
-                    <SelectItem key={s.id} value={s.id}>{s.display_name}</SelectItem>
+                    <SelectItem key={s.id} value={s.id} disabled={!!s.unavailable_reason}>
+                      {s.display_name}{s.unavailable_reason ? ' · 暂不可用' : ''}
+                    </SelectItem>
                   ))}
                 </SelectContent>
               </Select>
@@ -1670,13 +1703,18 @@ export default function OpportunitiesPage() {
               </Button>
               {scanResult && (
                 <span className="text-[12px] text-muted-foreground">
-                  扫描 {scanResult.scanned} 只 → 命中 {scanResult.total} 只
+                  入池 {scanResult.scanned} 只 · 有效报价 {scanResult.quoted} 只 · 已评估 {scanResult.evaluated ?? '--'} 只
+                  {scanResult.evaluated > 0 && ` · 命中 ${scanResult.total} 只`}
                 </span>
               )}
             </div>
-            {scanError && (
-              <div className="mt-2 text-[12px] text-amber-700 dark:text-amber-500 flex items-center gap-1.5">
-                <AlertTriangle className="w-3.5 h-3.5" /> {scanError}
+            {(scanError || (scanResult && scanResult.coverage !== 'complete' && scanResult.coverage !== 'empty')) && (
+              <div role="status" className="mt-2 flex flex-wrap items-center gap-2 text-[14px] text-muted-foreground">
+                <AlertTriangle className="size-4" />
+                {scanError || (scanResult && (scanResult.quoted === 0 ? '未取得有效行情，无法评估。'
+                  : !scanResult.evaluated ? '缺少必要的策略数据，无法评估。'
+                  : `仅显示已评估结果。缺少报价 ${scanResult.scanned - scanResult.quoted} 只，字段不全 ${scanResult.quoted - scanResult.evaluated} 只。`))}
+                <Button variant="outline" size="sm" onClick={doScan}>重试扫描</Button>
               </div>
             )}
             {scanResult && scanResult.items.length > 0 && (
@@ -1723,14 +1761,12 @@ export default function OpportunitiesPage() {
                 </table>
               </div>
             )}
-            {scanResult && scanResult.items.length === 0 && (
+            {scanResult?.coverage === 'empty' && (
+              <p className="mt-3 text-[14px] text-muted-foreground">股票池内没有可扫描的标的。</p>
+            )}
+            {scanResult?.coverage === 'complete' && scanResult.total === 0 && (
               <div className="mt-3 text-[12px] text-muted-foreground">
-                没有股票通过该策略的硬过滤条件
-                <span className="block mt-1 text-[12px] text-muted-foreground">
-                  {new Date().getHours() < 9 || new Date().getHours() >= 15
-                    ? '💡 当前为非交易时段, 腾讯行情中涨跌幅/量比/换手为 0, 依赖量能条件的策略(资金热度/放量突破)会筛不出票。建议交易时段使用, 或改选估值类策略(双低/低波质量)。'
-                    : '可尝试放宽条件或切换为「自选+种子池」范围'}
-                </span>
+                已完成全部评估，没有股票符合该策略条件。
               </div>
             )}
           </TabsContent>

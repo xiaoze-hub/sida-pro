@@ -4,7 +4,7 @@
 策略口径。本模块把实现下沉到 core, API 层只做参数校验与响应封装(import 后再导出,
 保持既有导入路径可用)。
 
-口径与实现逐字保留(搬迁, 非重写); 由 `tests/test_strategy_semantics.py` 与
+过滤和评分共享同一套字段约束。由 `tests/test_strategy_semantics.py` 与
 `tests/test_strategies_scan.py` 锁定行为。
 """
 
@@ -12,8 +12,7 @@ from __future__ import annotations
 
 import logging
 import math
-
-from fastapi import HTTPException
+from collections.abc import Callable
 
 logger = logging.getLogger(__name__)
 
@@ -111,172 +110,136 @@ def _quote_to_dict(q) -> dict:
     return {"current_price": getattr(q, "current_price", None)}
 
 
+def _amount_score(yuan: float) -> float:
+    """按既有三个成交额锚点分段线性插值，单位始终为元。"""
+    if yuan <= 100_000_000:
+        return 50 * (yuan - 10_000_000) / 90_000_000
+    return 50 + 50 * (yuan - 100_000_000) / 400_000_000
+
+
+def _pe_score(pe: float) -> float:
+    # 极低 PE 可能源于一次性收益。
+    return min(55.0 if pe < 3 else 100.0, 100 - pe * 3.3)
+
+
+# 阈值按原字段比较；过滤和评分不能从“有一条报价”推断为“所有因子均就绪”。
+_FILTER_FIELDS = {
+    "price": "current_price", "change_pct": "change_pct",
+    "volume_ratio": "volume_ratio", "turnover_rate": "turnover_rate",
+    "pe_ttm": "pe_ttm", "pb": "pb_ratio", "market_cap": "total_market_value",
+    "dark_flow_net": "dark_flow_net",
+}
+
+# 实际执行函数即支持清单。禁止给未接入的因子分配默认分、重分配权重或以量比代替。
+_FACTORS: dict[str, tuple[tuple[str, ...], Callable[..., float]]] = {
+    "low_pe": (("pe_ttm",), _pe_score),
+    "low_pb": (("pb_ratio",), lambda pb: 100 - pb * 25),
+    "volume_ratio": (("volume_ratio",), lambda ratio: ratio * 50),
+    "change_pct": (("change_pct",), lambda pct: 50 + pct * 10),
+    "turnover_rate": (("turnover_rate",), lambda rate: rate * 12.5),
+    "stable_amount": (("amount",), _amount_score),
+    "stable": (("turnover_rate", "volume_ratio"),
+               lambda rate, ratio: 100 - abs(rate - 2) * 20 - abs(ratio - 1) * 15),
+    "oversold": (("change_pct",), lambda pct: 50 - pct * 10),
+    "reversal": (("change_pct",), lambda pct: 100 + min(0.0, pct) * 10),
+}
+
+_FACTOR_NAMES = {
+    "dark_flow_net": "暗盘净额", "divergence_strength": "明暗盘背离强度",
+    "sentiment_fit": "情绪匹配度", "momentum": "动量", "catalyst_score": "事件催化评分",
+}
+
+
+def _thresholds(cfg: dict) -> dict:
+    # 兼容 dual_low 在顶层声明估值阈值，filter 内的同名项优先。
+    top = {k: v for k, v in cfg.items() if k.endswith(("_min", "_max"))}
+    return {**top, **(cfg.get("filter") or {})}
+
+
+def _number(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (float, int)):
+        return None
+    return float(value) if math.isfinite(value) else None
+
+
+def valid_price(quote: dict) -> bool:
+    price = _number(quote.get("current_price"))
+    return price is not None and price > 0
+
+
+def strategy_unavailable_reason(cfg: dict, *, quote_only: bool = True) -> str | None:
+    """单股、批量和目录共用，避免展示了条件但执行时静默丢弃。"""
+    thresholds = _thresholds(cfg)
+    ranking = cfg.get("ranking_factors") or {}
+    for key, value in thresholds.items():
+        prefix, _, op = key.rpartition("_")
+        if prefix not in _FILTER_FIELDS or op not in {"min", "max"} or _number(value) is None:
+            return "策略含未支持的过滤条件，暂不能评估。"
+    if any(_number(w) is None or w < 0 for w in ranking.values()):
+        return "策略评分权重无效，暂不能评估。"
+    missing = [k for k in ranking if k not in _FACTORS]
+    if quote_only and any(key.startswith("dark_flow_net_") for key in thresholds) and "dark_flow_net" not in missing:
+        missing.append("dark_flow_net")
+    if missing:
+        names = "、".join(_FACTOR_NAMES.get(k, k) for k in missing)
+        return f"当前行情缺少{names}，暂不能评估。"
+    return None
+
+
 def _evaluate_strategy(cfg: dict, q: dict, strategy_id: str, symbol: str, market: str) -> dict:
-    """对单只股票的 dict 行情执行策略硬过滤 + 因子打分(apply/scan 共用)。
+    """不完整的评估不参与排名。硬条件不满足与字段无法验证分开记录。"""
+    data = {key: _number(q.get(key)) for key in _FILTER_FIELDS.values()}
+    if q.get("pe_ttm") is None:
+        data["pe_ttm"] = _number(q.get("pe_ratio"))
+    data["amount"] = _number(q.get("amount") if q.get("amount") is not None else q.get("turnover"))
+    missing: list[str] = []
+    failures: list[dict] = []
+    reason = strategy_unavailable_reason(cfg, quote_only=False)
+    for key, threshold in _thresholds(cfg).items():
+        prefix, _, op = key.rpartition("_")
+        field = _FILTER_FIELDS.get(prefix)
+        if not field or op not in {"min", "max"} or _number(threshold) is None:
+            missing.append(key)
+            continue
+        value = data[field]
+        if value is None or (field == "current_price" and value <= 0):
+            missing.append(field)
+        elif (op == "min" and value < threshold) or (op == "max" and value > threshold):
+            failures.append({"field": field, "actual": value, "required": op, "threshold": threshold})
 
-    纯函数, 不发起网络请求。字段缺失 → missing_fields 标注并跳过该过滤项。
-    """
-    filter_cfg = cfg.get("filter", {})
-    ranking = cfg.get("ranking_factors", {})
-
-    def getf(key, default=None):
-        return q.get(key, default)
-
-    # 字段名规范化: 腾讯行情 pe_ratio → pe_ttm 统一口径
-    if q.get("pe_ttm") is None and q.get("pe_ratio") is not None:
-        q = {**q, "pe_ttm": q["pe_ratio"]}
-
-    current_price = getf("current_price")
-    change_pct = getf("change_pct")
-    volume_ratio = getf("volume_ratio")
-    turnover_rate = getf("turnover_rate")
-    # 2026-08-26 顺手修: 行情对象字段名是 turnover(成交额,元), 'amount' 恒为 None
-    amount = getf("amount") or getf("turnover")  # 元
-    open_p = getf("open")
-    high = getf("high")
-    low = getf("low")
-    pe_ttm = getf("pe_ttm")
-    if pe_ttm is None:
-        pe_ttm = getf("pe_ratio")  # 腾讯行情字段名
-    pb_ratio = getf("pb_ratio")
-    market_cap = getf("total_market_value")  # 亿
-
-    # 硬过滤 + 标注缺失项
-    passed = True
-    failed_filters = []
-    missing_fields = []
-
-    def check(name, actual, op, threshold):
-        nonlocal passed
-        if actual is None:
-            # 2026-08-23 P3 修复: 字段缺失 = 无法验证 = 不通过(保守语义)。
-            # 此前"跳过该条件"会让放量策略在无量能数据时裸筛全市场。
-            missing_fields.append(name)
-            passed = False
-            failed_filters.append({"field": name, "actual": None, "required": op, "threshold": threshold})
-            return
-        ok = (
-            (op == "min" and actual >= threshold)
-            or (op == "max" and actual <= threshold)
-        )
-        if not ok:
-            passed = False
-            failed_filters.append({"field": name, "actual": actual, "required": op, "threshold": threshold})
-
-    # 实时字段(2026-08-23 P3: 字段缺失时也进 check → missing 标注 + 不通过,
-    # 此前的 "is not None" 守卫会让缺数据的票静默通过全部过滤)
-    if "price_min" in filter_cfg:
-        check("current_price", current_price, "min", filter_cfg["price_min"])
-    if "price_max" in filter_cfg:
-        check("current_price", current_price, "max", filter_cfg["price_max"])
-    if "change_pct_min" in filter_cfg:
-        check("change_pct", change_pct, "min", filter_cfg["change_pct_min"])
-    if "change_pct_max" in filter_cfg:
-        check("change_pct", change_pct, "max", filter_cfg["change_pct_max"])
-    if "volume_ratio_min" in filter_cfg:
-        check("volume_ratio", volume_ratio, "min", filter_cfg["volume_ratio_min"])
-    if "volume_ratio_max" in filter_cfg:
-        check("volume_ratio", volume_ratio, "max", filter_cfg["volume_ratio_max"])
-    if "turnover_rate_min" in filter_cfg:
-        check("turnover_rate", turnover_rate, "min", filter_cfg["turnover_rate_min"])
-    if "turnover_rate_max" in filter_cfg:
-        check("turnover_rate", turnover_rate, "max", filter_cfg["turnover_rate_max"])
-    # 盘后字段(pe_ttm/pb/market_cap) — 既可能在 filter 里也可能在 cfg 顶层
-    for prefix in ("pe_ttm", "pb", "market_cap"):
-        for suffix in ("_min", "_max"):
-            key = f"{prefix}{suffix}"
-            threshold = filter_cfg.get(key)
-            if threshold is None:
-                threshold = cfg.get(key)  # 兜底从 cfg 顶层取(dual_low 写法)
-            if threshold is None:
-                continue
-            actual_field = {"pe_ttm": "pe_ttm", "pb": "pb_ratio", "market_cap": "total_market_value"}[prefix]
-            actual = getf(actual_field)
-            if actual is None:
-                missing_fields.append(actual_field)
-                passed = False  # 2026-08-23 P3: 缺失 = 无法验证 = 不通过
-                failed_filters.append({"field": actual_field, "actual": None, "required": suffix.lstrip("_"), "threshold": threshold})
-            elif suffix == "_min" and actual < threshold:
-                passed = False
-                failed_filters.append({"field": actual_field, "actual": actual, "required": "min", "threshold": threshold})
-            elif suffix == "_max" and actual > threshold:
-                passed = False
-                failed_filters.append({"field": actual_field, "actual": actual, "required": "max", "threshold": threshold})
-
-    # 因子打分(简化版: 归一化到 0-100)
     score = 50.0
-    score_breakdown = []
-    if "low_pe" in ranking and pe_ttm is not None and pe_ttm > 0:
-        # PE 越低分越高(PE=0 得 100, PE=30 得 0)
-        s = max(0, min(100, 100 - pe_ttm * 3.3))
-        # 2026-08-23 P3 修复: PE<3 多为一次性收益/ST 脱帽等异常, 封顶防价值陷阱排第一
-        if pe_ttm < 3:
-            s = min(s, 55.0)
-        score += (s - 50) * ranking["low_pe"]
-        score_breakdown.append({"factor": "low_pe", "raw": pe_ttm, "score": round(s, 1), "weight": ranking["low_pe"]})
-    if "low_pb" in ranking and pb_ratio is not None and pb_ratio > 0:
-        s = max(0, min(100, 100 - pb_ratio * 25))
-        score += (s - 50) * ranking["low_pb"]
-        score_breakdown.append({"factor": "low_pb", "raw": pb_ratio, "score": round(s, 1), "weight": ranking["low_pb"]})
-    if "volume_ratio" in ranking and volume_ratio is not None:
-        # 量比 1.0 = 50分, 2.0+ = 100, 0.5 = 0
-        s = max(0, min(100, volume_ratio * 50))
-        score += (s - 50) * ranking["volume_ratio"]
-        score_breakdown.append({"factor": "volume_ratio", "raw": volume_ratio, "score": round(s, 1), "weight": rounding_safe(ranking["volume_ratio"])})
-    if "change_pct" in ranking and change_pct is not None:
-        # 涨跌幅 -5~+5% 映射到 0~100
-        s = max(0, min(100, 50 + change_pct * 10))
-        score += (s - 50) * ranking["change_pct"]
-        score_breakdown.append({"factor": "change_pct", "raw": change_pct, "score": round(s, 1), "weight": rounding_safe(ranking["change_pct"])})
-    if "turnover_rate" in ranking and turnover_rate is not None:
-        # 换手率 0~8% 映射到 0~100
-        s = max(0, min(100, turnover_rate * 12.5))
-        score += (s - 50) * ranking["turnover_rate"]
-        score_breakdown.append({"factor": "turnover_rate", "raw": turnover_rate, "score": round(s, 1), "weight": rounding_safe(ranking["turnover_rate"])})
-    if "stable_amount" in ranking and amount is not None and amount > 0:
-        # 成交额 1亿=50, 5亿+=100, 0.1亿=0
-        s = max(0, min(100, 25 + 15 * (amount ** 0.3)))
-        score += (s - 50) * ranking["stable_amount"]
-        score_breakdown.append({"factor": "stable_amount", "raw": amount, "score": round(s, 1), "weight": rounding_safe(ranking["stable_amount"])})
-    if "stable" in ranking and turnover_rate is not None and volume_ratio is not None:
-        # 稳定 = 换手率中等 + 量比稳定(1附近)
-        stability = 100 - abs(turnover_rate - 2.0) * 20 - abs(volume_ratio - 1.0) * 15
-        s = max(0, min(100, stability))
-        score += (s - 50) * ranking["stable"]
-        score_breakdown.append({"factor": "stable", "raw": f"turnover={turnover_rate}, vol_ratio={volume_ratio}", "score": round(s, 1), "weight": rounding_safe(ranking["stable"])})
-    if "oversold" in ranking and change_pct is not None:
-        # 跌越多(超卖)分越高, change_pct=-5 → 100, +5 → 0
-        s = max(0, min(100, 50 - change_pct * 10))
-        score += (s - 50) * ranking["oversold"]
-        score_breakdown.append({"factor": "oversold", "raw": change_pct, "score": round(s, 1), "weight": rounding_safe(ranking["oversold"])})
-    if "reversal" in ranking and change_pct is not None:
-        # 反转信号: 企稳度打分 — 涨/平(企稳)=满分, 继续跌按跌幅衰减(-5% → 50, -10% → 0)
-        # 2026-08-23 P3 修复: 此前方向写反(涨 0 分跌加分, 与"企稳"语义相反)
-        s = 100 if change_pct >= 0 else max(0, 100 + change_pct * 10)
-        score += (s - 50) * ranking["reversal"]
-        score_breakdown.append({"factor": "reversal", "raw": change_pct, "score": round(s, 1), "weight": rounding_safe(ranking["reversal"])})
+    breakdown = []
+    ranking = cfg.get("ranking_factors") or {}
+    for factor, weight in ranking.items():
+        if factor not in _FACTORS or _number(weight) is None or weight < 0:
+            missing.append(factor)
+            continue
+        fields, score_fn = _FACTORS[factor]
+        absent = [
+            f for f in fields
+            if data[f] is None or (f in {"pe_ttm", "pb_ratio", "amount"} and data[f] <= 0)
+        ]
+        if absent:
+            # 已明确不符合硬条件的负 PE 等不当成行情缺失。
+            missing.extend(f for f in absent if not any(item["field"] == f for item in failures))
+            continue
+        values = [data[f] for f in fields]
+        points = max(0.0, min(100.0, score_fn(*values)))
+        score += (points - 50) * weight
+        raw = values[0] if len(values) == 1 else f"turnover={values[0]}, vol_ratio={values[1]}"
+        breakdown.append({"factor": factor, "raw": raw, "score": round(points, 1), "weight": rounding_safe(weight)})
 
-    score = max(0, min(100, round(score, 1)))
-
+    data["market_cap"] = data.pop("total_market_value")
+    if data["dark_flow_net"] is None:
+        data.pop("dark_flow_net")
+    evaluated = not missing and not reason
     return {
-        "strategy_id": strategy_id,
-        "symbol": symbol,
-        "market": market,
-        "passed": passed,
-        "score": score,
-        "score_breakdown": score_breakdown,
-        "failed_filters": failed_filters,
-        "missing_fields": missing_fields,
-        "current_data": {
-            "current_price": current_price,
-            "change_pct": change_pct,
-            "volume_ratio": volume_ratio,
-            "turnover_rate": turnover_rate,
-            "amount": amount,
-            "pe_ttm": pe_ttm,
-            "pb_ratio": pb_ratio,
-            "market_cap": market_cap,
-        },
+        "strategy_id": strategy_id, "symbol": symbol, "market": market,
+        "evaluated": evaluated, "passed": evaluated and not failures,
+        "score": max(0, min(100, round(score, 1))) if evaluated and len(breakdown) == len(ranking) else None,
+        "score_breakdown": breakdown, "failed_filters": failures,
+        "missing_fields": list(dict.fromkeys(missing)), "current_data": data,
+        "unavailable_reason": reason,
     }
 
 
