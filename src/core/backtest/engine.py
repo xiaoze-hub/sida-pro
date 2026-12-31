@@ -26,9 +26,9 @@
 
 from __future__ import annotations
 
-import logging
-from dataclasses import dataclass
-from datetime import datetime, timedelta
+from dataclasses import dataclass, field
+from datetime import datetime
+from math import isfinite
 from typing import Callable
 
 from src.core.backtest import metrics as M
@@ -36,8 +36,6 @@ from src.core.backtest.cost_model import CostModel
 from src.core.backtest.data_adapter import PriceBar, first_index_after
 from src.core.limit_rules import limit_down_price, limit_up_price
 from src.core.trading_calendar import add_trading_days
-
-logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -71,6 +69,20 @@ class BTTrade:
 
 
 @dataclass
+class OpenPosition:
+    """已买入但截至样本末日仍无法卖出的仓位。按收盘价估值，未扣卖出费用。"""
+
+    symbol: str
+    market: str
+    entry_date: str
+    entry_price: float
+    quantity: int
+    mark_date: str
+    mark_price: float
+    unrealized_pnl: float
+
+
+@dataclass
 class BacktestResult:
     trades: list[BTTrade]
     equity_curve: list[float]
@@ -80,6 +92,7 @@ class BacktestResult:
     skipped: int = 0
     skipped_cash: int = 0   # B2.1: 因现金不足被跳过
     skipped_slots: int = 0  # B2.1: 因并发持仓上限被跳过
+    open_positions: list[OpenPosition] = field(default_factory=list)
 
 
 PositionSizer = Callable[[float], int]  # price -> qty
@@ -93,36 +106,36 @@ def simulate_exit(
     target: float | None,
     max_hold: int,
     sellable: Callable[[int], bool] | None = None,
-) -> tuple[float, str, str, int]:
-    """逐日止损/止盈/到期撮合(B2.1 抽出, 供单笔与组合引擎共用, 行为零变更)。
+) -> tuple[float, str, str, int] | None:
+    """逐日止损/止盈/到期撮合，供单笔与组合引擎共用。
 
     返回 (exit_price, exit_date, exit_reason, holding_bars)。
     - T+1: 入场日当天不检查(从 entry_idx+1 起);
     - 跳空: 开盘已越过止损/止盈按开盘价成交;
     - 一字跌停(sellable(j)=False)时止损/到期顺延到下一可成交日;
-    - 全程未触发 → 最后一根收盘(eod)。
+    - 全程未触发时，仅在末日可卖出才按收盘价平仓，否则返回 None。
     """
     is_sellable = sellable or (lambda _j: True)
     for j in range(entry_idx + 1, len(bars)):
         held = j - entry_idx
         bar = bars[j]
+        if bar.date <= bars[entry_idx].date or not is_sellable(j):
+            continue
         if stop and stop > 0:
             if bar.open <= stop:  # 跳空跌破
-                if is_sellable(j):
-                    return bar.open, bar.date, "stop_loss", held
+                return bar.open, bar.date, "stop_loss", held
             elif bar.low <= stop:
-                if is_sellable(j):
-                    return stop, bar.date, "stop_loss", held
+                return stop, bar.date, "stop_loss", held
         if target and target > 0:
             if bar.open >= target:  # 跳空冲高
                 return bar.open, bar.date, "target", held
             if bar.high >= target:
                 return target, bar.date, "target", held
         if held >= max_hold:
-            if is_sellable(j):
-                return bar.close, bar.date, "expire", held
-    last = bars[-1]
-    return last.close, last.date, "eod", len(bars) - 1 - entry_idx
+            return bar.close, bar.date, "expire", held
+        if j == len(bars) - 1:
+            return bar.close, bar.date, "eod", held
+    return None
 
 
 def fixed_cash_sizer(cash_per_trade: float, lot: int = 100) -> PositionSizer:
@@ -171,13 +184,15 @@ class Backtester:
         return not (bar.open >= up - 1e-9 and bar.high <= up + 1e-9)
 
     def _sellable(self, bars: list[PriceBar], idx: int, signal: Signal) -> bool:
-        """一字跌停(全天封死)时卖不出 → False; 无法判定 → True。"""
+        """一字跌停或无有效成交量时不能卖出。"""
+        bar = bars[idx]
+        if not bar.volume or not isfinite(bar.volume) or bar.volume <= 0:
+            return False
         dn = limit_down_price(
             signal.symbol, bars[idx - 1].close if idx > 0 else None, signal.is_st
         )
         if dn is None:
             return True
-        bar = bars[idx]
         return not (bar.open <= dn + 1e-9 and bar.low >= dn - 1e-9)
 
     def _cap_qty(self, qty: int, volume: float) -> int:
@@ -186,62 +201,57 @@ class Backtester:
             vol = float(volume or 0.0)
         except Exception:
             vol = 0.0
-        if vol <= 0 or qty <= 0:
+        if not isfinite(vol) or vol <= 0 or qty <= 0:
             return 0
         cap = int(vol * self.participation_rate)
         cap = (cap // self.lot) * self.lot
         return int(min(int(qty), cap))
 
-    def run_single(self, signal: Signal, bars: list[PriceBar]) -> BTTrade | None:
-        """单信号回测:下一交易日开盘入场,逐日止损/止盈/到期平仓。
-
-        B0.2(2026-09-09): 涨跌停不可成交 —— 一字涨停买不进(顺延到下一可成交日,
-        全程封板则该信号作废); 一字跌停卖不出(止损/到期顺延); 成交量参与率上限
-        (单笔 ≤ 当日成交量 × participation_rate, 不足一手则顺延/作废)。
-        """
-        if not bars:
-            return None
+    def _candidate(
+        self, signal: Signal, bars: list[PriceBar]
+    ) -> tuple[int, float, int] | None:
+        """入场受涨停、容量及 T+1 样本边界限制。末日才可买入的信号跳过。"""
         ei = first_index_after(bars, signal.signal_date)
-        if ei is None or ei >= len(bars):
-            return None
-
-        entry_idx = None
-        entry_price = 0.0
-        qty = 0
-        while ei < len(bars):
+        while ei is not None and ei < len(bars) and bars[ei].date < bars[-1].date:
             bar = bars[ei]
-            px = bar.open if signal.entry_price is None else float(signal.entry_price)
-            if px > 0 and self._buyable(bars, ei, signal):
+            px = round(bar.open if signal.entry_price is None else float(signal.entry_price), 4)
+            if isfinite(px) and px > 0 and self._buyable(bars, ei, signal):
                 q = self._cap_qty(self.sizer(px), bar.volume)
                 if q > 0:
-                    entry_idx, entry_price, qty = ei, px, q
-                    break
+                    return ei, px, q
             ei += 1
-        if entry_idx is None:
-            return None
+        return None
 
-        stop = signal.stop_loss
-        target = signal.target_price
-        max_hold = max(1, int(signal.holding_days or 10))
-
-        # B2.1: 出场撮合抽到 simulate_exit(单笔/组合引擎共用), 行为与原实现一致
-        exit_price, exit_date, exit_reason, held = simulate_exit(
+    def _settle(
+        self, signal: Signal, bars: list[PriceBar], entry_idx: int, entry_price: float, qty: int,
+    ) -> BTTrade | OpenPosition:
+        """按实际入场数量结算。无法平仓时保留敞口，不虚构回款。"""
+        fill = simulate_exit(
             bars,
             entry_idx,
-            stop=stop,
-            target=target,
-            max_hold=max_hold,
+            stop=signal.stop_loss,
+            target=signal.target_price,
+            max_hold=max(1, int(signal.holding_days or 10)),
             sellable=lambda j: self._sellable(bars, j, signal),
         )
-
+        if fill is None:
+            buy = self.cost.fill("buy", entry_price, qty)
+            return OpenPosition(
+                symbol=signal.symbol, market=signal.market, entry_date=bars[entry_idx].date,
+                entry_price=entry_price, quantity=qty, mark_date=bars[-1].date,
+                mark_price=bars[-1].close, unrealized_pnl=round(buy.cash_delta + qty * bars[-1].close, 4),
+            )
+        exit_price, exit_date, exit_reason, held = fill
+        # 成交、盈亏与净值重放用同一精度，避免高精度复权价在重放时产生尾差。
+        exit_price = round(exit_price, 4)
         rt = self.cost.round_trip_pnl(entry_price, exit_price, qty)
         return BTTrade(
             symbol=signal.symbol,
             market=signal.market,
             entry_date=bars[entry_idx].date,
-            entry_price=round(entry_price, 4),
+            entry_price=entry_price,
             exit_date=exit_date,
-            exit_price=round(exit_price, 4),
+            exit_price=exit_price,
             quantity=qty,
             pnl=rt["pnl"],
             pnl_pct=rt["pnl_pct"],
@@ -250,8 +260,16 @@ class Backtester:
             holding_bars=held,
         )
 
+    def run_single(self, signal: Signal, bars: list[PriceBar]) -> BTTrade | None:
+        """只返回已平仓交易。批量 run 另行保留未平仓仓位及浮动盈亏。"""
+        candidate = self._candidate(signal, bars)
+        if candidate is None:
+            return None
+        result = self._settle(signal, bars, *candidate)
+        return result if isinstance(result, BTTrade) else None
+
     @staticmethod
-    def _bar_key(trade: BTTrade, bars_by_symbol: dict):
+    def _bar_key(trade: BTTrade | OpenPosition, bars_by_symbol: dict):
         """定位该笔交易在 bars_by_symbol 中的键((symbol, market) 优先, 退化为 symbol)。"""
         key = (trade.symbol, trade.market)
         if key in bars_by_symbol:
@@ -261,7 +279,7 @@ class Backtester:
         return None
 
     def _daily_equity_curve(
-        self, trades: list[BTTrade], bars_by_symbol: dict
+        self, trades: list[BTTrade | OpenPosition], bars_by_symbol: dict
     ) -> tuple[list[float], list[str]]:
         """逐交易日净值曲线 = 现金 + 持仓当日收盘市值(含浮动盈亏)。
 
@@ -272,7 +290,7 @@ class Backtester:
             return [self.initial_capital], [""]
 
         start = min(t.entry_date for t in trades)
-        end = max(t.exit_date for t in trades)
+        end = max(t.exit_date if isinstance(t, BTTrade) else t.mark_date for t in trades)
         all_dates = sorted(
             {
                 b.date
@@ -288,11 +306,12 @@ class Backtester:
         for key, bars in bars_by_symbol.items():
             close_by_key[key] = {b.date: b.close for b in bars}
 
-        entries: dict[str, list[tuple[int, BTTrade]]] = {}
+        entries: dict[str, list[tuple[int, BTTrade | OpenPosition]]] = {}
         exits: dict[str, list[tuple[int, BTTrade]]] = {}
         for idx, t in enumerate(trades):
             entries.setdefault(t.entry_date, []).append((idx, t))
-            exits.setdefault(t.exit_date, []).append((idx, t))
+            if isinstance(t, BTTrade):
+                exits.setdefault(t.exit_date, []).append((idx, t))
 
         cash = self.initial_capital
         open_pos: list[dict] = []
@@ -313,20 +332,38 @@ class Backtester:
                         "tid": idx,
                         "key": self._bar_key(t, bars_by_symbol),
                         "qty": t.quantity,
-                        "entry_price": t.entry_price,
+                        "last_price": t.entry_price,
                     }
                 )
 
             mv = 0.0
             for p in open_pos:
                 px = close_by_key.get(p["key"], {}).get(d)
-                if px is None:
-                    px = p["entry_price"]  # 当日无行情(停牌等)按成本估值, 保守
-                mv += p["qty"] * px
+                if px is not None:
+                    p["last_price"] = px
+                mv += p["qty"] * p["last_price"]  # 无当日行情时沿用最后收盘，保留已有浮亏
             curve.append(round(cash + mv, 4))
             dates.append(d)
 
         return curve, dates
+
+    def _result(
+        self, positions: list[BTTrade | OpenPosition], bars_by_symbol: dict, skipped: int,
+        *, skipped_cash: int = 0, skipped_slots: int = 0,
+    ) -> BacktestResult:
+        curve, dates = self._daily_equity_curve(positions, bars_by_symbol)
+        M.validate_equity_curve(curve, dates)
+        trades = [p for p in positions if isinstance(p, BTTrade)]
+        pending = [p for p in positions if isinstance(p, OpenPosition)]
+        # 对外仍是一日一个收盘净值。绩效以首次买入前的资金为起点，包含首日损益和费用。
+        series = [self.initial_capital, *curve] if positions else curve
+        metrics = M.summarize(series, [t.pnl for t in trades])
+        metrics["unrealized_pnl"] = round(sum(p.unrealized_pnl for p in pending), 4)
+        return BacktestResult(
+            trades=trades, open_positions=pending, equity_curve=curve, equity_dates=dates,
+            metrics=metrics, initial_capital=self.initial_capital, skipped=skipped,
+            skipped_cash=skipped_cash, skipped_slots=skipped_slots,
+        )
 
     def run(
         self, signals: list[Signal], bars_by_symbol: dict
@@ -335,32 +372,15 @@ class Backtester:
 
         bars_by_symbol: 键可为 (symbol, market) 或 symbol。
         """
-        trades: list[BTTrade] = []
-        skipped = 0
+        positions: list[BTTrade | OpenPosition] = []
         for sig in signals:
             bars = bars_by_symbol.get((sig.symbol, sig.market)) or bars_by_symbol.get(sig.symbol)
             if not bars:
-                skipped += 1
                 continue
-            t = self.run_single(sig, bars)
-            if t is None:
-                skipped += 1
-                continue
-            trades.append(t)
-
-        trades_sorted = sorted(trades, key=lambda t: (t.exit_date, t.entry_date))
-        curve, dates = self._daily_equity_curve(trades_sorted, bars_by_symbol)
-        M.validate_equity_curve(curve, dates)
-
-        pnls = [t.pnl for t in trades]
-        return BacktestResult(
-            trades=trades,
-            equity_curve=curve,
-            equity_dates=dates,
-            metrics=M.summarize(curve, pnls),
-            initial_capital=self.initial_capital,
-            skipped=skipped,
-        )
+            candidate = self._candidate(sig, bars)
+            if candidate is not None:
+                positions.append(self._settle(sig, bars, *candidate))
+        return self._result(positions, bars_by_symbol, len(signals) - len(positions))
 
 
 def horizon_return(signal: Signal, bars: list[PriceBar], horizon_days: int) -> float | None:

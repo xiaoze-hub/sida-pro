@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from src.core.backtest.data_adapter import PriceBar
 from src.core.backtest.research import golden_cross_signals, run_once, sweep, walk_forward
 
@@ -62,3 +64,35 @@ def test_walk_forward_separates_train_and_test():
 def test_walk_forward_empty_universe():
     out = walk_forward({})
     assert out["windows"] == [] and out["oos_summary"]["windows"] == 0
+
+
+def test_walk_forward_default_window_can_trade_from_its_first_signal():
+    # 训练段不产生信号，测试段首日金叉。只给测试段 20 根无法独立计算 MA20 的上穿。
+    closes = [10.0] * 60 + [10.2] * 20
+    bars = [PriceBar(b.date, c, c, c, c, 1e6) for b, c in zip(_trend_bars(80), closes)]
+    out = walk_forward({"600000": bars})
+    assert out["oos_summary"]["windows"] == out["oos_summary"]["total_trades"] == 1
+    assert out["oos_summary"]["avg_return"] < 0  # 同价往返产生费用
+
+
+def test_walk_forward_does_not_trade_training_signals_or_read_past_test_end():
+    closes = [10.0] * 59 + [10.2] * 21 + [9.0] * 5
+    bars = [PriceBar(b.date, c, c, c, c, 1e6) for b, c in zip(_trend_bars(85), closes)]
+    assert walk_forward({"600000": bars}) == walk_forward({"600000": bars[:80]})
+    assert walk_forward({"600000": bars})["oos_summary"]["total_trades"] == 0
+    with pytest.raises(ValueError):
+        run_once({"600000": bars[60:80]}, warmup_by_symbol={"600000": bars[:61]})
+
+
+def test_walk_forward_aligns_dates_across_symbols_with_missing_days(monkeypatch):
+    from src.core.backtest import research
+
+    bars = _trend_bars(80)
+    observed = []
+    def record_train(data, **kwargs):
+        observed.append({k: v[-1].date for k, v in data.items()})
+        return []
+
+    monkeypatch.setattr(research, "sweep", record_train)
+    walk_forward({"600000": bars, "600001": bars[4:]})
+    assert observed == [{"600000": bars[59].date, "600001": bars[59].date}]

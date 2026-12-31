@@ -79,3 +79,25 @@ def test_matches_single_engine_when_unconstrained():
     assert (s.entry_date, s.exit_date, s.exit_reason, s.quantity) == (
         p.entry_date, p.exit_date, p.exit_reason, p.quantity)
     assert abs(s.pnl - p.pnl) < 1e-6
+
+
+def test_unsellable_position_still_holds_slot_and_last_mark():
+    bars = {
+        "600000": _bars(2) + _bars(1, price=9.0, volume=0, start_day=3),
+        "600001": _bars(6),
+    }
+    result = PortfolioBacktester(PortfolioConfig(max_positions=1)).run(
+        [_sig("600000", hold=1), _sig("600001", day="2026-06-03")], bars,
+    )
+    assert result.skipped == result.skipped_slots == 1
+    assert not result.trades and len(result.open_positions) == 1
+    assert result.metrics["unrealized_pnl"] < 0 and result.metrics["total_return"] < 0
+
+    result = PortfolioBacktester(PortfolioConfig(max_positions=2)).run(
+        [_sig("600000", hold=1), _sig("600001", day="2026-06-03")], bars,
+    )
+    assert len(result.trades) == len(result.open_positions) == 1
+    assert result.equity_dates[-1] == "2026-06-06"
+    expected = result.initial_capital + result.metrics["total_pnl"] + result.metrics["unrealized_pnl"]
+    assert abs(result.equity_curve[-1] - expected) < 1e-6
+    assert result.metrics["total_return"] == round(expected / result.initial_capital - 1, 6)

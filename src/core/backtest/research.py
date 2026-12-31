@@ -64,6 +64,7 @@ class _Run:
 def run_once(
     bars_by_symbol: dict,
     *,
+    warmup_by_symbol: dict | None = None,
     fast: int = 5,
     slow: int = 20,
     holding_days: int = 10,
@@ -73,13 +74,20 @@ def run_once(
     cash_per_trade: float = 100_000.0,
     participation_rate: float = 0.05,
 ):
-    """用给定参数跑一次金叉策略, 返回 BacktestResult。"""
+    """仅在 bars_by_symbol 内出信号、撮合。预热最多取窗口前 slow 根计算均线。"""
     signals: list[Signal] = []
     for key, bars in bars_by_symbol.items():
+        if not bars:
+            continue
         symbol, market = key if isinstance(key, tuple) else (str(key), "CN")
+        history = (warmup_by_symbol or {}).get(key, [])
+        if history and history[-1].date >= bars[0].date:
+            raise ValueError("均线预热数据必须早于测试窗口")
+        # golden_cross_signals 从下标 slow 开始，预热段自身不能触发交易。
+        signal_bars = [*history[-slow:], *bars] if history else bars
         signals.extend(
             golden_cross_signals(
-                symbol, market, bars,
+                symbol, market, signal_bars,
                 fast=fast, slow=slow, holding_days=holding_days,
                 stop_pct=stop_pct, target_pct=target_pct,
             )
@@ -128,10 +136,6 @@ def sweep(
     return rows[: max(1, int(top_n))]
 
 
-def _slice(bars_by_symbol: dict, start: int, end: int | None) -> dict:
-    return {k: v[start:end] for k, v in bars_by_symbol.items()}
-
-
 def walk_forward(
     bars_by_symbol: dict,
     *,
@@ -152,18 +156,22 @@ def walk_forward(
     if not bars_by_symbol:
         return {"windows": [], "oos_summary": {"windows": 0, "avg_sharpe": None,
                                                "avg_return": None, "total_trades": 0}}
-    length = min(len(v) for v in bars_by_symbol.values())
-    step = step or test_bars
+    step = test_bars if step is None else step
+    if min(train_bars, test_bars, step) <= 0:
+        raise ValueError("训练窗口、测试窗口与步长必须为正")
+    # 统一按日期切分。逐标的按行号切分会在停牌/缺日时把别的标的测试日纳入选参。
+    dates = sorted({b.date for bars in bars_by_symbol.values() for b in bars})
     windows: list[dict] = []
     pos = train_bars
-    while pos + test_bars <= length:
-        train = _slice(bars_by_symbol, 0, pos)
-        test = _slice(bars_by_symbol, pos, pos + test_bars)
+    while pos + test_bars <= len(dates):
+        start, end = dates[pos], dates[pos + test_bars - 1]
+        train = {k: [b for b in v if b.date < start] for k, v in bars_by_symbol.items()}
+        test = {k: [b for b in v if start <= b.date <= end] for k, v in bars_by_symbol.items()}
         ranked = sweep(train, fasts=fasts, slows=slows, holdings=holdings, by=by,
                        top_n=1, **run_kwargs)
         if ranked:
             best = ranked[0]
-            oos = run_once(test, **best["params"], **run_kwargs)
+            oos = run_once(test, warmup_by_symbol=train, **best["params"], **run_kwargs)
             windows.append(
                 {
                     "train_end": pos,
@@ -173,6 +181,7 @@ def walk_forward(
                     "is_score": best["score"],
                     "oos_metrics": oos.metrics,
                     "oos_trades": len(oos.trades),
+                    "oos_open_positions": len(oos.open_positions),
                 }
             )
         pos += step

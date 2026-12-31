@@ -85,6 +85,7 @@ def test_st_limit_ratio_is_five_percent():
         _bar("2026-01-01", 10, 10, 10, 10),
         _bar("2026-01-02", 10.5, 10.5, 10.5, 10.5),   # ST 一字涨停(10.50)
         _bar("2026-01-05", 10.6, 10.8, 10.5, 10.7),
+        _bar("2026-01-06", 10.7, 10.8, 10.5, 10.7),  # 顺延入场后必须留出 T+1
     ]
     # 非 ST 判定: 10→11.00 才是涨停, 10.50 可成交
     t_nost = Backtester().run_single(
@@ -97,3 +98,55 @@ def test_st_limit_ratio_is_five_percent():
         bars,
     )
     assert t_st is not None and t_st.entry_date == "2026-01-05"
+
+
+def test_last_bar_is_not_a_round_trip_even_after_deferred_entry():
+    bars = [
+        _bar("2026-01-05", 10, 10, 10, 10),
+        _bar("2026-01-06", 11, 11, 11, 11),
+        _bar("2026-01-07", 10.9, 11, 10.6, 10.7),
+    ]
+    sig = Signal("600000", "CN", "2026-01-05")
+    bt = Backtester()
+    assert bt.run_single(sig, bars) is None
+    res = bt.run([sig], {"600000": bars})
+    assert not res.trades and not res.open_positions and res.skipped == 1
+    assert res.equity_curve == [res.initial_capital]
+
+
+def test_unsellable_last_day_is_marked_without_sell_proceeds_or_fees():
+    # 先涨后封死跌停，末日价格仍高于止盈线，止盈分支也不能虚构成交。
+    bars = [
+        _bar("2026-01-05", 10, 10, 10, 10),
+        _bar("2026-01-06", 10, 11, 10, 11),
+        _bar("2026-01-07", 9.9, 9.9, 9.9, 9.9),
+    ]
+    bt = Backtester()
+    for sig in [
+        Signal("600000", "CN", "2026-01-05", stop_loss=10, holding_days=1),
+        Signal("600000", "CN", "2026-01-05", target_price=9.85),
+        Signal("600000", "CN", "2026-01-05"),
+    ]:
+        res = bt.run([sig], {"600000": bars})
+        assert not res.trades and res.skipped == 0
+        assert bt.run_single(sig, bars) is None
+        (position,) = res.open_positions
+        assert position.mark_date == "2026-01-07" and position.mark_price == 9.9
+        expected = round(bt.cost.fill("buy", 10, position.quantity).cash_delta + 9.9 * position.quantity, 4)
+        assert res.metrics["total_pnl"] == 0
+        assert position.unrealized_pnl == res.metrics["unrealized_pnl"] == expected < 0
+        assert res.equity_curve[-1] == bt.initial_capital + expected
+        assert res.metrics["total_return"] < 0
+
+
+def test_zero_volume_cannot_fill_target_or_expiry():
+    bars = [
+        _bar("2026-01-05", 10, 10, 10, 10),
+        _bar("2026-01-06", 10, 10, 10, 10),
+        _bar("2026-01-07", 10.5, 10.5, 10.5, 10.5, v=0),
+        _bar("2026-01-08", 10.2, 10.3, 10.1, 10.2),
+    ]
+    sig = Signal("600000", "CN", "2026-01-05", target_price=10.4, holding_days=1)
+    trade = Backtester().run_single(sig, bars)
+    assert trade is not None and trade.exit_date == "2026-01-08"
+    assert trade.exit_reason == "expire" and trade.exit_price == 10.2
