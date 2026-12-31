@@ -32,7 +32,7 @@ def _http_get(path: str) -> dict | None:
 def get_dragon_tiger(date: str | None = None, symbol: str | None = None) -> list:
     """获取龙虎榜(经 8000 /api/market-data/dragon-tiger, key 来自 UI 配置)。
 
-    date: YYYYMMDD, 不传则用最近一个交易日(周五回退)
+    date: YYYYMMDD, 不传则用最近一个交易日
     返回 list of dict:
       [{trade_date, symbol, name, close, change_pct, net_buy, buy_amt, sell_amt, on_list(bool)}]
     """
@@ -59,18 +59,11 @@ def get_dragon_tiger(date: str | None = None, symbol: str | None = None) -> list
 
 
 def _latest_trade_date() -> str:
-    """最近交易日(KI-007: 优先节假日日历; 无主应用时周末回退)。"""
-    from datetime import datetime, timedelta
+    """按上海自然日回看最近交易日，日历未覆盖时不猜。"""
+    from datetime import datetime, timedelta, timezone
 
-    from forecast_lib.trading_days import is_trading_day
+    from forecast_lib.trading_days import add_trading_days, is_trading_day
 
-    d = datetime.now()
-    for _ in range(30):
-        if is_trading_day(d):
-            return d.strftime("%Y%m%d")
-        d -= timedelta(days=1)
-    # 极端兜底: 再退 weekday
-    d = datetime.now()
-    while d.weekday() >= 5:
-        d -= timedelta(days=1)
-    return d.strftime("%Y%m%d")
+    today = datetime.now(timezone(timedelta(hours=8))).date()
+    day = today if is_trading_day(today) else add_trading_days(today, -1)
+    return day.strftime("%Y%m%d")

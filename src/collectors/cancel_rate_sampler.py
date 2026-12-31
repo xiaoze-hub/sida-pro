@@ -13,6 +13,9 @@ from datetime import datetime
 
 from sqlalchemy.orm import Session
 
+from src.core.trade_phase import cn_now
+from src.core.trading_calendar import is_trading_day
+
 logger = logging.getLogger(__name__)
 
 PER_TICK = 20
@@ -24,7 +27,7 @@ def _hhmm(dt: datetime) -> str:
 
 
 def _in_window(dt: datetime) -> bool:
-    if dt.weekday() >= 5:
+    if not is_trading_day(dt.date()):
         return False
     return _WINDOW[0] <= _hhmm(dt) <= _WINDOW[1]
 
@@ -66,7 +69,7 @@ def _rotate(syms: list[str], per_tick: int, now: datetime) -> list[str]:
 
 def collect_once(db: Session, per_tick: int = PER_TICK, now: datetime | None = None) -> int:
     """采一轮。返回写入/更新行数；非交易时段返回 0（不写脏数据）。"""
-    now = now or datetime.now()
+    now = cn_now(now)
     if not _in_window(now):
         return 0
     syms = _rotate(targets(db), per_tick, now)

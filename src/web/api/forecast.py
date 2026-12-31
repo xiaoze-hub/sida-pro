@@ -152,6 +152,10 @@ async def forecast_predict(
             return data
     except httpx.HTTPStatusError as e:
         _log_forecast("error", f"预测失败: {symbol} HTTP {e.response.status_code}", task_id=task_id)
+        # 只识别预测服务明确标记的日期错误，不把同请求中的其他 400 误报为日期错误。
+        if (target_date and e.response.status_code == 400
+                and e.response.headers.get("X-Forecast-Error") == "invalid_target_date"):
+            raise HTTPException(400, "请选择最新日 K 之后 20 个交易日内的开市日，日期格式为 YYYY-MM-DD。") from e
         raise HTTPException(e.response.status_code, "预测引擎错误")
     except httpx.ConnectError:
         _log_forecast("error", f"预测失败: {symbol} 引擎未启动", task_id=task_id)

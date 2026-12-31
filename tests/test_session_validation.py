@@ -92,6 +92,25 @@ def test_accepts_millisecond_round_trip_of_an_archived_instant(db):
     assert saved["snapshot_pct"] == 1.1
 
 
+def test_spring_festival_waits_until_first_reopened_close(db):
+    # 02-05 和 02-13 都曾被误判为 T+1。即便有脏行，也只能在节后 15:05 读 02-15 收盘。
+    record = {"trade_date": "2027-02-04", "created_at": "2027-02-04T14:00:00+08:00",
+              "board_type": "industry", "block_code": "880001.SH", "operator": "gte",
+              "threshold": 1.5, "symbol": None}
+    for day, pct in [("2027-02-05", -9.0), ("2027-02-13", -8.0), ("2027-02-15", 2.7)]:
+        at = datetime.fromisoformat(day + "T15:02:00")
+        snapshot(db, at.isoformat(), pct)
+        record_close_sample(db, at.strftime("%Y%m%d"), at)
+    for at in ("2027-02-05T15:10", "2027-02-13T15:10", "2027-02-15T15:04:59"):
+        result = read_outcome(db, record, now=datetime.fromisoformat(at))
+        assert result["target_date"] == "2027-02-15"
+        assert result["status"] == "pending"
+        assert result["target_rank"] is None
+    result = read_outcome(db, record, now=datetime(2027, 2, 15, 15, 5))
+    assert result["status"] == "met"
+    assert result["target_rank"]["change_pct"] == 2.7
+
+
 def test_next_trading_day_uses_close_window_and_independent_evidence(db):
     record = create_observation(_draft(), SimpleNamespace(id="alice"), db)
     pending = read_outcome(db, record, now=datetime.fromisoformat("2026-11-23T15:03:00+08:00"))

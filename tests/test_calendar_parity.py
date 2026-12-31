@@ -1,23 +1,20 @@
-"""交易日历「双表一致性」门禁(2026-09-18, D5 依赖方向整改配套)。
-
-背景: 8010(forecast)是纯计算服务, 依赖方向只允许 8000→8010 —— `forecast_lib` 里
-禁止出现 `import src.*`, 且 `Dockerfile.forecast` 只 COPY `forecast_server.py` +
-`forecast_lib/`(镜像内没有 src/)。所以交易日历在 8010 侧**只能自带一份静态表**。
-
-自带一份表就有漂移风险(改了主表忘了附表 → 预测目标日悄悄偏一天)。本文件用逐日比对
-把风险钉死: 2024-01-01 ~ 2028-12-31 每一天, 两侧 `is_trading_day` 结果必须完全一致;
-任一侧改了表而另一侧没跟, CI 必红(红线: 不允许"两边都回落 weekday"式糊弄)。
-
-不改判定口径: 这里的期望值就是 `src/core/trading_calendar` 的现有行为。
-"""
+"""交易日历分发一致性。公告原始日期另见 test_trading_calendar_2027.py。"""
 from __future__ import annotations
 
 from datetime import date, timedelta
+from pathlib import Path
 
 import pytest
 
 FROM = date(2024, 1, 1)
 TO = date(2028, 12, 31)
+
+
+def test_forecast_calendar_is_unmodified_copy():
+    root = Path(__file__).resolve().parents[1]
+    source = (root / "src/core/cn_exchange_days.py").read_text(encoding="utf-8")
+    deployed = (root / "forecast_lib/cn_exchange_days.py").read_text(encoding="utf-8")
+    assert deployed == source, "交易所日历分发文件漂移，请运行 python scripts/sync_exchange_calendar.py"
 
 
 def _dates():
@@ -47,7 +44,7 @@ def test_forecast_calendar_matches_main_calendar_day_by_day():
             break
 
     assert mismatches == [], (
-        "forecast_lib 与 src.core 的交易日历不一致(改表必须两边同步): "
+        "forecast_lib 与 src.core 的交易日历不一致: "
         f"{mismatches[:20]}"
     )
 

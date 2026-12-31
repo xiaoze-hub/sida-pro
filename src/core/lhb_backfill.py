@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import logging
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, time as clock_time, timedelta
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import text
@@ -30,6 +30,8 @@ logger = logging.getLogger(__name__)
 
 _CST = ZoneInfo("Asia/Shanghai")
 _TABLE = "dragon_tiger_events"
+# 东财榜单通常 17:30 稳定，作为空库当天开始请求的时点，不代表榜单已核验完整。
+_DAILY_PUBLISH_AT = clock_time(17, 30)
 _PAGE_SLEEP = 0.3  # 东财 datacenter 礼貌间隔(秒/交易日)
 _COLS = (
     "trade_date", "symbol", "market", "name", "reason", "close", "change_pct",
@@ -144,8 +146,8 @@ def _upsert_day(rows: list[dict]) -> int:
         return 0
 
 
-def _trading_dates(cutoff: str, limit: int = 0) -> list[str]:
-    """YYYYMMDD 交易日列表(本地两表 distinct 日期并集, 升序)。limit>0 取最近 N 日。"""
+def _trading_dates(cutoff: str, limit: int = 0) -> list[str] | None:
+    """本地两表交易日并集（升序）。查询失败返回 None，查无日期才返回空列表。"""
     sql = (
         f"SELECT DISTINCT trade_date FROM {_TABLE} WHERE trade_date >= :cutoff"
         " UNION SELECT DISTINCT trade_date FROM limit_up_events WHERE trade_date >= :cutoff"
@@ -156,7 +158,7 @@ def _trading_dates(cutoff: str, limit: int = 0) -> list[str]:
             ds = [str(r[0]) for r in conn.execute(text(sql), {"cutoff": cutoff}).fetchall()]
     except Exception as e:  # noqa: BLE001
         logger.warning("交易日列表查询失败: %s", e)
-        return []
+        return None
     if limit > 0:
         ds = ds[-limit:]
     return ds
@@ -172,7 +174,7 @@ def backfill_history(days: int = 365, max_days: int = 0) -> dict:
     """历史回填入口(一次性/手动)。days=回看自然日窗口; max_days>0 限天数(试跑用)。"""
     started = _now_cst().isoformat(timespec="seconds")
     cutoff = (_now_cst() - timedelta(days=days)).strftime("%Y%m%d")
-    dates = _trading_dates(cutoff)
+    dates = _trading_dates(cutoff) or []
     if max_days > 0:
         dates = dates[:max_days]
     saved = 0
@@ -206,14 +208,17 @@ def backfill_history(days: int = 365, max_days: int = 0) -> dict:
 def daily_recent(days: int = 3) -> dict:
     """每日增量: 近 N 个交易日榜单落库, 返回有新增行的日期与股票。"""
     dates = _trading_dates("20000101", limit=days)
+    if dates is None:
+        raise RuntimeError("龙虎榜交易日列表读取失败")
     if not dates:
-        # 空库兜底: 近 N 个工作日(仅多打几次空请求, 不影响正确性)
-        dates = []
-        d = _now_cst()
-        while len(dates) < days:
-            d -= timedelta(days=1)
-            if d.weekday() < 5:
-                dates.append(d.strftime("%Y%m%d"))
+        from src.core.trading_calendar import prev_trading_day, trading_day_anchor
+
+        now = _now_cst()
+        day = trading_day_anchor(now.date()) if now.time() >= _DAILY_PUBLISH_AT else prev_trading_day(now.date())
+        for offset in range(days):
+            if offset:
+                day = prev_trading_day(day)
+            dates.append(day.strftime("%Y%m%d"))
         dates.reverse()
     saved = 0
     touched: set[str] = set()

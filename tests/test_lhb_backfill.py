@@ -6,6 +6,8 @@
 """
 from __future__ import annotations
 
+from datetime import datetime
+
 import pytest
 
 import src.db.session as dbs
@@ -111,6 +113,31 @@ def test_demon_score_lhb_dim_activation():
     assert any("小盘 20-50 亿" in f for f in r4["flags"])
 
 
+@pytest.mark.parametrize(("now", "expected"), [
+    ("2027-02-15T17:29:59+08:00", ["20270202", "20270203", "20270204"]),
+    ("2027-02-15T17:30:00+08:00", ["20270203", "20270204", "20270215"]),
+    ("2027-02-15T17:45:00+08:00", ["20270203", "20270204", "20270215"]),
+    ("2027-02-05T17:45:00+08:00", ["20270202", "20270203", "20270204"]),
+    ("2027-02-13T17:45:00+08:00", ["20270202", "20270203", "20270204"]),
+])
+def test_daily_empty_dates_follow_exchange_and_publish_boundary(monkeypatch, now, expected):
+    fetched = []
+    monkeypatch.setattr(lhb, "_trading_dates", lambda *a, **kw: [])
+    monkeypatch.setattr(lhb, "_now_cst", lambda: datetime.fromisoformat(now))
+    monkeypatch.setattr(lhb, "_fetch_day", lambda day: fetched.append(day) or [])
+    monkeypatch.setattr(lhb.time, "sleep", lambda _: None)
+    assert lhb.daily_recent(days=3)["dates"] == fetched == expected
+
+
+def test_daily_read_failure_does_not_trigger_empty_database_fallback(monkeypatch):
+    def broken_engine():
+        raise RuntimeError("unavailable")
+
+    monkeypatch.setattr(lhb, "_engine", broken_engine)
+    monkeypatch.setattr(lhb, "_fetch_day", lambda day: pytest.fail("查询失败不应当作空库回填"))
+    assert lhb.daily_job() == {"error": "龙虎榜交易日列表读取失败"}
+
+
 def test_backfill_history_pipeline_no_network(monkeypatch):
     eng = _patch(monkeypatch)
     monkeypatch.setattr(lhb, "_trading_dates", lambda cutoff, limit=0: ["20260908", "20260909"])
@@ -130,6 +157,7 @@ def test_backfill_history_pipeline_no_network(monkeypatch):
         assert n == 2
     # daily_recent 走同一管线
     d = lhb.daily_recent(days=3)
+    assert d["dates"] == ["20260908", "20260909"]
     assert d["rows_saved"] == 0  # 已在库
     assert "603186" not in (d["touched"] or [])
 

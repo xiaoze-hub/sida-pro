@@ -40,6 +40,7 @@ from forecast_history import (
     get_stock_name, save_forecast, list_forecasts,
 )
 from forecast_paths import FORECAST_DB_PATH
+from forecast_lib.trading_days import ESTIMATED_YEARS, InvalidTargetDate, TradingCalendarError, prediction_dates
 # 模型权重: 按历史回测命中率动态调整(预测质量闭环, 见 forecast_lib/model_weights.py)
 try:
     from forecast_lib.model_weights import (
@@ -176,7 +177,7 @@ def predict_post(body: dict):
     """
     symbol = str(body.get("symbol") or "")
     try:
-        days = int(body.get("days") or 5)
+        days = int(body.get("days", 5))
     except (TypeError, ValueError):
         raise HTTPException(400, "days 需为整数")
     from forecast_sentiment import set_runtime_llm_config
@@ -242,26 +243,21 @@ def _do_predict(symbol: str, days: int = 5, task_id: str = "", target_date: str 
     last_close = float(df["close"].iloc[-1])
     last_date = str(df["timestamp"].iloc[-1].date())
 
-    # 目标日期: 传入 target_date 则计算天数,否则用 days
-    target_dt = None
-    if target_date:
-        try:
-            target_dt = datetime.strptime(target_date, "%Y-%m-%d")
-        except Exception:
-            raise HTTPException(400, "target_date 格式应为 YYYY-MM-DD")
-    if target_dt:
-        n = 0
-        cur = df["timestamp"].iloc[-1]
-        while cur.date() < target_dt.date() and n < 20:
-            cur += timedelta(days=1)
-            # 豁免(W2.6/B6 审计): forecast_lib 独立部署不含 src/, 暂按 weekday 计交易日;
-            # 节假日目标日偏差已登记 docs/KNOWN_ISSUES.md
-            if cur.weekday() < 5:
-                n += 1
-        days = max(1, n)
-        _log(tid, f"目标日期 {target_date} → 预测 {days} 个交易日")
-    else:
-        _log(tid, f"预测未来 {days} 个交易日")
+    # 在推理和写入 run 之前确定完整窗口，模型、报告、落库复用同一组交易日。
+    try:
+        dates = prediction_dates(df["timestamp"].iloc[-1].date(), days, target_date)
+    except (TradingCalendarError, ValueError) as exc:
+        _set_status(tid, "error")
+        _log(tid, f"预测日期不可用：{exc}")
+        if isinstance(exc, InvalidTargetDate):
+            raise HTTPException(400, str(exc), headers={"X-Forecast-Error": "invalid_target_date"}) from exc
+        raise HTTPException(503 if isinstance(exc, TradingCalendarError) else 400, str(exc)) from exc
+    days = len(dates)
+    pred_dates = [d.isoformat() for d in dates]
+    target_date_str = pred_dates[-1]
+    calendar_estimated = any(d.year in ESTIMATED_YEARS for d in dates)
+    _log(tid, f"预测未来 {days} 个交易日，至 {target_date_str}"
+              + ("（含预估交易日历，待交易所公告确认）" if calendar_estimated else ""))
 
     # 开预测 run (拉链串联后续每步记录; target_date_str 算出来时 finalize_run 再填补)
     run_id = start_run(
@@ -496,16 +492,6 @@ def _do_predict(symbol: str, days: int = 5, task_id: str = "", target_date: str 
         capital_score=capital_score,
     )
 
-    # 计算预测目标日期(last_date 往后 days 个交易日)
-    pred_dates = []
-    cur_d = df["timestamp"].iloc[-1]
-    while len(pred_dates) < days:
-        cur_d += timedelta(days=1)
-        # 豁免(W2.6/B6 审计): 同上, forecast_lib 不含 src/, 见 docs/KNOWN_ISSUES.md
-        if cur_d.weekday() < 5:
-            pred_dates.append(str(cur_d.date()))
-    target_date_str = pred_dates[-1] if pred_dates else last_date
-
     result = {
         "symbol": symbol,
         "stock_name": stock_name,
@@ -513,6 +499,7 @@ def _do_predict(symbol: str, days: int = 5, task_id: str = "", target_date: str 
         "last_date": last_date,
         "target_date": target_date_str,
         "pred_dates": pred_dates,
+        "calendar_estimated": calendar_estimated,
         "pred_days": days,
         "prediction": [round(float(x), 2) for x in final],
         "direction": direction,

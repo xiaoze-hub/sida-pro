@@ -67,10 +67,11 @@ export function MarketPhasePanel() {
     }
   }, [])
 
+  const invalidate = useCallback(() => { seq.current++ }, [])
   useEffect(() => {
     void load()
-    return () => { seq.current++ }
-  }, [load])
+    return invalidate
+  }, [load, invalidate])
 
   const segments = segs?.segments ?? []
   const current = segments.length ? segments[segments.length - 1] : null

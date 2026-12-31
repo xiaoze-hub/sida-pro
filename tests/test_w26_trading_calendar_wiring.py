@@ -51,9 +51,9 @@ class TestFailLoud:
         with pytest.raises(TradingCalendarError):
             trading_day_anchor("2025-01-01")
 
-    def test_2027_makeup_workday_still_works(self):
-        # 2027 表(预估)在覆盖范围内, 不应报错
-        assert is_trading_day("2027-10-09") is True  # 周六补班
+    def test_2027_makeup_weekend_stays_closed(self):
+        assert is_trading_day("2027-10-09") is False
+        assert trading_day_anchor("2027-10-09") == _dt.date(2027, 10, 8)
 
 
 class TestIntradayHelpers:

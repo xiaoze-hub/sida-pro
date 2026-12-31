@@ -85,7 +85,7 @@ def kronos_predict(df: pd.DataFrame, pred_len: int = 5, n_samples: int = 30):
     x_df = df[["open", "high", "low", "close", "volume", "amount"]].copy()
     x_ts = pd.Series(df["timestamp"])
 
-    # 未来交易日(KI-007: 走 trading_days, 优先节假日日历; 无主应用时回落 weekday)
+    # 和服务返回的预测窗口使用同一日历，节假日、周末不产生预测点。
     from forecast_lib.trading_days import next_trading_days
 
     cur0 = df["timestamp"].iloc[-1]

@@ -167,6 +167,35 @@ def test_forecast_proxy_degrades_503_on_engine_down(monkeypatch, main_client):
     assert "预测引擎不可用(需在主机运行 forecast_server.py)" in resp.json()["detail"]
 
 
+@pytest.mark.parametrize(("target", "status", "error_code", "show_date_help"), [
+    ("2027-02-05", 400, "invalid_target_date", True),
+    ("2027-02-05", 400, "invalid_symbol", False),
+    ("2027-02-05", 400, None, False),
+    ("2027-02-05", 503, "invalid_target_date", False),
+    ("", 400, "invalid_target_date", False),
+])
+def test_forecast_proxy_only_translates_explicit_date_error(
+    monkeypatch, main_client, target, status, error_code, show_date_help,
+):
+    from src.web.api import forecast as forecast_api
+
+    def reject(request):
+        headers = {"X-Forecast-Error": error_code} if error_code else {}
+        return httpx.Response(status, headers=headers, json={"detail": "private engine message"})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(reject))
+    monkeypatch.setattr(forecast_api.httpx, "AsyncClient", lambda **kwargs: client)
+    monkeypatch.setattr(forecast_api, "_forecast_llm_payload", lambda db: {})
+    resp = main_client.get("/api/forecast/predict", params={"symbol": "600519", "target_date": target})
+    assert resp.status_code == status
+    detail = resp.json()["detail"]
+    assert "private" not in detail
+    if show_date_help:
+        assert "20 个交易日" in detail and "YYYY-MM-DD" in detail
+    else:
+        assert detail == "预测引擎错误"
+
+
 def test_forecast_llm_payload_from_settings(monkeypatch):
     """_forecast_llm_payload: forecast_llm_* 三键归一为 base_url/model/api_key。"""
     from src.web.api import forecast as forecast_api
