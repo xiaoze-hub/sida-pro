@@ -15,6 +15,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react'
 import { RefreshCw, Search } from 'lucide-react'
 import { Skeleton } from '@/components/Skeleton'
 import { getChatToolCatalog } from '@/lib/copilot/tools'
+import { recipeLabel } from '@/lib/copilot/recipe-label'
 import type { ChatToolCatalog, ChatToolRow } from '@/lib/copilot/tools'
 
 type Filter = 'all' | 'mounted' | 'orphan'
@@ -25,25 +26,7 @@ const FILTERS: { key: Filter; label: string }[] = [
   { key: 'orphan', label: '未挂配方' },
 ]
 
-/** 配方 id → 中文名。拿不到就原样显示 id，不编造中文名。 */
-const RECIPE_LABEL: Record<string, string> = {
-  auction_hunter: '竞价猎手',
-  chip_analyst: '筹码分析',
-  deep_diagnosis: '深度诊断',
-  demon_diagnosis: '妖股诊断',
-  devil_advocate: '反方质证',
-  intraday_analyst: '盘中分析',
-  intraday_watcher: '盘中盯盘',
-  left_diagnosis: '左侧诊断',
-  postmarket_reviewer: '盘后复盘',
-  premarket_strategist: '盘前策略',
-  risk_judge: '风险裁决',
-  theme_leader: '题材龙头',
-}
 
-function recipeLabel(id: string): string {
-  return RECIPE_LABEL[id] ?? id
-}
 
 export default function ToolCatalog() {
   const [data, setData] = useState<ChatToolCatalog | null>(null)

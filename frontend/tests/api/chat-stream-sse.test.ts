@@ -6,7 +6,7 @@
  *   - `stage` / `delta` / `done` / `error` 四种事件，空行分隔；
  *   - `done.content` 是**落库全文**，与 delta 拼接不等价 —— 服务端在首轮
  *     「问具体标的却零工具作答」时用零工具拒答替换正文（此时一个 delta 都没发）、
- *     数字对账附言只加在终稿里、流式失败时也以 done 收尾；
+ *     数字对账附言只加在终稿里，中途失败时只以 error 收尾；
  *   - 断流（拿到 HTTP 200 但流提前结束）不会有任何收尾事件。
  *
  * 因此本文件钉住：终稿优先、拒答可见、坏帧计数可见、无终稿不伪称成功、并发不串。
@@ -65,6 +65,21 @@ afterEach(() => {
 })
 
 describe('分片与逐帧', () => {
+  it('stream_interrupted 保留先前增量，用公开失败提示结束，不产生终稿', async () => {
+    stubFetch([
+      sse('delta', { content: '已收到的部分' }),
+      sse('error', { code: 'stream_interrupted', message: 'HTTP 502 trace_id=private request_id=secret' }),
+    ])
+    const { seen, handlers } = collect()
+    const result = await chatApi.sendMessageStream(21, '请分析', handlers)
+    expect(result.authoritative).toBe(false)
+    expect(result.content).toBe('已收到的部分')
+    expect(result.failure).toContain('回答生成中断')
+    expect(seen.errors).toEqual([result.failure])
+    expect(seen.done).toEqual([])
+    expect(JSON.stringify(seen)).not.toMatch(/trace_id|request_id|HTTP 502/)
+  })
+
   it('帧被任意切断（含多字节中文中间）也能完整还原', async () => {
     const full =
       sse('stage', { message: '正在取数 1/2：get_stock_quote' }) +

@@ -2,6 +2,7 @@ import { useEffect, useEffectEvent, useId, useImperativeHandle, useRef, useState
 import { Crosshair, Maximize, Pause, Play, SkipBack, SkipForward } from 'lucide-react'
 import { Button } from '@sida/base-ui/components/ui/button'
 import { formatElapsed } from '@/components/copilot/ToolTimeline'
+import { publicDetail } from '@/lib/copilot/public-content'
 import type { EvidenceStep } from '@/components/copilot/EvidenceCard'
 import type { ReplayScene } from './run-replay-scene'
 
@@ -199,17 +200,19 @@ export default function RunReplay({ steps, onStepChange, navigationRef }: Props)
               耗时 {step.elapsed_ms == null ? '未记录' : formatElapsed(step.elapsed_ms)}
             </p>
           </div>
-          <h3 ref={detailTitle} tabIndex={-1} className="mt-2 break-all font-mono text-[16px] font-semibold text-foreground">{step.tool || '工具名称未记录'}</h3>
+          <h3 ref={detailTitle} tabIndex={-1} className="mt-2 break-all font-mono text-[16px] font-semibold text-foreground">{publicDetail(step.tool) || '工具名称未记录'}</h3>
           <dl className="mt-4 space-y-4 border-t border-border pt-3 text-[14px]">
             <div>
               <dt className="font-medium text-foreground">记录参数</dt>
               <dd className="mt-1 max-h-32 overflow-auto whitespace-pre-wrap break-all font-mono text-[12px] text-muted-foreground">
-                {step.args?.trim() || '未记录参数'}
+                {publicDetail(step.args).trim() || '未记录参数'}
               </dd>
             </div>
             <div>
               <dt className="font-medium text-foreground">结果摘要</dt>
-              <dd className="mt-1 whitespace-pre-wrap break-words text-muted-foreground">{step.result_digest?.trim() || '未记录结果摘要'}</dd>
+              <dd className="mt-1 whitespace-pre-wrap break-words text-muted-foreground">
+                {!step.ok && step.result_digest ? '未取到' : publicDetail(step.result_digest).trim() || '未记录结果摘要'}
+              </dd>
             </div>
           </dl>
         </div>

@@ -7,7 +7,7 @@
  * 用户会当成结论读、甚至据此下单。但终稿根本没拿到。
  *
  * 口径：fetch 中途 reject（以及坏帧失败）→ 半截正文必须带 `copilot-stream-incomplete`
- * 可见标记，同时把失败原文挂出来；**只有当前这一轮的主人**能打这个标记 ——
+ * 可见标记，同时提示如何重试；**只有当前这一轮的主人**能打这个标记 ——
  * 切走后的旧流不许把标记/正文落到新会话上。
  */
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
@@ -97,6 +97,78 @@ async function ask(question: string) {
 }
 
 describe('流中途 reject · 半截正文必须标成不完整', () => {
+  it('服务端中断后恢复输入并保留草稿，仅用户点击后重试，成功回复展示证据缺口', async () => {
+    hangStreams()
+    const { container } = render(<AiCopilotPage />)
+    await ask('600111 怎么看')
+    await waitFor(() => expect(pending.length).toBe(1))
+    const partial = '【结论】这里是尚未完成的观察'
+    const problem = '回答生成中断 trace_id=private request_id=secret'
+    await act(async () => {
+      pending[0].handlers.onStage?.('HTTP 502 trace_id=private')
+      pending[0].handlers.onDelta?.(partial)
+      pending[0].handlers.onError?.(problem)
+      pending[0].resolve({ authoritative: false, failure: problem, content: partial })
+    })
+    expect(screen.getByTestId('copilot-stream-incomplete')).toBeTruthy()
+    expect(screen.getByText(/这里是尚未完成的观察/)).toBeTruthy()
+    expect(screen.getByText(/回答生成中断/)).toBeTruthy()
+    expect((screen.getByLabelText('分析问题') as HTMLTextAreaElement).value).toBe('600111 怎么看')
+    expect(apiMock.sendMessageStream).toHaveBeenCalledTimes(1)
+    fireEvent.click(screen.getByRole('button', { name: '重试发送' }))
+    await waitFor(() => expect(pending.length).toBe(2))
+    expect(apiMock.sendMessageStream.mock.calls[1][1]).toBe('600111 怎么看')
+    await act(async () => {
+      const content = '重新分析后的普通回答'
+      pending[1].handlers.onDone?.({
+        role: 'assistant', content,
+        evidence: [
+          { tool: 'get_chip', symbol: '600111', status: 'budget_exhausted', digest: problem },
+          { tool: 'get_quote', status: 'ok', matched_claims: ['收盘 12.34元', problem] },
+        ],
+      })
+      pending[1].resolve({ authoritative: true, content })
+    })
+    expect(screen.getByText('预算已用尽')).toBeTruthy()
+    expect(screen.getAllByTestId('copilot-evidence-item')[0].textContent).toContain('600111')
+    expect(screen.getByText('收盘 12.34元')).toBeTruthy()
+    expect(screen.queryByText('重试发送')).toBeNull()
+    expect(container.innerHTML).not.toMatch(/trace_id|request_id|HTTP 502/)
+  })
+
+  it('正在输入下一题时断流，不覆盖新草稿或显示发送旧问题的按钮', async () => {
+    hangStreams()
+    render(<AiCopilotPage />)
+    await ask('第一题')
+    await waitFor(() => expect(pending.length).toBe(1))
+    const input = screen.getByLabelText('分析问题') as HTMLTextAreaElement
+    fireEvent.change(input, { target: { value: '第二题' } })
+    await act(async () => { pending[0].reject(new Error('HTTP 502 request_id=secret')) })
+    expect(input.value).toBe('第二题')
+    expect(screen.queryByText('重试发送')).toBeNull()
+  })
+
+  it('从并行诊断只打开已有会话，历史普通回答保留缺口和数字审计', async () => {
+    apiMock.getConversation.mockResolvedValue({
+      conversation: { id: 9, title: '历史会话', stock_symbol: null },
+      messages: [{
+        id: 1, role: 'assistant', content: '旧回答',
+        evidence: [
+          { tool: 'get_quote', status: 'stale', digest: 'HTTP 502 trace_id=secret' },
+          { tool: 'get_flow', status: 'ok', matched_claims: ['净流入 3.5亿'] },
+        ],
+        evidence_audit: { unverified: [{ value: '123.45', kind: '价格', context: '历史报价' }] },
+      }],
+    })
+    const { container } = render(<AiCopilotPage entrySearch="?conversation_id=9" />)
+    expect(await screen.findByText('数据已过期')).toBeTruthy()
+    expect(screen.getByText('净流入 3.5亿')).toBeTruthy()
+    expect(screen.getByTestId('copilot-unverified-number').textContent).toBe('123.45')
+    expect(apiMock.getConversation).toHaveBeenCalledExactlyOnceWith(9)
+    expect(apiMock.sendMessageStream).not.toHaveBeenCalled()
+    expect(container.innerHTML).not.toMatch(/trace_id|HTTP 502/)
+  })
+
   it('已有半截正文时断流：正文保留并标记不完整，内部异常不外露', async () => {
     hangStreams()
     render(<AiCopilotPage />)

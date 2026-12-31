@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { ChevronDown, ChevronRight } from 'lucide-react'
 import { safeFixed, safeInt, safeNum } from '@/lib/format'
 import { formatTime } from '@/lib/utils'
+import { publicDetail } from '@/lib/copilot/public-content'
 import { Skeleton } from '@/components/Skeleton'
 import type { CopilotRunDetail, CopilotRunRow, CopilotRunStep } from '@/lib/copilot/api'
 
@@ -115,7 +116,7 @@ export function ToolTimeline({ runs, onLoadDetail, details, className, loading, 
                 type="button"
                 onClick={() => toggle(run.run_id)}
                 aria-expanded={open}
-                title={run.question || undefined}
+                title={publicDetail(run.question) || undefined}
                 data-testid={`copilot-run-row-${run.run_id}`}
                 className="flex w-full items-center gap-2 py-1 text-left hover:bg-s2"
               >
@@ -170,16 +171,16 @@ export function ToolTimeline({ runs, onLoadDetail, details, className, loading, 
                     <ul className="m-0 list-none space-y-0.5 p-0 py-1">
                       {detail.steps.map((step) => {
                         // 失败摘要可能含上游异常与请求标识；只在服务端日志保留。
-                        const reason = step.ok ? digestOf(step.result_digest) : ''
+                        const reason = step.ok ? digestOf(publicDetail(step.result_digest)) : ''
                         return (
                           <li
                             key={step.seq}
                             className="flex items-baseline gap-2"
-                            title={step.args || undefined}
+                            title={publicDetail(step.args) || undefined}
                             data-testid={`copilot-step-${step.seq}`}
                           >
                             <span className="font-mono text-[12px] text-foreground">
-                              {step.tool}
+                              {publicDetail(step.tool) || '工具名称未记录'}
                             </span>
                             <span className="shrink-0 font-mono text-[12px] text-muted-foreground">
                               {formatElapsed(step.elapsed_ms)}

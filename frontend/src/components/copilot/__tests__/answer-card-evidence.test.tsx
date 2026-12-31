@@ -4,7 +4,7 @@
  *
  * 钉住四条会被人顺手"优化"掉的诚实约束：
  *  1. `evidence` 空/未传 → 整区不渲染（不许补「证据 0 条」或一条假的「全部取到」）；
- *  2. `status === 'missing'` 用降级样式并写「未取到」，其余原样 `ok`；
+ *  2. 每个缺口说明原因，不把缺口的摘要当成有效读数；
  *  3. `unverified` 非空 → 明写「N 个数字未通过对账」，数值带不可复制的弱化标记，答案不删改；
  *  4. 「多维依据透视」正名成「证据分组（单模型文本归类）」，testid 不变（防误读成多智能体）。
  */
@@ -44,6 +44,38 @@ afterEach(() => {
 })
 
 describe('AnswerCard 结构化证据区', () => {
+  it('只展示成功取数关联的数字，去空、脱敏、去重后每项最多八条', () => {
+    const labels = Array.from({ length: 9 }, (_, i) => `收盘 ${i + 1}.34元`)
+    const evidence = pickEvidence([
+      { ...ITEM({}), matched_claims: [null, ' ', 'trace_id=internal', 'request_id=secret', labels[0], ...labels] },
+      ITEM({ status: 'failed', evidence_id: '2', matched_claims: ['无效 999元'] }),
+      { ...ITEM({ evidence_id: '3' }), matched_claims: '收盘 88元' },
+    ])
+    expect(evidence?.[0].matched_claims).toEqual(labels.slice(0, 8))
+    expect(evidence?.[1].matched_claims).toBeUndefined()
+    const { container } = render(<AnswerCard parsed={parseAnswer(RAW)} evidence={evidence} />)
+    expect(screen.getAllByText('对应数字')).toHaveLength(1)
+    expect(screen.getByText(labels.slice(0, 8).join(' · '))).toBeTruthy()
+    expect(container.innerHTML).not.toMatch(/无效 999元|收盘 9\.34元|收盘 88元|trace_id|request_id/)
+  })
+
+  it('逐条说明真实缺口，成功项摘要可展开，不回显失败详情或内部标识', () => {
+    const gaps = ['missing', 'failed', 'stale', 'budget_exhausted', 'no_data', 'denied', 'timeout', 'skipped'] as const
+    const evidence = pickEvidence([
+      ITEM({}),
+      ...gaps.map((status, i) => ITEM({ status, evidence_id: String(i), digest: '内部诊断信息', source: 'trace_id=secret' })),
+      ITEM({ evidence_id: '9', digest: 'HTTP 502 request_id=secret' }),
+    ])
+    const { container } = render(<AnswerCard parsed={parseAnswer(RAW)} evidence={evidence} />)
+    expect(screen.getByText(/8 项证据不可用/)).toBeTruthy()
+    for (const label of ['未取到', '取数失败', '数据已过期', '预算已用尽', '暂无数据', '无权读取', '取数超时', '本轮已跳过']) {
+      expect(screen.getByText(label)).toBeTruthy()
+    }
+    expect(screen.getAllByText('查看取数摘要')).toHaveLength(1)
+    expect(screen.getByText('筹码集中度 12.3%')).toBeTruthy()
+    expect(container.innerHTML).not.toMatch(/内部诊断信息|trace_id|request_id|HTTP 502/)
+  })
+
   it('没有 evidence 时整区不渲染（不写 0 条、不编造「全部取到」）', () => {
     render(<AnswerCard parsed={parseAnswer(RAW)} />)
     expect(screen.queryByTestId('copilot-answer-provenance')).toBeNull()

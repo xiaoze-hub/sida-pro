@@ -5,6 +5,7 @@ import { Collapsible, CollapsibleTrigger, CollapsibleContent } from '@sida/base-
 import type { CopilotRunRow } from '@/lib/copilot/api'
 import type { RunAssociation } from '@/lib/copilot/evidence-provenance'
 import { formatElapsed } from '@/components/copilot/ToolTimeline'
+import { publicDetail } from '@/lib/copilot/public-content'
 import type { ToolTimelineStep } from '@/components/copilot/ToolTimeline'
 
 /**
@@ -182,10 +183,10 @@ export default function InlineSteps({
               <span className="w-4 shrink-0 text-right text-[12px] text-muted-foreground tabular-nums">
                 {s.seq}
               </span>
-              <span className="shrink-0 font-mono text-[12px] text-foreground">{s.tool}</span>
-              {s.args && (
+              <span className="shrink-0 font-mono text-[12px] text-foreground">{publicDetail(s.tool) || '工具名称未记录'}</span>
+              {publicDetail(s.args) && (
                 <span className="min-w-0 truncate font-mono text-[12px] text-muted-foreground">
-                  {clip(s.args)}
+                  {clip(publicDetail(s.args))}
                 </span>
               )}
               <span className="ml-auto shrink-0 text-[12px] text-muted-foreground tabular-nums">

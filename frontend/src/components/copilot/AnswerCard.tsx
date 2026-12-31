@@ -30,6 +30,8 @@ import {
 import { EvidenceTraceNote } from '@/components/copilot/EvidenceTraceNote'
 import type { AnswerTrace } from '@/lib/copilot/evidence-provenance'
 import type { EvidenceItem, UnverifiedNumber } from '@/lib/copilot/types'
+import { evidenceStatusLabels } from '@/lib/copilot/types'
+import { publicAssistantContent, publicDetail, publicMatchedClaims } from '@/lib/copilot/public-content'
 import {
   ANSWER_ACTION_COPIED,
   ANSWER_ACTION_COPY,
@@ -73,7 +75,6 @@ const EVIDENCE_PREVIEW = 3
  * 标题只说「证据」，不写「核验通过」——`status=ok` 只代表工具有返回，不代表结论对。
  */
 const ANSWER_PROVENANCE_LABEL = '证据'
-const ANSWER_PROVENANCE_MISSING = '未取到'
 const ANSWER_UNVERIFIED_LABEL = (n: number) => `${n} 个数字未通过对账`
 const ANSWER_UNVERIFIED_NOTE =
   '标记只说明这些数字没在本轮取数原文里找到，不等于数值算错；回答正文不做删改。'
@@ -218,6 +219,87 @@ function AnchoredText({
 }
 
 /** 节标题：左侧名称 + 右侧计数（计数走 tabular，条数变化时不抖）。 */
+/** 结构化回答和普通正文共用同一份服务端取数记录。缺口只显示原因分类。 */
+export function AnswerEvidence({ evidence = [], unverified = [] }: {
+  evidence?: EvidenceItem[]
+  unverified?: UnverifiedNumber[]
+}) {
+  if (!evidence.length && !unverified.length) return null
+  const gaps = evidence.filter(ev => ev.status !== 'ok').length
+  return (
+    <section data-testid="copilot-answer-provenance" data-answer-section="true" className="border-t border-border pt-2">
+      {evidence.length > 0 && <>
+        <SectionHead label={ANSWER_PROVENANCE_LABEL} count={`${evidence.length} 条`} />
+        {gaps > 0 && (
+          <p className="mt-1 text-[12px] text-role-risk">
+            {gaps} 项证据不可用，请结合下方缺口复核结论。
+          </p>
+        )}
+        <ul data-testid="copilot-evidence-list" className="mt-1 space-y-1">
+          {evidence.map((ev, i) => {
+            const gap = ev.status !== 'ok'
+            // 旧版写死 TDX/default 的条目没有可确认的来源、口径或时点。
+            const legacy = ev.caliber === 'default'
+            const source = legacy || ev.source === 'unknown' ? '' : publicDetail(ev.source)
+            const caliber = legacy || ev.caliber === 'unknown' ? '' : publicDetail(ev.caliber)
+            const digest = gap ? '' : publicDetail(ev.digest)
+            const claims = gap ? [] : publicMatchedClaims(ev.matched_claims)
+            return (
+              <li key={ev.evidence_id || `ev-${i}`} data-testid="copilot-evidence-item" data-status={ev.status}
+                className="break-words text-[12px] leading-relaxed">
+                <div className="flex flex-wrap items-baseline gap-x-2">
+                  {ev.symbol && <span className="tabular-nums">{publicDetail(ev.symbol)}</span>}
+                  <span className={gap ? 'text-muted-foreground line-through' : 'text-foreground'}>
+                    {publicDetail(ev.tool) || '工具未确认'}
+                  </span>
+                  <span className={gap ? 'text-role-risk' : 'text-muted-foreground'}>
+                    {evidenceStatusLabels[ev.status]}
+                  </span>
+                  <span className="tabular-nums text-muted-foreground">
+                    {(!legacy && publicDetail(ev.as_of)) || '--（基准日未确认）'}
+                  </span>
+                  <span className="text-muted-foreground">来源 {source || '未确认'} · 口径 {caliber || '未确认'}</span>
+                </div>
+                {claims.length > 0 && (
+                  <p className="tabular-nums text-foreground">
+                    <span className="text-muted-foreground">对应数字</span> {claims.join(' · ')}
+                  </p>
+                )}
+                {digest && (
+                  <details>
+                    <summary className="cursor-pointer py-1 text-primary">查看取数摘要</summary>
+                    <p className="whitespace-pre-wrap break-words text-muted-foreground">{digest}</p>
+                  </details>
+                )}
+              </li>
+            )
+          })}
+        </ul>
+      </>}
+      {unverified.length > 0 && (
+        <div data-testid="copilot-evidence-unverified" className="mt-1.5 border-t border-border pt-1.5">
+          <div className="text-[12px] text-role-risk">{ANSWER_UNVERIFIED_LABEL(unverified.length)}</div>
+          <ul className="mt-0.5 flex flex-wrap gap-x-2.5 gap-y-0.5">
+            {unverified.map((u, i) => (
+              <li key={`${u.value}-${i}`} className="text-[12px] leading-relaxed">
+                <span
+                  data-testid="copilot-unverified-number"
+                  title={publicDetail(u.context) || publicDetail(u.kind) || '后端未给上下文'}
+                  className="select-none cursor-default font-mono tabular-nums text-muted-foreground line-through decoration-dotted"
+                >
+                  {publicDetail(u.value)}
+                </span>
+                {u.kind ? <span className="ml-1 text-muted-foreground">{publicDetail(u.kind)}</span> : null}
+              </li>
+            ))}
+          </ul>
+          <div className="mt-0.5 text-[12px] leading-relaxed text-muted-foreground">{ANSWER_UNVERIFIED_NOTE}</div>
+        </div>
+      )}
+    </section>
+  )
+}
+
 function SectionHead({ label, count }: { label: string; count?: string }) {
   return (
     <div className="flex items-baseline justify-between gap-2">
@@ -336,7 +418,7 @@ export function AnswerCard({
 
   const copy = async () => {
     try {
-      await navigator.clipboard.writeText(parsed.raw)
+      await navigator.clipboard.writeText(publicAssistantContent(parsed.raw))
       setCopied(true)
       window.setTimeout(() => setCopied(false), 1500)
     } catch {
@@ -352,10 +434,6 @@ export function AnswerCard({
   const supportPrice = keyLevels.supportPrice
   const resistancePrice = keyLevels.resistancePrice
   const hasLevels = supportPrice != null && resistancePrice != null
-
-  /** 结构化证据：只按后端给的顺序展示，不排序、不补条数、不去重。 */
-  const evidenceList = evidence ?? []
-  const unverifiedList = unverified ?? []
 
   return (
     <div data-testid="copilot-answer-card" className="space-y-2.5">
@@ -580,92 +658,7 @@ export function AnswerCard({
         </section>
       ) : null}
 
-      {/*
-        8.5 证据（2026-11-03）：后端 `done.evidence` 的结构化取数清单 —— 工具 · 时点 · 状态。
-        与上面「依据」是两件事：依据是模型写进正文的字，这里是服务端记录的真实工具调用。
-        空数组整区不渲染（不写「0 条」，也不补一条「全部取到」）。
-      */}
-      {evidenceList.length ? (
-        <section
-          data-testid="copilot-answer-provenance"
-          data-answer-section="true"
-          className="border-t border-border pt-2"
-        >
-          <SectionHead label={ANSWER_PROVENANCE_LABEL} count={`${evidenceList.length} 条`} />
-          <ul data-testid="copilot-evidence-list" className="mt-1 space-y-0.5">
-            {evidenceList.map((ev, i) => {
-              const missing = ev.status === 'missing'
-              // 旧版曾把所有工具默认写成 TDX/default，这对来源不是有效证据。
-              const legacyDefault = ev.caliber === 'default'
-              const source = !ev.source || ev.source === 'unknown' || legacyDefault ? '未确认' : ev.source
-              const caliber = !ev.caliber || ev.caliber === 'unknown' || legacyDefault ? '未确认' : ev.caliber
-              return (
-                <li
-                  key={ev.evidence_id || `ev-${i}`}
-                  data-testid="copilot-evidence-item"
-                  data-status={missing ? 'missing' : 'ok'}
-                  title={`${ev.tool} · 来源 ${source} · 口径 ${caliber}${
-                    ev.digest ? `\n${ev.digest}` : ''
-                  }`}
-                  className="flex items-baseline gap-1.5 text-[12px] leading-relaxed"
-                >
-                  <span
-                    className={`mt-[2px] h-1 w-1 shrink-0 rounded-full ${
-                      missing ? 'bg-amber-500' : 'bg-role-watch/70'
-                    }`}
-                  />
-                  <span className="min-w-0">
-                    <span className={missing ? 'text-muted-foreground line-through' : 'text-foreground'}>
-                      {ev.tool}
-                    </span>
-                    <span className="mx-1 text-muted-foreground">·</span>
-                    <span className="tabular-nums text-muted-foreground">
-                      {ev.as_of && !legacyDefault ? ev.as_of : '--（基准日未确认）'}
-                    </span>
-                    <span className="mx-1 text-muted-foreground">·</span>
-                    <span className="text-muted-foreground">来源 {source} · 口径 {caliber}</span>
-                    <span className="mx-1 text-muted-foreground">·</span>
-                    <span className={missing ? 'text-amber-500' : 'text-muted-foreground'}>
-                      {missing ? ANSWER_PROVENANCE_MISSING : '已返回（未核验）'}
-                    </span>
-                  </span>
-                </li>
-              )
-            })}
-          </ul>
-          {/*
-            未对账数字（弱化标记，不隐藏答案）：`value` 用 `select-none` + 虚线删除线降级，
-            复制正文也带不走它；同时把 kind/context 原样摆在旁边，指明「凭什么是这条」。
-          */}
-          {unverifiedList.length ? (
-            <div
-              data-testid="copilot-evidence-unverified"
-              className="mt-1.5 border-t border-border pt-1.5"
-            >
-              <div className="text-[12px] text-amber-500">
-                {ANSWER_UNVERIFIED_LABEL(unverifiedList.length)}
-              </div>
-              <ul className="mt-0.5 flex flex-wrap gap-x-2.5 gap-y-0.5">
-                {unverifiedList.map((u, i) => (
-                  <li key={`${u.value}-${i}`} className="text-[12px] leading-relaxed">
-                    <span
-                      data-testid="copilot-unverified-number"
-                      title={u.context || u.kind || '后端未给上下文'}
-                      className="select-none cursor-default font-mono tabular-nums text-muted-foreground line-through decoration-dotted"
-                    >
-                      {u.value}
-                    </span>
-                    {u.kind ? <span className="ml-1 text-muted-foreground">{u.kind}</span> : null}
-                  </li>
-                ))}
-              </ul>
-              <div className="mt-0.5 text-[12px] leading-relaxed text-muted-foreground">
-                {ANSWER_UNVERIFIED_NOTE}
-              </div>
-            </div>
-          ) : null}
-        </section>
-      ) : null}
+      <AnswerEvidence evidence={evidence} unverified={unverified} />
 
       {/* 9. 动作 */}
       <div className="flex flex-wrap items-center gap-1.5">

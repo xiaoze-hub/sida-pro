@@ -7,7 +7,7 @@
  *  2. 失败步骤标红且**不隐藏**（失败是证据的一部分，藏起来等于伪造齐套）；
  *  3. 耗时缺失显示 `--`，**绝不补 0ms**；
  *  4. 无 step 时明说「本轮没有工具调用」，不装作加载完了；
- *  5. loading / error 两态各自给出诚实的文案（error 要带原因）；
+ *  5. loading / error 两态各自给出诚实的文案，不回显内部诊断信息；
  *  6. 截断口径：问题 40 字、args 60 字、digest 80 字，超出补省略号。
  *
  * 断言风格：只用 vitest 原生 matcher（不引 jest-dom）。
@@ -80,7 +80,8 @@ describe('EvidenceCard · 有数据', () => {
     expect(failed.getAttribute('data-ok')).toBe('false')
     expect(failed.textContent).toContain('get_chip_accumulation')
     expect(failed.textContent).toContain('✗')
-    expect(failed.textContent).toContain('上游超时')
+    expect(failed.textContent).toContain('未取到')
+    expect(failed.innerHTML).not.toContain('上游超时')
     // 整行（li 本身）带失败色，不是只有一个小图标红
     expect(failed.className).toContain('text-stock-down')
     const head = failed.firstElementChild as HTMLElement
@@ -154,12 +155,13 @@ describe('EvidenceCard · 空态与异常态', () => {
     expect(screen.queryAllByTestId(/^evidence-step-\d+$/)).toHaveLength(0)
   })
 
-  it('error 态显示失败原因，不吞掉错误', () => {
+  it('error 态说明失败和重试方式，不展示接口原文', () => {
     render(<EvidenceCard run={RUN} steps={null} error="detail 接口 504" />)
 
     const box = screen.getByTestId('evidence-card-error')
     expect(box.textContent).toContain('证据读取失败')
-    expect(box.textContent).toContain('detail 接口 504')
+    expect(box.textContent).toContain('请刷新后重试')
+    expect(box.innerHTML).not.toContain('detail 接口 504')
     expect(screen.queryByTestId('evidence-card-empty')).toBeNull()
   })
 

@@ -18,6 +18,8 @@ import { safeFixed, safeInt, safeNum } from '@/lib/format'
 import { Skeleton } from '@/components/Skeleton'
 import { formatElapsed } from '@/components/copilot/ToolTimeline'
 import { getCopilotRunDetail, getCopilotRuns } from '@/lib/copilot/api'
+import { publicDetail } from '@/lib/copilot/public-content'
+import { recipeLabel } from '@/lib/copilot/recipe-label'
 import type { CopilotRunDetail, CopilotRunRow } from '@/lib/copilot/api'
 
 /** 每页条数；后端 limit 上限 100，所以最多能翻 5 页（再多就没有接口可拉了）。 */
@@ -26,6 +28,10 @@ const MAX_LIMIT = 100
 
 /** 状态徽标：中文文案 + 语义色（灰=正常 / 橙=降级 / 绿=失败，与全站「涨红跌绿」不冲突：这里不是价格）。 */
 const STATUS_META: Record<string, { label: string; cls: string }> = {
+  queued: { label: '排队中', cls: 'text-muted-foreground' },
+  partial: { label: '部分完成', cls: 'text-role-risk' },
+  failed: { label: '失败', cls: 'text-role-risk' },
+  cancelled: { label: '已取消', cls: 'text-muted-foreground' },
   ok: { label: '成功', cls: 'text-muted-foreground' },
   degraded: { label: '降级', cls: 'text-amber-500' },
   error: { label: '失败', cls: 'text-stock-down' },
@@ -41,21 +47,7 @@ function statusMeta(status: string | null | undefined): { label: string; cls: st
   return { label: raw || '--', cls: 'text-muted-foreground' }
 }
 
-/** 配方工程名 → 中文（英文原名留在 title 上，排障时仍能一一对应）。 */
-const RECIPE_CN: Record<string, string> = {
-  left_diagnosis: '左侧诊断',
-  deep_diagnosis: '深度诊断',
-  chip_analyst: '筹码分析',
-  postmarket_reviewer: '盘后复盘',
-  demon_diagnosis: '妖股诊断',
-  intraday_watcher: '盘中监测',
-}
 
-function recipeText(recipe: string | null | undefined): string {
-  const name = String(recipe ?? '').trim()
-  if (!name) return '--'
-  return RECIPE_CN[name] || name
-}
 
 /** 问题列：一眼能扫完，完整文本放 title。 */
 function clip(text: string | null | undefined, n = 30): string {
@@ -112,10 +104,10 @@ export default function CopilotRunsPage() {
           setExpanded(null)
           setDetailError(null)
         }
-      } catch (e) {
+      } catch {
         if (reqRef.current !== reqId) return
         setRows([])
-        setError(e instanceof Error ? e.message : '读取失败')
+        setError('读取失败')
       } finally {
         if (reqRef.current === reqId) setLoading(false)
       }
@@ -221,7 +213,6 @@ export default function CopilotRunsPage() {
           data-testid="runs-error"
         >
           <div className="text-stock-down">读取失败（可点刷新重试）</div>
-          {error && <div className="mt-1 break-words">{error}</div>}
           <button
             type="button"
             data-testid="runs-retry"
@@ -279,15 +270,15 @@ export default function CopilotRunsPage() {
                         </td>
                         <td
                           className="max-w-[360px] truncate px-2 py-1.5 text-foreground"
-                          title={row.question || undefined}
+                          title={publicDetail(row.question) || undefined}
                         >
-                          {clip(row.question)}
+                          {clip(publicDetail(row.question))}
                         </td>
                         <td
                           className="max-w-[140px] truncate px-2 py-1.5 text-muted-foreground"
-                          title={row.recipe || undefined}
+                          title={publicDetail(row.recipe) || undefined}
                         >
-                          {recipeText(row.recipe)}
+                          {recipeLabel(row.recipe)}
                         </td>
                         <td className="whitespace-nowrap px-2 py-1.5 text-right font-mono tabular-nums text-foreground">
                           {safeInt(row.tool_calls)}
@@ -308,7 +299,7 @@ export default function CopilotRunsPage() {
                             {detail ? (
                               detail.steps.length === 0 ? (
                                 <div className="text-[12px] text-muted-foreground">
-                                  本轮没有工具调用（纯文本回答）
+                                  {row.recipe === 'parallel' ? '工具调用记录可在各子任务中查看' : '本轮没有工具调用（纯文本回答）'}
                                 </div>
                               ) : (
                                 <ol className="m-0 list-none space-y-0.5 p-0">
@@ -316,14 +307,14 @@ export default function CopilotRunsPage() {
                                     <li
                                       key={step.seq}
                                       className="flex items-baseline gap-2"
-                                      title={step.args || undefined}
+                                      title={publicDetail(step.args) || undefined}
                                       data-testid={`run-step-${row.run_id}-${step.seq}`}
                                     >
                                       <span className="w-8 shrink-0 font-mono tabular-nums text-[12px] text-muted-foreground">
                                         #{step.seq}
                                       </span>
                                       <span className="min-w-0 flex-1 truncate font-mono text-[12px] text-foreground">
-                                        {step.tool || '--'}
+                                        {publicDetail(step.tool) || '--'}
                                       </span>
                                       <span className="shrink-0 font-mono tabular-nums text-[12px] text-muted-foreground">
                                         {formatElapsed(step.elapsed_ms)}
@@ -361,7 +352,19 @@ export default function CopilotRunsPage() {
                               </div>
                             ) : null}
                             {/* 2026-10-25: 展开只是速览; 要分享/细看走独立证据页 */}
-                            <div className="mt-1 border-t border-border pt-1">
+                            <div className="mt-1 flex flex-wrap items-center gap-3 border-t border-border pt-1">
+                              {row.recipe === 'parallel' && (
+                                <button
+                                  type="button"
+                                  className="min-h-11 text-[12px] font-medium text-primary"
+                                  onClick={e => {
+                                    e.stopPropagation()
+                                    navigate(`/copilot/parallel?run=${encodeURIComponent(row.run_id)}`)
+                                  }}
+                                >
+                                  查看并行诊断
+                                </button>
+                              )}
                               <button
                                 type="button"
                                 onClick={(e) => {

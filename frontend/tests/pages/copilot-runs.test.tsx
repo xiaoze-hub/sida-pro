@@ -8,7 +8,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
-import { MemoryRouter } from 'react-router-dom'
+import { MemoryRouter, useLocation } from 'react-router-dom'
 
 const api = vi.hoisted(() => ({
   getCopilotRuns: vi.fn(),
@@ -78,6 +78,22 @@ beforeEach(() => {
 })
 
 describe('copilot runs page', () => {
+  it('并行父任务可回到同一轮结果，空步骤不误标纯文本回答', async () => {
+    api.getCopilotRuns.mockResolvedValue([makeRow('p1', { recipe: 'parallel', status: 'partial' })])
+    api.getCopilotRunDetail.mockResolvedValue({ ...DETAIL, steps: [] })
+    function CurrentPath() {
+      const { pathname, search } = useLocation()
+      return <output>{pathname}{search}</output>
+    }
+    render(<MemoryRouter><CopilotRunsPage /><CurrentPath /></MemoryRouter>)
+    const row = await screen.findByTestId('run-row-p1')
+    expect(row.textContent).toContain('部分完成')
+    fireEvent.click(row)
+    expect(await screen.findByText('工具调用记录可在各子任务中查看')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: '查看并行诊断' }))
+    expect(screen.getByText('/copilot/parallel?run=p1')).toBeTruthy()
+  })
+
   it('有数据：渲染行与汇总（成功率/平均工具数）', async () => {
     render(<MemoryRouter><CopilotRunsPage /></MemoryRouter>)
 
@@ -196,13 +212,13 @@ describe('copilot runs page', () => {
     expect(summary).not.toMatch(/0 次/)
   })
 
-  it('读取失败：显示错误原文与重试按钮，摘要为 --；重试恢复', async () => {
-    api.getCopilotRuns.mockRejectedValueOnce(new Error('HTTP 500'))
+  it('读取失败：隐藏上游错误，摘要为 --；重试恢复', async () => {
+    api.getCopilotRuns.mockRejectedValueOnce(new Error('HTTP 500 trace_id=secret'))
     render(<MemoryRouter><CopilotRunsPage /></MemoryRouter>)
 
     const err = await screen.findByTestId('runs-error')
     expect(err.textContent).toContain('读取失败（可点刷新重试）')
-    expect(err.textContent).toContain('HTTP 500')
+    expect(err.textContent).not.toMatch(/HTTP 500|trace_id|secret/)
     const summary = screen.getByTestId('runs-summary').textContent || ''
     expect(summary).toContain('近 -- 次运行')
     expect(summary).toContain('成功率 --')

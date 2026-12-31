@@ -246,14 +246,30 @@ export type EvidenceKey = (typeof EVIDENCE_KEYS)[number]
  * 老规矩：拿不到就是 `undefined`/空数组，不补占位、不把缺失写成 ok。
  * ──────────────────────────────────────────────────────────────────────────── */
 
-/** 取数状态：`ok` = 有正文；`missing` = 该工具这一轮没取到（后端显式标注）。 */
-export type EvidenceStatus = 'ok' | 'missing'
+/** 只认服务端明确给出的状态，未知值不能按成功展示。 */
+export const evidenceStatusLabels = {
+  ok: '已返回（未核验）',
+  missing: '未取到',
+  budget_exhausted: '预算已用尽',
+  no_data: '暂无数据',
+  denied: '无权读取',
+  failed: '取数失败',
+  stale: '数据已过期',
+  timeout: '取数超时',
+  skipped: '本轮已跳过',
+} as const
+export type EvidenceStatus = keyof typeof evidenceStatusLabels
+
+export function isEvidenceStatus(value: unknown): value is EvidenceStatus {
+  return typeof value === 'string' && Object.prototype.hasOwnProperty.call(evidenceStatusLabels, value)
+}
 
 /** 一条结构化证据（一次工具调用一条，顺序 = 调用顺序）。 */
 export interface EvidenceItem {
   /** `{run_id}:{seq}`，后端按工具调用顺序递增 */
   evidence_id: string
   tool: string
+  symbol?: string
   /** 数据源标记；后端当前给默认兜底值，**不是**人工核验过的出处 */
   source: string
   /** 时点；后端取不到时是空串 —— 显示 `--`，不补今日 */
@@ -261,6 +277,8 @@ export interface EvidenceItem {
   /** 口径串，原样显示 */
   caliber: string
   status: EvidenceStatus
+  /** 后端已关联到这条证据的回答数字，不从摘要猜测。 */
+  matched_claims?: string[]
   /** 取数正文前 200 字（后端截断），只供人眼核对，前端不据此断言 */
   digest: string
   run_id: string

@@ -20,6 +20,7 @@ import { Crosshair } from 'lucide-react'
 import { Button } from '@sida/base-ui/components/ui/button'
 import { safeInt, safeNum } from '@/lib/format'
 import { formatElapsed } from '@/components/copilot/ToolTimeline'
+import { publicDetail } from '@/lib/copilot/public-content'
 
 /** 单步证据（与 CopilotRunStep 同形，允许字段缺失，宽容渲染） */
 export interface EvidenceStep {
@@ -52,6 +53,8 @@ const STATUS_META: Record<string, { label: string; cls: string }> = {
   ok: { label: '成功', cls: 'text-muted-foreground' },
   degraded: { label: '降级', cls: 'text-amber-500' },
   error: { label: '失败', cls: 'text-stock-down' },
+  failed: { label: '失败', cls: 'text-role-risk' },
+  partial: { label: '部分完成', cls: 'text-role-watch' },
   running: { label: '运行中', cls: 'text-muted-foreground' },
 }
 
@@ -70,7 +73,7 @@ function stepCountText(steps: EvidenceStep[] | null | undefined, toolCalls: unkn
 
 export function EvidenceCard({ run, steps, loading, error, activeStepSeq, onLocateStep }: EvidenceCardProps) {
   const list = steps ?? null
-  const question = clip(run?.question, 40)
+  const question = clip(publicDetail(run?.question), 40)
   const status = run?.status ?? ''
   const meta = STATUS_META[status]
   // 未知状态不编造中文：原样显示后端给的字符串，颜色按中性灰
@@ -78,7 +81,7 @@ export function EvidenceCard({ run, steps, loading, error, activeStepSeq, onLoca
   const statusCls = meta?.cls ?? 'text-muted-foreground'
   const countText = stepCountText(list, run?.tool_calls)
   const elapsedText = formatElapsed(run?.elapsed_ms)
-  const reason = clip(error, 80)
+  const reason = error === '没找到这一轮运行' ? error : '请刷新后重试'
 
   const body = () => {
     if (loading) {
@@ -91,7 +94,7 @@ export function EvidenceCard({ run, steps, loading, error, activeStepSeq, onLoca
     if (error) {
       return (
         <div className="py-1 text-[12px] text-stock-down" data-testid="evidence-card-error">
-          证据读取失败{reason ? `（${reason}）` : ''}
+          证据读取失败（{reason}）
         </div>
       )
     }
@@ -108,8 +111,10 @@ export function EvidenceCard({ run, steps, loading, error, activeStepSeq, onLoca
           // 失败行整行同色：不靠图标单点表达，扫一眼就能看出这轮哪步断了
           const tone = s.ok ? 'text-foreground' : 'text-stock-down'
           const soft = s.ok ? 'text-muted-foreground' : 'text-stock-down'
-          const args = clip(s.args, 60)
-          const digest = clip(s.result_digest, 80)
+          const safeArgs = publicDetail(s.args)
+          const safeDigest = s.ok ? publicDetail(s.result_digest) : ''
+          const args = clip(safeArgs, 60)
+          const digest = s.ok ? clip(safeDigest, 80) : '未取到'
           const ms = safeNum(s.elapsed_ms)
           const active = s.seq === activeStepSeq
           return (
@@ -129,7 +134,7 @@ export function EvidenceCard({ run, steps, loading, error, activeStepSeq, onLoca
                   ·
                 </span>
                 <span className={`min-w-0 flex-1 truncate font-mono text-[12px] ${tone}`}>
-                  {s.tool || '--'}
+                  {publicDetail(s.tool) || '--'}
                 </span>
                 <span className={`shrink-0 text-[12px] tabular-nums ${soft}`}>
                   {formatElapsed(s.elapsed_ms)}
@@ -154,7 +159,7 @@ export function EvidenceCard({ run, steps, loading, error, activeStepSeq, onLoca
               {args ? (
                 <div
                   className={`mt-0.5 pl-[26px] font-mono text-[12px] ${soft}`}
-                  title={s.args || undefined}
+                  title={safeArgs || undefined}
                   data-testid={`evidence-step-args-${s.seq}`}
                 >
                   {args}
@@ -163,7 +168,7 @@ export function EvidenceCard({ run, steps, loading, error, activeStepSeq, onLoca
               {digest ? (
                 <div
                   className={`pl-[26px] font-mono text-[12px] ${soft}`}
-                  title={s.result_digest || undefined}
+                  title={safeDigest || undefined}
                   data-testid={`evidence-step-digest-${s.seq}`}
                 >
                   {digest}
@@ -185,7 +190,7 @@ export function EvidenceCard({ run, steps, loading, error, activeStepSeq, onLoca
       <div className="flex items-baseline gap-2">
         <span
           className="min-w-0 flex-1 truncate text-[12px] text-foreground"
-          title={run?.question || undefined}
+          title={publicDetail(run?.question) || undefined}
           data-testid="evidence-card-question"
         >
           {question || '--'}

@@ -90,6 +90,9 @@ export function parseChatStreamFrame(raw: string): ChatStreamEvent {
         ? { type: 'done', message: payload as ChatMessage }
         : { type: 'malformed', reason: 'done-shape', raw }
     case 'error':
+      if (payload.code === 'stream_interrupted') {
+        return { type: 'error', message: '回答生成中断，已收到的内容仅供参考，请重试。' }
+      }
       return typeof payload.message === 'string'
         ? { type: 'error', message: payload.message }
         : { type: 'malformed', reason: 'error-shape', raw }

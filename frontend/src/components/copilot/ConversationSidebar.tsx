@@ -156,7 +156,7 @@ export function ConversationSidebar({
   return (
     <aside
       data-testid="copilot-conv-sidebar"
-      className="flex h-full min-h-0 w-64 shrink-0 flex-col border-r border-border bg-s1"
+      className="flex h-full min-h-0 w-full min-w-0 flex-col border-r border-border bg-s1"
       aria-label="会话列表"
     >
       {/* 顶部：新建 + 搜索 */}

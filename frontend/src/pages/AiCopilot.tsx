@@ -16,7 +16,7 @@ import {
 import { ChevronRight, Loader2, PanelLeftClose, PanelLeftOpen, Paperclip, Send, Sparkles, X } from 'lucide-react'
 import { chatApi, type ChatStreamResult, type EvidenceRowAudit } from '@sida/api'
 import SafeMarkdown from '@/components/SafeMarkdown'
-import { AnswerCard } from '@/components/copilot/AnswerCard'
+import { AnswerCard, AnswerEvidence } from '@/components/copilot/AnswerCard'
 import InlineSteps from '@/components/copilot/InlineSteps'
 import EvidenceRowAuditPanel from '@/components/copilot/EvidenceRowAuditPanel'
 import { AmbientGrid } from '@/components/motion/AmbientGrid'
@@ -39,9 +39,9 @@ import { describeSettingPreview } from '@/lib/copilot/settingPreview'
 import { readStockRouteAnchor } from '@/lib/copilot/route-anchor'
 import type { RouteAnchor } from '@/lib/copilot/route-anchor'
 import { parseAnswer } from '@/lib/copilot/answer-blocks'
-import type { EvidenceItem, UnverifiedNumber } from '@/lib/copilot/types'
+import { isEvidenceStatus, type EvidenceItem, type UnverifiedNumber } from '@/lib/copilot/types'
 import { extractSymbolChips, marketOf, resolveTurnSymbol } from '@/lib/copilot/symbolChips'
-import { publicAssistantContent, publicResearchError } from '@/lib/copilot/public-content'
+import { publicAssistantContent, publicDetail, publicMatchedClaims, publicResearchError } from '@/lib/copilot/public-content'
 import { applyMention, detectMention, filterMentions, mentionKey, type MentionHit } from '@/lib/copilot/mentions'
 import { getCopilotMentions, type MentionAgent, type MentionStock } from '@/lib/copilot/api'
 import { MentionPicker, type MentionTab } from '@/components/copilot/MentionPicker'
@@ -159,7 +159,7 @@ export type Msg = {
 
 /**
  * 结构化证据解析（2026-11-03）：只认后端契约（`src/core/evidence_pack.py`）的字段名。
- * 认不出的条目**丢掉**，不补占位、不把未知状态猜成 ok —— `status` 只可能是 ok|missing。
+ * 只接受已知状态。缺口保留原因，不把错误摘要当作可用证据。
  * 一条都不剩 → `undefined`（调用方据此不渲染证据区，而不是渲染「0 条」）。
  */
 export function pickEvidence(raw: unknown): EvidenceItem[] | undefined {
@@ -168,17 +168,19 @@ export function pickEvidence(raw: unknown): EvidenceItem[] | undefined {
   for (const it of raw) {
     if (!it || typeof it !== 'object') continue
     const r = it as Record<string, unknown>
-    const tool = typeof r.tool === 'string' ? r.tool.trim() : ''
-    const status = r.status === 'missing' ? 'missing' : r.status === 'ok' ? 'ok' : null
-    if (!tool || !status) continue
+    const tool = publicDetail(r.tool).trim()
+    if (!tool || !isEvidenceStatus(r.status)) continue
+    const claims = r.status === 'ok' ? publicMatchedClaims(r.matched_claims) : []
     out.push({
       evidence_id: typeof r.evidence_id === 'string' ? r.evidence_id : '',
       tool,
-      source: typeof r.source === 'string' ? r.source : '',
-      as_of: typeof r.as_of === 'string' && r.as_of ? r.as_of : null,
-      caliber: typeof r.caliber === 'string' ? r.caliber : '',
-      status,
-      digest: typeof r.digest === 'string' ? r.digest : '',
+      ...(publicDetail(r.symbol) ? { symbol: publicDetail(r.symbol) } : {}),
+      source: publicDetail(r.source),
+      as_of: publicDetail(r.as_of) || null,
+      caliber: publicDetail(r.caliber),
+      status: r.status,
+      ...(claims.length ? { matched_claims: claims } : {}),
+      digest: r.status === 'ok' ? publicDetail(r.digest) : '',
       run_id: typeof r.run_id === 'string' ? r.run_id : '',
     })
   }
@@ -401,6 +403,8 @@ export default function AiCopilotPage({ presentation = 'page', visible = true, o
 } = {}) {
   const [msgs, setMsgs] = useState<Msg[]>([])
   const [input, setInput] = useState('')
+  const composerVersion = useRef(0)
+  const [retryDraft, setRetryDraft] = useState(false)
   const inputRef = useRef<HTMLTextAreaElement>(null)
   useLayoutEffect(() => {
     const editor = inputRef.current
@@ -645,12 +649,18 @@ export default function AiCopilotPage({ presentation = 'page', visible = true, o
    */
   const detachStream = useCallback(() => {
     streamSeqRef.current += 1
+    if (retryDraft) {
+      setInput('')
+      setAttach(null)
+      setMentions([])
+      setRetryDraft(false)
+    }
     readinessRef.current = emptyReadiness()
     setReadiness(emptyReadiness())
     setStreaming(false)
     setStage('')
     setStreamNotice(null)
-  }, [])
+  }, [retryDraft])
   useEffect(() => { onBusyChange?.(streaming || uploading || backgroundPending) }, [streaming, uploading, backgroundPending, onBusyChange])
   useEffect(() => { convIdRef.current = convId }, [convId])
   useEffect(() => { chartCtxRef.current = chartCtx }, [chartCtx])
@@ -798,6 +808,8 @@ export default function AiCopilotPage({ presentation = 'page', visible = true, o
         return
       }
       setError(null)
+      composerVersion.current += 1
+      setRetryDraft(false)
       setUploading(true)
       try {
         const res = await chatApi.uploadAttachment(file)
@@ -808,9 +820,9 @@ export default function AiCopilotPage({ presentation = 'page', visible = true, o
           isImage: file.type.startsWith('image/'),
         })
         // 图片走多模态：OCR 失败不影响读图，只有「无图且无文本」才是真失败
-        if (res.error && !res.image_data) setError(`${ATTACH_FAILED}: ${res.error}`)
-      } catch (e) {
-        setError(`${ATTACH_FAILED}: ${e instanceof Error ? e.message : '未知错误'}`)
+        if (res.error && !res.image_data) setError(ATTACH_FAILED)
+      } catch {
+        setError(ATTACH_FAILED)
       } finally {
         setUploading(false)
       }
@@ -853,6 +865,8 @@ export default function AiCopilotPage({ presentation = 'page', visible = true, o
     if (!mentionHit) return
     const label = item.type === 'stock' ? item.name || item.symbol : item.label
     const next = applyMention(input, mentionHit, label)
+    composerVersion.current += 1
+    setRetryDraft(false)
     setInput(next.text)
     setMentions((m) => (m.some((x) => mentionKey(x) === mentionKey(item)) ? m : [...m, item]))
     setMentionHit(null)
@@ -889,13 +903,10 @@ export default function AiCopilotPage({ presentation = 'page', visible = true, o
     let detail: Awaited<ReturnType<typeof chatApi.getConversation>> | null = null
     try {
       detail = await chatApi.getConversation(id)
-    } catch (e) {
+    } catch {
       if (openSeqRef.current !== seq || !mounted.current) return
       setConvLoading(false)
-      setError(
-        `打开历史对话失败：${e instanceof Error ? e.message : '未知错误'}` +
-          '（当前会话与图表上下文保持原样，没有切换）',
-      )
+      setError('打开历史对话失败，请重试（当前会话与图表上下文保持原样，没有切换）')
       return
     }
     // 被更晚的一次打开取代：整条丢弃，绝不写半份（慢请求不许覆盖用户刚点的会话）
@@ -957,6 +968,20 @@ export default function AiCopilotPage({ presentation = 'page', visible = true, o
     setHistoryCtxUnknown(chartState === 'unknown')
   }, [detachStream, pinAnchor])
 
+  // 并行诊断的子任务仅打开已存在的会话，复用历史记录的权限校验与竞态处理。
+  const openedFromQuery = useRef<number | null>(null)
+  useEffect(() => {
+    const raw = new URLSearchParams(entrySearch ?? window.location.search).get('conversation_id') ?? ''
+    const id = Number(raw)
+    if (presentation !== 'page' || !visible || !/^[1-9]\d*$/.test(raw) || !Number.isSafeInteger(id)) {
+      openedFromQuery.current = null
+      return
+    }
+    if (openedFromQuery.current === id) return
+    openedFromQuery.current = id
+    void openConversation(id)
+  }, [entrySearch, openConversation, presentation, visible])
+
   const startNewConversation = useCallback(() => {
     detachStream() // 2026-10-28: 新会话 → 旧流不许再往这里写(本轮态一并收走)
     // 在飞的历史会话 GET 一并作废：不然它回来会把视图拉回用户刚离开的会话
@@ -1016,7 +1041,7 @@ export default function AiCopilotPage({ presentation = 'page', visible = true, o
     async (id: number) => {
       const res = await convMgr.remove(id)
       if (!res?.ok) {
-        setError(`删除对话失败：${res?.error || '未知原因'}`)
+        setError('删除对话失败，请重试')
         return
       }
       const hadChart = convRecords.current.get(id)?.chart === 'chart'
@@ -1218,6 +1243,7 @@ export default function AiCopilotPage({ presentation = 'page', visible = true, o
       // 2026-10-29 三审：正在拉某个历史会话的详情时也不许发 —— `convId` 还是上一个会话，
       // 而用户刚点的那个会话带没带快照、绑定哪只票都还不知道，发出去就是猜。
       if ((!words && !attach) || streaming || uploading || backgroundPending || convLoading) return
+      setRetryDraft(false)
       const attachPart = attach
         ? attach.text
           ? `[${ATTACH_CHIP_LABEL}: ${attach.name}]\n${attach.text}`
@@ -1319,6 +1345,16 @@ export default function AiCopilotPage({ presentation = 'page', visible = true, o
       // 2026-10-28: 本轮流的归属令牌。切会话/新会话来时 +1, 迟到的回调对不上就整条丢弃。
       const seq = ++streamSeqRef.current
       const isCurrent = () => mounted.current && streamSeqRef.current === seq
+      const sentVersion = composerVersion.current
+      let streamError = ''
+      const restoreDraft = () => {
+        // 仅恢复发出时的输入，不能把拼接后的附件重复发送或覆盖用户正在写的下一题。
+        if (!isCurrent() || sentVersion !== composerVersion.current || ownerNow !== (currentAccountId() ?? '')) return
+        setInput(text)
+        setAttach(attach)
+        setMentions(mentions)
+        setRetryDraft(true)
+      }
       const ac = new AbortController()
       liveStreams.current.add(ac)
       setStreamNotice(null)
@@ -1474,10 +1510,12 @@ export default function AiCopilotPage({ presentation = 'page', visible = true, o
           {
             onStage: (s) => {
               if (!isCurrent()) return
-              setStage(s)
+              const safeStage = publicDetail(s)
+              if (!safeStage) return
+              setStage(safeStage)
               // stage 里能认出工具（`正在取数 3/10：get_xxx`）才进齐套度；
               // 散文提示（「正在准备上下文…」）仍走下面那条单行 spinner，语义不混。
-              const next = foldStageEvent(readinessRef.current, s)
+              const next = foldStageEvent(readinessRef.current, safeStage)
               if (next !== readinessRef.current) {
                 readinessRef.current = next
                 setReadiness(next)
@@ -1506,7 +1544,8 @@ export default function AiCopilotPage({ presentation = 'page', visible = true, o
             },
             onError: (e) => {
               if (!isCurrent()) return
-              setError(publicResearchError(e))
+              streamError = publicResearchError(e)
+              setError(streamError)
             },
             onMalformed: () => {
               // 坏帧的具体数量在返回值里（result.corruptedFrames），收尾统一提示；
@@ -1544,9 +1583,10 @@ export default function AiCopilotPage({ presentation = 'page', visible = true, o
         if (!isCurrent()) return
         // 2026-10-28: 没拿到终稿 = 失败, 不许把半截正文当成品亮着
         const streamResult = result as ChatStreamResult | undefined
-        if (streamResult?.failure) {
-          setError(publicResearchError(streamResult.failure))
-          setMsgs((m) => settleStreamBubble(m, streamResult.content || assistant, true))
+        if (streamResult?.failure || streamResult?.authoritative === false || (streamError && !streamResult?.authoritative)) {
+          setError(streamError || publicResearchError(streamResult?.failure))
+          restoreDraft()
+          setMsgs((m) => settleStreamBubble(m, streamResult?.content || assistant, true))
         } else if (streamResult?.corruptedFrames) {
           setStreamNotice(`流式数据有 ${streamResult.corruptedFrames} 处损坏，已按服务端终稿校正`)
         }
@@ -1555,6 +1595,7 @@ export default function AiCopilotPage({ presentation = 'page', visible = true, o
         // 不许挂到别人正在看的会话上（回归用例 tests/components/copilot-stream-race.test.tsx）。
         if (!isCurrent()) return
         setError(publicResearchError(e))
+        restoreDraft()
         // 2026-10-28 验收（P0）：fetch 中途 reject 时屏幕上的半截正文**必须**带"不完整"标记。
         // 原来这里只 setError —— 用户看着几行正文正常亮着，会当成结论读（那几行甚至连终稿附言都没有）。
         // `assistant` 为空时 settleStreamBubble 一次都不铺（空 ≠ 半成品）。
@@ -1670,14 +1711,13 @@ export default function AiCopilotPage({ presentation = 'page', visible = true, o
         if (!mounted.current) return true
         loadPending() // 成功才刷新（后端不再返回这一条 → 行自然消失）
         return true
-      } catch (e) {
+      } catch {
         if (!mounted.current) return false
         // 失败 = 没落库：行原样留着，就地报错让人重试。
         // 绝不只抛给控制台 —— `void act(...)` 的 rejection 没人接，界面上等于什么都没发生。
-        const reason = e instanceof Error && e.message ? `：${e.message}` : ''
         setActError({
           id,
-          message: `${verb}失败${reason}。${symbol ? `${symbol} 的这条动作` : '这条动作'}没有生效，请重试`,
+          message: `${verb}失败。${symbol ? `${symbol} 的这条动作` : '这条动作'}没有生效，请重试`,
         })
         return false
       } finally {
@@ -2191,7 +2231,7 @@ export default function AiCopilotPage({ presentation = 'page', visible = true, o
                   (() => {
                     const displayContent = publicAssistantContent(m.content)
                     const parsed = parseAnswer(displayContent)
-                    const symbolInMsg = extractSymbolChips(m.content)[0] || anchorSymbol
+                    const symbolInMsg = extractSymbolChips(displayContent)[0] || anchorSymbol
                     /** 最后一条助手气泡还在写（草稿）：它的身份与证据都还没定稿。 */
                     const liveDraft = streamingAssistant && i === msgs.length - 1
                     // 定稿消息带自己的痕；流式中的最后一条用实时态（定稿瞬间原地换成固化值）
@@ -2239,7 +2279,7 @@ export default function AiCopilotPage({ presentation = 'page', visible = true, o
                             />
                           </div>
                         ) : null}
-                        {parsed.structured ? (
+                        {parsed.structured && !m.incomplete ? (
                           <AnswerCard
                             parsed={parsed}
                             symbol={symbolInMsg}
@@ -2252,7 +2292,10 @@ export default function AiCopilotPage({ presentation = 'page', visible = true, o
                             }
                           />
                         ) : (
-                          <SafeMarkdown>{displayContent}</SafeMarkdown>
+                          <>
+                            <SafeMarkdown>{displayContent}</SafeMarkdown>
+                            {!m.incomplete && !liveDraft && <AnswerEvidence evidence={m.evidence} unverified={m.unverified} />}
+                          </>
                         )}
                         {m.incomplete ? (
                           <p data-testid="copilot-stream-incomplete" className="mt-1 text-[12px] text-role-risk">
@@ -2285,7 +2328,7 @@ export default function AiCopilotPage({ presentation = 'page', visible = true, o
                   </span>
                 ) : null}
                 {m.role === 'assistant'
-                  ? extractSymbolChips(m.content).map((s) => (
+                  ? extractSymbolChips(publicAssistantContent(m.content)).map((s) => (
                       <a
                         key={s}
                         href={`/stocks/${s}`}
@@ -2310,8 +2353,12 @@ export default function AiCopilotPage({ presentation = 'page', visible = true, o
                 <MessageActions
                   role={m.role}
                   copyText={m.role === 'assistant' ? publicAssistantContent(m.content) : m.content}
-                  canRegenerate={m.role === 'assistant' && i === msgs.length - 1 && !streaming}
-                  onEdit={m.role === 'user' ? () => setInput(m.content) : undefined}
+                  canRegenerate={m.role === 'assistant' && !m.incomplete && i === msgs.length - 1 && !streaming}
+                  onEdit={m.role === 'user' ? () => {
+                    composerVersion.current += 1
+                    setRetryDraft(false)
+                    setInput(m.content)
+                  } : undefined}
                   onCopy={() => {}}
                   onRegenerate={() => {
                     const last = [...msgs].reverse().find((x) => x.role === 'user')
@@ -2351,6 +2398,11 @@ export default function AiCopilotPage({ presentation = 'page', visible = true, o
           {error ? (
             <div role="alert" className="card-surface bg-card rounded px-2 py-1.5 text-[12px] text-role-risk">
               {error}
+              {retryDraft && !streaming && (
+                <button type="button" className="ml-2 min-h-11 text-primary" onClick={() => void send(input)}>
+                  重试发送
+                </button>
+              )}
               <button type="button" className="ml-2 text-primary" onClick={() => { setPanelTab('runs'); runsState.reload() }}>查看过程</button>
             </div>
           ) : null}
@@ -2464,6 +2516,8 @@ export default function AiCopilotPage({ presentation = 'page', visible = true, o
                 value={input}
                 onChange={(e) => {
                   const v = e.target.value
+                  composerVersion.current += 1
+                  setRetryDraft(false)
                   setInput(v)
                   if (composingRef.current) {
                     setMentionHit(null)

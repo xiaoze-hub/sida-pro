@@ -9,6 +9,10 @@ export interface ParallelChild {
   elapsed_ms: number | null
   error: string | null
   question: string
+  fact_pack_id?: string | null
+  as_of?: string | null
+  conversation_id?: number | null
+  retryable?: boolean
 }
 
 export interface ParallelSummary {
@@ -21,6 +25,10 @@ export interface ParallelSummary {
   pending?: number
   tool_calls: number
   gaps: string[]
+  fact_pack_id?: string | null
+  as_of?: string | null
+  missing?: string[]
+  all_same_as_of?: boolean
 }
 
 export interface ParallelState {
@@ -29,14 +37,27 @@ export interface ParallelState {
   error: string | null
   created_at: string
   summary: ParallelSummary
+  retryable?: boolean
+  revision?: number
 }
 
-export const submitParallel = (questions: string[]) =>
-  fetchAPI<{ run_id: string; status: string; count: number }>('/copilot/parallel', {
+interface SubmittedParallel {
+  run_id: string
+  status: string
+  count: number
+}
+
+export const submitParallel = (questions: string[], requestId: string) =>
+  fetchAPI<SubmittedParallel>('/copilot/parallel', {
     method: 'POST',
-    body: JSON.stringify({ items: questions.map((q) => ({ question: q })) }),
-    headers: { 'Content-Type': 'application/json' },
-  } as RequestInit)
+    body: JSON.stringify({ items: questions.map(question => ({ question })), request_id: requestId }),
+  })
+
+export const retryParallel = (runId: string, revision: number) =>
+  fetchAPI<SubmittedParallel>(`/copilot/parallel/${encodeURIComponent(runId)}/retry`, {
+    method: 'POST',
+    body: JSON.stringify({ revision }),
+  })
 
 export const getParallel = (runId: string, signal?: AbortSignal) =>
-  fetchAPI<ParallelState>(`/copilot/parallel/${encodeURIComponent(runId)}`, { signal })
+  fetchAPI<ParallelState>(`/copilot/parallel/${encodeURIComponent(runId)}`, { signal, cacheMode: 'reload' })
