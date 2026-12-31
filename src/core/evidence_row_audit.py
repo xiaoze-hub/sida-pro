@@ -10,17 +10,13 @@
 - 不说"某数是编造的"——只陈述"本轮工具返回与注入上下文里没有这个读数"这一可复核事实；
 - 没有依据段就没有行级结论（`rows=[]` + `reason`），不拿整段回答凑一行。
 
-实现口径（两条硬约束）：
-1. **不重算口径**：`number_audit` 是冻结模块，容差（四舍五入、万元/亿折算、价差×股数、
-   派生百分比）只许它算。本模块复用**同一份** audit 结论，再按行取"已判定查不到出处"的
-   token 交集，绝不自己发明第二套比较逻辑。
-2. **只算一次**：`audit` 的派生集合是 O(池²)（池上限 400 ⇒ 十几万次配对）。逐行各调一次
-   会让同一次回答付 N 倍代价（实测 12 行 / 300 读数 = 3.8s，直接卡住事件循环）。所以行级
-   结论从一份 audit 结果派生；调用方已有结果时直接传入（`rows_from_audit`）。
+整段只审核一次。按原文行号分配同一份审核结果，保留表头、段落等上下文对数字归属的影响。
+没有行号的旧记录沿用数字交集逻辑。
 """
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
 
 from src.core.number_audit import _norm as _norm_token
 from src.core.number_audit import audit as _audit_numbers
@@ -58,6 +54,12 @@ def _strip(text: str) -> str:
     return _DECORATION_RE.sub("", out).strip()
 
 
+class _Section(str):
+    """保持字符串契约，同时携带依据段在原文里的首行位置。"""
+
+    first_line: int
+
+
 def evidence_section(answer: str) -> str | None:
     """取出依据段落原文（`【依据】` 或 `### 依据`）；没有该段返回 None（不拿全文凑）。"""
     if not answer:
@@ -66,14 +68,15 @@ def evidence_section(answer: str) -> str | None:
     for i, m in enumerate(marks):
         if (m.group("bracket") or m.group("heading")) == "依据":
             end = marks[i + 1].start() if i + 1 < len(marks) else len(answer)
-            return answer[m.end():end]
+            section = _Section(answer[m.end():end])
+            section.first_line = answer.count("\n", 0, m.end())
+            return section
     return None
 
 
-def split_rows(section: str) -> list[str]:
-    """依据段落 → 行（表格行、列表项、普通段落行都算一行）；脚注行剔除。"""
-    rows: list[str] = []
-    for raw in (section or "").splitlines():
+def _row_lines(section: str) -> Iterator[tuple[int, str]]:
+    """先按原文编号，再跳过空行、表头等，保持与整篇审核的 checks.line 一致。"""
+    for number, raw in enumerate((section or "").splitlines(), start=getattr(section, "first_line", 0)):
         line = raw.strip()
         if not line or line.startswith("---") or set(line) <= {"|", "-", ":", " "}:
             continue
@@ -84,28 +87,34 @@ def split_rows(section: str) -> list[str]:
             continue  # 表头
         text = _strip(" ".join(cells) if cells else line)
         if text:
-            rows.append(text)
-    return rows
+            yield number, text
+
+
+def split_rows(section: str) -> list[str]:
+    """依据段落 → 行（表格行、列表项、普通段落行都算一行）；脚注行剔除。"""
+    return [text for _, text in _row_lines(section)]
 
 
 def rows_from_audit(audit_result: dict, section: str) -> tuple[list[dict], bool]:
-    """把**一份** audit 结论按行切开：行内 token ∩ 全局 unverified。
-
-    容差判定完全由 `number_audit.audit` 完成，这里只做归属（同一 token 出现在两行就两行都标）。
-    返回 `(rows, truncated)`。
-    """
+    """新审核按原文行号归属，避免误标另一标的同值。旧审核兼容按 token 交集。"""
     raw_bad = [str(t) for t in (audit_result.get("unverified") or [])]
-    bad_tokens = set(raw_bad)
-    bad_values = {v for v in (_norm(t) for t in raw_bad) if v is not None}
+    checks = audit_result.get("checks")
+    by_line: dict[int, list[str]] = {}
+    if checks:
+        for check in checks:
+            if check["status"] == "unverified":
+                by_line.setdefault(check["line"], []).append(check["value"])
     rows: list[dict] = []
     truncated = False
-    for index, text in enumerate(split_rows(section)):
+    for index, (line, text) in enumerate(_row_lines(section)):
         claims = extract_claims(text)
         if not claims:
             continue
         if len(rows) >= MAX_ROWS:
             truncated = True
             break
+        bad_tokens = set(by_line.get(line, []) if checks else raw_bad)
+        bad_values = {v for t in bad_tokens if (v := _norm(t)) is not None} if not checks else set()
         rows.append({
             "index": index,
             "text": text,

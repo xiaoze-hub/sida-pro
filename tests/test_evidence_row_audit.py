@@ -91,9 +91,21 @@ def test_empty_evidence_flags_every_number_rather_than_passing():
 
 
 def test_decimal_rounding_is_not_treated_as_fabrication():
-    """工具给 -0.3066，回答写 0.31 —— 是这个平台既有口径，行级也必须一致。"""
-    out = audit_rows("## 【依据】\n- 涨跌幅 0.31%", "涨跌幅 -0.3066%")
+    """微跌可用无负号的幅度表达，但不带方向词的正百分比不能冒充负数。"""
+    out = audit_rows("## 【依据】\n- 微跌 0.31%", "涨跌幅 -0.3066%")
     assert out["unverified_total"] == 0
+    opposite = audit_rows("## 【依据】\n- 涨跌幅 0.31%", "涨跌幅 -0.3066%")
+    assert opposite["unverified_total"] == 1
+
+
+def test_same_number_on_another_stock_row_is_not_flagged():
+    evidence = "600000 收盘 12.34元\n000001 收盘 18.76元"
+    for heading in ("## 【依据】", "### 依据"):
+        answer = f"【结论】\n600000 收盘 18.76元\n\n{heading}\n" + (
+            "| 代码 | 收盘 |\n| --- | --- |\n| 600000 | **18.76** 元 |\n\n| 000001 | 18.76 元 |"
+        )
+        result = audit_rows(answer, evidence)
+        assert [r["unverified"] for r in result["rows"]] == [["18.76元"], []]
 
 
 def test_derived_product_is_not_flagged():

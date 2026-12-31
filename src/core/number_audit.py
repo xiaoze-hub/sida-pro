@@ -1,210 +1,364 @@
-"""数字对账护栏（2026-10-21）。
-
-线上实例：工具返回三花智控「70% 筹码带 33.62 – 44.52 / 获利盘 9.9%」，
-模型写成「筹码峰 87.5、获利盘 39%、成本带 83.12–91.88」——把强瑞技术的量级串到了三花头上。
-这类"数字串位"比整段幻觉更难发现，因为句子读起来完全合理。
-
-做法：把回答里的**硬数字**逐个回查工具原文。查得到 = 放行；查不到 = 标注出来给人看。
-不删改正文（删改会让人以为数据没问题），只在末尾附一行对账结论。
-"""
+"""按标的、交易日、指标和单位对账。只报告缺口，不改正文，不把工具原文写回公开消息。"""
 from __future__ import annotations
 
 import re
+from collections import defaultdict
+from collections.abc import Iterator
+from dataclasses import dataclass
+from datetime import date
+from math import isfinite
 
-# 只抓"硬数字"：带小数点的（价格/百分比）或带量纲的（万/亿/倍/手/元）。
-# 纯整数无单位（3 板 / 5 日 / 17 次）不查，否则满屏误报。
+# 各量纲先在内部换算，手、股、倍、百分比均不能直接充当金额。
+_SCALE = {"万亿": 1e12, "万亿元": 1e12, "亿": 1e8, "亿元": 1e8, "万元": 1e4, "万": 1e4,
+          "万股": 1e4, "万手": 1e4, "亿股": 1e8, "亿手": 1e8}
+_UNITS = ("万亿元", "万亿", "亿元", "万元", "亿手", "万手", "亿股", "万股", "个百分点",
+          "%", "亿", "万", "倍", "手", "股", "元")
+_MONEY_UNITS = ("万亿元", "万亿", "亿元", "万元", "亿", "万", "元")
 _NUM_RE = re.compile(
-    # 复合量词放前面：`23.94 万手` 若只匹配到 `23.94万`，成交量就会被当成金额（审查 2026-10-31）
-    # 复合量词按长度降序（万亿元 > 亿元 > 万元 > 亿股 …），否则 437.69亿股 会被切成 437.69亿
-    r"(?<![\d.])(-?\d+(?:,\d{3})*(?:\.\d{1,4})?)(?:\s*(万亿元|亿元|万元|亿手|万手|亿股|万股|%|亿|万|倍|手|元))?"
+    r"(?<![\d.])([+-]?\d+(?:,\d{3})*(?:\.\d+)?)(?:[ \t]*(" + "|".join(_UNITS) + r"))?"
 )
-_UNITS = ("万亿元", "亿元", "万元", "亿手", "万手", "亿股", "万股", "%",
-          "亿", "万", "倍", "手", "元")
-_SCALE = {"万": 1e4, "万元": 1e4, "万手": 1e4, "万股": 1e4,
-          "亿": 1e8, "亿元": 1e8, "亿手": 1e8, "亿股": 1e8,
-          "万亿元": 1e12}
+_CODE = re.compile(
+    r"(?<![a-zA-Z\d_.])(?:CN[:：]|SH|SZ|BJ)?(\d{6})(?:\.(?:SH|SZ|BJ|HK))?"
+    r"(?![a-zA-Z\d_]|\.\d|[ \t]*(?:万|亿|手|股(?!票|价)|元|倍|%))", re.I,
+)
+_DATE = re.compile(
+    r"(?<!\d)(?:(20\d\d)[-/.年](\d{1,2})[-/.月](\d{1,2})日?|(20\d{6})(?!\.\d|[ \t]*[万亿手股元倍%]))(?!\d)"
+    r"|(?<!\d)(\d{1,2})月(\d{1,2})日"
+)
+_CLOCK = re.compile(r"\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?")
+_RELATIVE_DAY = re.compile(r"(今天|今日|本交易日)|(昨天|昨日)|(上(?:一|个|一个)?交易日|前一交易日)")
+_DAY_LABELS = ("今日", "昨日", "上一交易日")
+_SPACED_SIGN = re.compile(r"([^\s\d|])[ \t]*([+-])[ \t]+(?=\d)")
+_IDENTIFIER = re.compile(r"(?i)(?:trace[_ -]?id|request[_ -]?id|https?://)[^，；。\n]*")
+_SIGNS = str.maketrans("＋－−％", "+--%")
+_PLACEHOLDER = re.compile(r"(?:[甲乙丙丁戊己庚辛壬癸](?:股票|公司|股|票)|(?:股票|标的)[甲乙丙丁ABCD])")
+_PRICE = {"现价", "收盘", "开盘", "昨收", "最高", "最低", "成本", "筹码峰", "筹码带", "支撑", "压力"}
+_MARKET_METRICS = {"成交额", "成交量", "市值", "流通市值", "主力净额", "超大单", "大单", "中单", "小单",
+                   "封板率", "炸板率"}
+_LABELS = {
+    "现价": "当前价格|当前价|最新价格|最新价|股价|价格|现价|报价",
+    "收盘": "收盘价?|收于|报收", "昨收": "前收盘价?|昨收盘价?|昨收|前收",
+    "开盘": "开盘价?|今开", "最高": "最高价?|日高", "最低": "最低价?|日低",
+    "成本": "底仓成本|持仓成本|成本价?(?!带)|底仓", "筹码峰": "筹码峰", "筹码带": "筹码带|成本带",
+    "支撑": "支撑位?", "压力": "压力位?|阻力位?", "获利盘": "获利盘",
+    "涨跌": "涨跌幅?|涨幅|跌幅|上涨|下跌|小涨|小跌|微涨|微跌|大涨|大跌|收涨|收跌|涨|跌",
+    "成交额": "成交金额|成交额|交易额", "成交量": "成交量|交易量",
+    "封板率": "封板率", "炸板率": "炸板率",
+    "换手率": "换手率?", "量比": "量比", "振幅": "振幅",
+    "市值": "总市值|市值", "流通市值": "流通市值",
+    "市盈率": r"市盈率|PE(?:_?TTM)?\b", "市净率": r"市净率|PB\b",
+    "外盘": "外盘", "内盘": "内盘", "买撤单率": "买撤单率", "卖撤单率": "卖撤单率",
+    "主力净额": "主力(?:资金)?(?:净流入|净流出|净额|净买入|净卖出)|净流入|净流出",
+    "超大单": "超大单(?:净流入|净流出|净额)?", "大单": "大单(?:净流入|净流出|净额)?",
+    "中单": "中单(?:净流入|净流出|净额)?", "小单": "小单(?:净流入|净流出|净额)?",
+    "营收": "营业收入|营收", "净利润": "归母净利润|净利润|净利", "毛利率": "毛利率",
+    "市盈率增长比": "PEG", "持仓": "持仓量?|股数",
+    "浮动盈亏": "浮动盈亏|浮盈|浮亏|盈亏|亏损|盈利|相对底仓成本|距底仓|距成本",
+    "价差": "价差|相差|差值|差额",
+}
+_METRIC = re.compile("|".join(f"(?P<m{i}>{pat})" for i, pat in enumerate(_LABELS.values())), re.I)
+_KEYS = tuple(_LABELS)
+_CHANGE = re.compile(r"同比|环比")
+_DOWN = re.compile(r"下跌|微跌|收跌|跌幅|下降|下滑|降低|减少|回落|下挫|净流出|净卖出|流出|浮亏|亏损|(?<!涨)跌")
+_UP = re.compile(r"上涨|微涨|收涨|涨幅|上升|增长|增加|提升|净流入|净买入|流入|浮盈|盈利|涨(?!跌)")
+# 只从带有明确名称的标的标题或可识别的成对名称中学习别名，不做外部行情调用。
+_NAME = re.compile(
+    r"(?:^|[，,；;。|\n、：:\s])[\s*#-]*([\u4e00-\u9fff]{2,6}?)"
+    r"(?=\s*(?:的|今日|昨日)?(?:收盘|开盘|现价|涨跌|上涨|下跌|成交[量额]|营收|净利|同比|环比|换手率|主力净流))"
+)
+_ADJACENT_NAME = re.compile(r"([\u4e00-\u9fff]{2,6})\s*[（(]\s*$")
+_ADJACENT_LINK = re.compile(r"[\s:：()（）#-]*")
+_NON_NAMES = re.compile(
+    r"今日|昨日|本日|今天|昨天|截至|达到|报收|最新|当前|股票代码|标的|该股|^公司$|实时|行情|累计|"
+    r"同比|环比|分别|第.只|该公司|本公司|上一日|前日|本期|上期|本季度|上季度|全市场|两市|沪深京|"
+    r"主力|净利|营收|收入|利润|股价|股数|持仓|成本|成交|前一|上个|交易日|指数|大盘|相比|相比之下|"
+    r"资金|涨幅|下跌|预期|行情|合计|盘中|盘后|排名|本周|本月|年初|数据|快照|预计|其中|相对|上一|收盘|收市"
+)
 
-# 只抹掉"带市场标记"的代码（002050.SZ / CN:002050 / sh600519）。
-# 裸 6 位数不能当代码抹掉 —— 125628 手 也是 6 位数，抹了会让证据池缺数、把真数判成编造。
-_CODE_LIKE = re.compile(
-    r"(?:CN:|SH|SZ|BJ|sh|sz|bj)\d{6}(?!\d)|(?<!\d)\d{6}\.(?:SH|SZ|HK|BJ|sh|sz|hk|bj)(?!\w)"
-)
-_DATE_LIKE = re.compile(r"\d{4}-\d{2}-\d{2}|\d{2}:\d{2}")
+
+def _mask(pattern: re.Pattern, text: str) -> str:
+    return pattern.sub(lambda m: " " * len(m[0]), text)
+
+
+def _clean(text: str) -> str:
+    # 所有替换均等长，保持行号、上下文定位和标题/表格边界。
+    text = _mask(_IDENTIFIER, (text or "").translate(_SIGNS))
+    text = text.replace("**", "  ").replace("__", "  ").replace(chr(96), " ")
+    return _SPACED_SIGN.sub(lambda m: m[1] + " " * (len(m[0]) - 2) + m[2], text)
 
 
 def _norm(token: str) -> float | None:
-    t = (token or "").replace(",", "").strip()
-    for unit in _UNITS:  # 单位不影响数值比较
-        if t.endswith(unit):
-            t = t[: -len(unit)].strip()
-            break
+    """保留行级对账使用的旧数值接口。"""
+    t = (token or "").translate(_SIGNS).replace(",", "").strip()
+    unit = next((u for u in _UNITS if t.endswith(u)), "")
     try:
-        return float(t)
+        number = float(t.removesuffix(unit))
     except ValueError:
         return None
+    return number if isfinite(number) else None
+
+
+def _numbers(text: str) -> Iterator[re.Match[str]]:
+    masked = _mask(_CLOCK, _mask(_DATE, _mask(_CODE, text)))
+    for match in _NUM_RE.finditer(masked):
+        if "." in match[1] or match[2]:
+            yield match
 
 
 def extract_claims(text: str) -> list[str]:
-    """抽出需要核对的硬数字（原样 token，便于在提示里回显）。"""
-    if not text:
+    """维持旧去重接口。实际审核逐一检查每次出现的数字。"""
+    return list(dict.fromkeys(m[1] + (m[2] or "") for m in _numbers(_clean(text))))
+
+
+def _date_of(m: re.Match) -> str:
+    try:
+        if m[4]:
+            return date.fromisoformat(m[4]).isoformat()
+        day = date(int(m[1] or 2000), int(m[2] or m[5]), int(m[3] or m[6]))
+        return day.isoformat() if m[1] else day.isoformat()[5:]
+    except ValueError:
+        return "invalid"
+
+
+def _canonical(name: str) -> str:
+    code = _CODE.fullmatch(name.strip())
+    return code[1] if code else name.strip()
+
+
+def _aliases(texts: list[tuple[str, str]]) -> dict[str, str]:
+    """只合并有唯一代码/分组对应关系的简称，重名留作未归属。"""
+    names: dict[str, set[str]] = defaultdict(set)
+    for owner, text in texts:
+        if owner and not owner.isdigit():
+            names[owner].add(owner)
+        for raw in text.splitlines():
+            line = re.sub(r"\s+", " ", raw)
+            codes = list(_CODE.finditer(line))
+            mentions = {m[0] for m in _PLACEHOLDER.finditer(line)}
+            mentions.update(m[1] for m in _NAME.finditer(line)
+                            if not _NON_NAMES.search(m[1]) and not _PLACEHOLDER.search(m[1]))
+            for code in codes:
+                match = _ADJACENT_NAME.search(line[:code.start()])
+                if match and not _NON_NAMES.search(match[1]):
+                    names[match[1]].add(code[1])
+            for name in mentions:
+                ids = names[name]  # 无代码的明示名称也可独立区分
+                if owner.isdigit() and not codes and len(mentions) == 1:
+                    ids.add(owner)
+                # 同句混用简称和代码时，不能把前一只的简称映射给后一只代码。
+                start = line.index(name)
+                for code in codes:
+                    between = (line[code.end():start] if code.end() <= start
+                               else line[start + len(name):code.start()])
+                    if _ADJACENT_LINK.fullmatch(between):
+                        ids.add(code[1])
+    return {key: next(iter(ids)) if len(ids) == 1 else key for key, ids in names.items()}
+
+
+def _metric(text: str) -> str:
+    matches = list(_METRIC.finditer(text))
+    key = _KEYS[matches[-1].lastindex - 1] if matches else ""
+    change = _CHANGE.search(text)
+    if change:
+        base = next((_KEYS[m.lastindex - 1] for m in reversed(matches)
+                     if m.start() < change.start() and _KEYS[m.lastindex - 1] != "涨跌"), "")
+        return base + change[0]
+    return key
+
+
+@dataclass(frozen=True)
+class _Reading:
+    token: str
+    unit: str
+    value: float
+    digits: int
+    symbol: str
+    day: str
+    metric: str
+    line: int
+    start: int
+    end: int
+    conflict: bool = False
+    origin: tuple[str, str] | None = None
+
+    @property
+    def amount(self) -> float:
+        return self.value * _SCALE.get(self.unit, 1.0)
+
+    @property
+    def dimension(self) -> str:
+        if self.unit in _MONEY_UNITS:
+            return "金额" if self.unit != "元" or self.metric not in _PRICE else "价格"
+        if self.unit.endswith(("手", "股")):
+            return self.unit[-1]
+        if not self.unit and self.metric in _PRICE:
+            return "价格"
+        return self.unit or "裸数"
+
+
+def _mentions(line: str, patterns: re.Pattern | None, aliases: dict[str, str]) -> list[tuple[int, str]]:
+    found = [(m.start(), m[1]) for m in _CODE.finditer(line)]
+    if patterns:
+        found.extend((m.start(), aliases[m[0]]) for m in patterns.finditer(line))
+    return sorted(found)
+
+
+def _readings(text: str, aliases: dict[str, str], owner: str = "", tool: str = "") -> list[_Reading]:
+    """在段落和表格中解析读数，保留出现位置。明确的行内标识优先于段落标题。"""
+    values = []
+    patterns = re.compile("|".join(map(re.escape, sorted(aliases, key=len, reverse=True)))) if aliases else None
+    heading = heading_day = ""
+    columns: list[str] = []
+    position = 0
+    for line_no, raw in enumerate(text.splitlines(keepends=True)):
+        offset, position = position, position + len(raw)
+        line = raw.rstrip("\r\n")
+        symbols = _mentions(line, patterns, aliases)
+        dates = [(m.start(), _date_of(m)) for m in _DATE.finditer(line)]
+        if not dates:
+            dates = [(m.start(), _DAY_LABELS[m.lastindex - 1]) for m in _RELATIVE_DAY.finditer(line)]
+        numbers = list(_numbers(line))
+        table = line.strip().startswith("|")
+        if not table and line.strip():
+            columns = []
+        if not numbers:
+            if table and not re.fullmatch(r"[\s|:-]+", line):
+                columns = line.split("|")
+            elif not table and (symbols or dates or line.lstrip().startswith(("#", "【", "---"))):
+                heading = symbols[0][1] if len({s for _, s in symbols}) == 1 else ""
+                heading_day = dates[0][1] if len(dates) == 1 else ""
+            continue
+
+        previous_end = 0
+        subject = heading or owner
+        day = dates[0][1] if len(dates) == 1 else heading_day
+        last_metric = ""
+        grouped_direction = 0
+        grouped: list[str] = []
+        for m in numbers:
+            num, unit = m[1], m[2] or ""
+            amount = _norm(num)
+            if amount is None:
+                continue
+            prefix = line[previous_end:m.start()]
+            local = list(dict.fromkeys(sym for pos, sym in symbols if previous_end <= pos < m.start()))
+            if local:
+                grouped = local if len(local) > 1 and "分别" in prefix else []
+                subject = local[0] if len(local) == 1 else "?"
+                grouped_direction = 0
+            in_group = bool(grouped)
+            if grouped:
+                subject = grouped.pop(0)
+            for pos, value in dates:
+                if previous_end <= pos < m.start():
+                    day = value
+            column = line.count("|", 0, m.start()) if columns else 0
+            label = columns[column] if columns and column < len(columns) else ""
+            col_syms = []
+            if label:
+                col_syms = _mentions(label, patterns, aliases)
+                if len(col_syms) == 1:
+                    subject = col_syms[0][1]
+                if col_day := _DATE.search(label):
+                    day = _date_of(col_day)
+
+            metric = _metric(prefix) or _metric(label)
+            if not metric and (in_group or col_syms
+                               or re.fullmatch(r"[\s/×≈=至~～－–—()（）和、与-]+", prefix)):
+                metric = last_metric
+            if metric in {"同比", "环比"} and not local and last_metric in {"营收", "净利润", "毛利率"}:
+                metric = last_metric + metric
+            if unit.endswith("股") and "×" in prefix and last_metric == "浮动盈亏":
+                metric = "持仓"
+            if ("≈" in prefix or "=" in prefix) and last_metric == "持仓" and "×" in line[:m.start()]:
+                metric = "浮动盈亏"
+            if unit == "%" and metric in _PRICE:
+                metric = "涨跌" if num.startswith(("+", "-")) else ""
+            # 不把紧跟“涨到/跌至”的价格本身变成负数，也不让“涨跌幅”这个字段暗示方向。
+            clause = re.split(r"[，,。；;|｜]", prefix)[-1]
+            direction = 0
+            if metric not in _PRICE and not re.search(r"(?:涨|跌|降|升)(?:到|至)", clause):
+                words = clause.replace("涨跌", "").replace("盈亏", "")
+                down, up = bool(_DOWN.search(words)), bool(_UP.search(words))
+                direction = -1 if down and not up else 1 if up and not down else 0
+            if in_group:
+                direction = grouped_direction = direction or grouped_direction
+            explicit = -1 if num.startswith("-") else 1 if num.startswith("+") else 0
+            conflict = bool(explicit and direction and explicit != direction and amount)
+            if not explicit and direction < 0:
+                amount = -amount
+            values.append(_Reading(
+                num + unit, unit, amount, len(num.partition(".")[2]), subject, day,
+                metric, line_no, offset + m.start(), offset + m.end(), conflict,
+                (owner, tool) if tool else None,
+            ))
+            previous_end, last_metric = m.end(), metric
+    return values
+
+
+def _comparable(a: _Reading, b: _Reading) -> bool:
+    if a.dimension == b.dimension:
+        return True
+    if {a.unit, b.unit} == {"", "元"}:
+        return a.metric in _PRICE or b.metric in _PRICE or not (a.metric and b.metric)
+    if {a.unit, b.unit} == {"", "倍"}:
+        return a.metric == b.metric and a.metric in {"市盈率", "市净率", "量比"}
+    return False
+
+
+def _close(claim: _Reading, amount: float, *, approximate: bool = False) -> bool:
+    """金额、股数等先统一单位再按回答精度比较；方向不参与舍入。"""
+    if claim.value * amount < 0:
+        return False
+    value = amount / _SCALE.get(claim.unit, 1.0)
+    if approximate and abs(amount) >= 1000:
+        return abs(value - claim.value) <= abs(value) * .01
+    if claim.unit in _SCALE and abs(value - claim.value) > abs(value) * .015:
+        return False
+    return abs(round(value, claim.digits) - claim.value) < 1e-8
+
+
+def _derive(claim: _Reading, readings: list[_Reading]) -> list[_Reading]:
+    """只对有明确角色的同股、同一日读数做计算，不能拿任意两个数凑出命中。"""
+    if claim.metric not in {"浮动盈亏", "价差", "涨跌"}:
         return []
-    cleaned = _DATE_LIKE.sub(" ", _CODE_LIKE.sub(" ", text))
-    seen: list[str] = []
-    for m in _NUM_RE.finditer(cleaned):
-        num, unit = m.group(1), m.group(2) or ""
-        if "." not in num and not unit:  # 纯整数无单位 → 不是硬数字
-            continue
-        cand = num + unit
-        if cand not in seen:
-            seen.append(cand)
-    return seen
+    if claim.unit not in ("%", "元", "", "万元", "万", "亿", "亿元"):
+        return []
+
+    def unique(labels: set[str]) -> _Reading | None:
+        choices = {r.amount: r for r in readings if r.metric in labels and r.unit in ("", "元")}
+        return next(iter(choices.values())) if len(choices) == 1 else None
+
+    current = unique({"现价", "收盘"})
+    base = unique({"昨收"} if claim.metric == "涨跌" else {"成本"})
+    if not current or not base or base.value <= 0 or current.value <= 0:
+        return []
+    if current.day != base.day:
+        return []
+    delta = current.value - base.value
+    if claim.unit == "%":
+        possible = [delta / base.value * 100]
+        if claim.metric == "价差":
+            possible += [abs(delta) / current.value * 100, abs(delta) / base.value * 100]
+    else:
+        possible = [delta]
+        if claim.metric == "价差":
+            possible.append(abs(delta))
+    if any(_close(claim, value) for value in possible):
+        return [current, base]
+    if claim.metric == "浮动盈亏" and claim.unit in _MONEY_UNITS:
+        shares = {r.amount: r for r in readings if r.metric == "持仓" and r.unit.endswith("股")
+                  and r.day == current.day and r.amount > 0}
+        if len(shares) == 1:
+            count = next(iter(shares.values()))
+            if _close(claim, count.amount * delta, approximate=True):
+                return [current, base, count]
+    return []
 
 
-def _evidence_pool(evidence: str) -> tuple[set[float], list[float], list[tuple[str, float]]]:
-    """返回 (数值集合, 数值列表, [(原文 token, 数值)])。
-
-    第三项给「量级不一致」用：只报「差 100 倍」而不给出原文，用户没法自己判断谁对。
-    """
-    vals: list[float] = []
-    pairs: list[tuple[str, float]] = []
-    for token in extract_claims(evidence):
-        v = _norm(token)
-        if v is not None:
-            vals.append(v)
-            pairs.append((token, v))
-    # 证据池上限 150 → 400: system 上下文里还有持仓成本/画像, 池子太小会把真数挤出窗口
-    return set(vals), vals[:400], pairs[:400]
-
-
-def _diff_set(pool: list[float]) -> set[float]:
-    """两两价差（2 位小数）集合 —— 用来反查「金额 = 价差 × 股数」。
-
-    2026-10-22：模型写「-0.75 元/股 × 4600 股 ≈ -3,450 元」，4600 与 0.752 都在证据里，
-    但 0.752 本身是**算出来的**，不在池子里；于是乘积查不到就被判成编造。
-    """
-    out: set[float] = set()
-    for i, a in enumerate(pool):
-        for b in pool[i + 1:]:
-            out.add(round(abs(a - b), 2))
-    return out
-
-
-def _derived(pool: list[float]) -> set[float]:
-    """把"从两个读数算出来的百分比/差值"也当作合法出处，避免误报。
-
-    模型常写「现价距底仓 -10.13%」这种算出来的数；工具没直接给，但它不是编的。
-    """
-    out: set[float] = set()
-    for i, a in enumerate(pool):
-        for b in pool[i + 1:]:
-            if b:
-                out.add(round((a - b) / b * 100, 2))
-                out.add(round((b - a) / b * 100, 2))
-            if a:  # 换分母也算合法推算（涨跌幅按现价/按成本两种口径都常见）
-                out.add(round((a - b) / a * 100, 2))
-                out.add(round((b - a) / a * 100, 2))
-            if a:
-                out.add(round(b / a * 100, 2))
-            out.add(round(abs(a - b), 2))
-            # 金额 = 价差 × 股数（「浮亏 -3,450 元」就是这么算的），
-            # 只收量级合理的一对，避免小数相乘产生一堆垃圾候选
-            if abs(a) < 1e6 and abs(b) < 1e6:
-                out.add(round(a * b, 2))
-                out.add(round(abs(a * b), 2))
-    return out
-
-
-# ── 量级不一致（2026-10-31）────────────────────────────────────────────────
-# 线上实例：同一标的同一天，主力净流出被写成 -61.93 万（取数原文 -6193 万）——
-# 差 100 倍。原有的「查得到出处吗」比对抓不住这种错：两个数都不在池子里，
-# 它只会被归成「可能是推算值」，语气太软，用户看不出这是单位换算错了。
-# 这里单独识别「恰好差 100 / 10000 倍」：万↔百万元级、亿↔万元级，几乎只可能是换算错。
-_MAGNITUDE_FACTORS = (100.0, 10000.0)
-_MAGNITUDE_TOL = 0.015
-
-
-# 非货币单位：`12562 手`、`3 倍`、`88.0%` 折成"元"会造出假的 100/10000 倍关系
-# （例：6193 手 × ¥100 ≈ 6193 万元 → 与成交额同量级，被误判成单位写错）。
-_NON_CURRENCY_UNITS = ("%", "手", "倍", "万手", "亿手", "万股", "亿股")
-# 显式货币单位：只有它们才参与「量级不一致」判定。裸小数（现价 61.93 / 量比 1.42）
-# 不能折成 1.0 元去和「成交额 61.93万元」比 —— 那会把正确的价格判成差 10000 倍。
-_MONEY_UNITS = ("万亿元", "亿元", "万元", "亿", "万", "元")
-
-
-def _scale_of_token(token: str) -> float | None:
-    """token 的量纲系数，**只认显式货币单位**（万/万元/亿/亿元/元）。
-
-    裸小数（现价 61.93）与手/倍/% 一律返回 None —— 调用方必须跳过。
-    早先这里给裸数兜底 1.0，结果「成交额 61.93万元」会拿池子里的价格 `61.93` 比出 10000 倍。
-    """
-    unit = next((u for u in _UNITS if (token or "").endswith(u)), "")
-    if unit not in _MONEY_UNITS:
-        return None
-    return _SCALE.get(unit, 1.0)  # 「元」不在 _SCALE 里 → 1.0
-
-
-def scale_ratio(a: float, b: float) -> float:
-    """两个量纲系数之比，恒 ≥ 1（判断"差几倍"时不关心方向）。"""
-    if not a or not b:
-        return 0.0
-    r = a / b
-    return r if r >= 1 else 1 / r
-
-
-def _to_yuan(token: str, value: float) -> float | None:
-    """证据 token 折成元：带万/亿的按单位放大，裸数（含「元」）按元算；非货币单位返回 None。"""
-    scale = _scale_of_token(token)
-    return None if scale is None else value * scale
-
-
-def _magnitude_mismatch(claim_value: float, claim_scale: float,
-                        pool: list[tuple[str, float]]) -> tuple[str, float] | None:
-    """回答里的金额与取数原文是否恰好差 100 / 10000 倍（单位换算错）。
-
-    两边都先折成元再比：证据 `-6193万` = -6.193e7 元，回答 `-61.93万` = -6.193e5 元，
-    比值 100 —— 这就是线上那条「同一天同一标的差 100 倍」。
-    只认 100 / 10000：2 倍、3 倍这种普通算错仍走「未找到出处」，不冒充量级错误。
-    """
-    if not claim_scale or claim_value == 0:
-        return None
-    yen = claim_value * claim_scale
-    for token, x in pool:
-        x_yen = _to_yuan(token, x)
-        if x_yen is None:
-            continue  # 手/倍/% 不是金额，不参与量级比对
-        if not x_yen or abs(x_yen) < 1e4:  # 太小的读数多是价格/比例
-            continue
-        ratio = abs(yen / x_yen)
-        if ratio == 0:
-            continue
-        factor = ratio if ratio >= 1 else 1 / ratio
-        for target in _MAGNITUDE_FACTORS:
-            if abs(factor / target - 1.0) <= _MAGNITUDE_TOL:
-                return token, target
-    return None
-
-
-def _close(v: float, x: float, dp: int = 2) -> bool:
-    """读数与回答里的数是否"同一个数"。
-
-    按**回答里那个数字的小数位**做四舍五入比较，而不是拍一个百分比容差：
-    - 证据 -0.3066 / 回答 0.31  → round(0.3066, 2) == 0.31 ✓
-    - 证据 88.07  / 回答 87.5   → round(88.07, 1) == 88.1 ≠ 87.5 ✗（跨标的串位照样抓住）
-    - 金额类（|x| >= 1000）允许 1%，因为模型常写「≈ -3,450 元」
-    """
-    a, b = abs(v), abs(x)
-    if b >= 1000:
-        return abs(a - b) <= b * 0.01
-    return abs(round(b, dp) - a) <= (10 ** -dp) / 2 + 1e-9
-
-
-# ── 结构化未对账项（2026-11-03）──────────────────────────────────────────────
-# `unverified` 只是 token 字符串（evidence_row_audit 按字符串消费，不能换类型），
-# 前端要"逐数字标记"就需要值/类型/上下文三元组，因此另开 `unverified_items`。
-# 只读审核：这里不删改正文，只把"哪个数、什么量纲、原句在哪"交出去。
 _CONTEXT_WIDTH = 40      # 上下文总长上限（含省略号）
 _CONTEXT_PAD = 16        # 前后各取多少字
-_AMOUNT_UNITS = ("元", "万元", "亿元", "万亿元", "亿", "万")
+_AMOUNT_UNITS = _MONEY_UNITS
 _VOLUME_UNITS = ("手", "股", "倍")
 
 
@@ -214,7 +368,7 @@ def _kind_of(token: str) -> str:
     顺序要紧：`万元` 也 endswith `元`，`万手` 不能落进金额桶（折成元会造出假的 100 倍关系）。
     """
     t = token or ""
-    if t.endswith("%"):
+    if t.endswith(("%", "个百分点")):
         return "percent"
     if t.endswith(_VOLUME_UNITS):  # 万手/亿股/倍 先于金额判定
         return "other"
@@ -234,143 +388,143 @@ def _snippet(text: str, start: int, end: int) -> str:
     return ("…" if left > 0 else "") + body + ("…" if right < len(text) else "")
 
 
-def _claim_contexts(answer: str) -> dict[str, str]:
-    """token → 原句上下文。在**未清洗**的正文上扫，位置才不会漂。
+def _match(
+    claim: _Reading, readings: list[_Reading],
+) -> tuple[str, list[_Reading], dict | None]:
+    """只返回判定类别和本次用到的读数，不公开工具正文或异常消息。"""
+    if claim.conflict:
+        return "conflicting_direction", [], None
+    if not readings:
+        return "no_evidence", [], None
+    # 未标日期的单份即时报价允许「今日」，不借用带昨日标签的历史读数。
+    today_undated = claim.day == "今日" and not any(r.day for r in readings)
+    if claim.day and not today_undated:
+        dated = [r for r in readings if r.day and claim.day != "invalid" and
+                 (r.day == claim.day or (len(claim.day) == 5 and r.day.endswith(claim.day)))]
+        if not dated or len({r.day for r in dated}) > 1:
+            return "date_unverified", [], None
+        readings = dated
 
-    清洗（抹代码/日期）会改变偏移量，所以这里不复用 extract_claims 的结果，
-    直接按 token 相等对齐——token 本身就是从同样规则抽出来的。
+    candidates = [r for r in readings if r.metric == claim.metric] if claim.metric else readings
+    if not candidates and not any(r.metric for r in readings):
+        candidates = [r for r in readings if not r.metric]
+    if not claim.day and len({r.day for r in candidates if r.day}) > 1:
+        return "ambiguous_date", [], None
+    peers = [r for r in candidates if _comparable(claim, r)]
+    if not claim.metric and len({r.metric for r in peers if r.metric}) > 1:
+        return "ambiguous_metric", [], None
+    for r in peers:
+        if _close(claim, r.amount):
+            return "verified", [r], None
+    for r in peers:
+        if _close(claim, -r.amount) and r.amount * claim.value < 0:
+            return "direction_mismatch", [r], None
+    if not any(r.metric == claim.metric for r in peers):
+        derived = _derive(claim, readings)
+        if derived:
+            return "derived", derived, None
+    if claim.unit in _MONEY_UNITS and claim.amount:
+        for r in peers:
+            if r.unit not in _MONEY_UNITS or not r.amount:
+                continue
+            ratio = abs(claim.amount / r.amount)
+            if not ratio:
+                continue
+            factor = max(ratio, 1 / ratio)
+            for multiple in (100, 10000):
+                if abs(factor / multiple - 1) <= .015:
+                    return "magnitude", [r], {"claim": claim.token, "evidence": r.token, "factor": multiple}
+    if candidates and not peers:
+        return "unit_mismatch", [], None
+    if not candidates:
+        return "metric_unverified", [], None
+    return "value_unverified", peers if len(peers) == 1 else [], None
+
+
+def audit(
+    answer: str, evidence: str, question: str = "", *, evidence_by_symbol: dict[str, str] | None = None,
+    evidence_by_tool: dict[str, list[tuple[str, str]]] | None = None,
+) -> dict:
+    """核验每次出现的硬数字。空字典不回落到混合文本，空键仅承载市场级工具的输出。
+
+    保留原有 unverified、unverified_items 等字段。checks 按原文顺序给出行号、标的、
+    日期、指标、判定原因和参与对比的数字。工具输出、提示词和源异常均不进入明细。
     """
-    out: dict[str, str] = {}
-    if not answer:
-        return out
-    for m in _NUM_RE.finditer(answer):
-        num, unit = m.group(1), m.group(2) or ""
-        if "." not in num and not unit:  # 与 extract_claims 同口径
-            continue
-        token = num + unit
-        if token not in out:
-            out[token] = _snippet(answer, m.start(), m.end())
-    return out
-
-
-def audit(answer: str, evidence: str, question: str = "") -> dict:
-    """返回 {checked, unverified, unverified_items, magnitude, ratio, severe}。
-
-    `unverified`    : list[str]，未对上出处的 token（**老契约，消费方按字符串用**）
-    `unverified_items`: list[{value, kind, context}]，与 `unverified` 一一对应且同序，
-                        供前端逐数字标记（kind: price/percent/amount/other）
-    """
-    claims = extract_claims(answer or "")
-    if not claims:
-        return {"checked": 0, "unverified": [], "unverified_items": [],
-                "magnitude": [], "ratio": 0.0, "severe": False}
-    known, pool, pool_pairs = _evidence_pool(evidence or "")
-    pool_all = pool
-    q_vals = {v for v in (_norm(t) for t in extract_claims(question or "")) if v is not None}
-    derived = _derived(pool)
-    unverified: list[str] = []
-    magnitude: list[dict] = []
-    checked = 0
-    for token in claims:
-        v = _norm(token)
-        if v is None:
-            continue
-        checked += 1
-        # 先查「数字一模一样、单位差 100/10000 倍」：证据池把单位剥掉了，`6193元` 与 `6193万`
-        # 会撞成同一个数 → 被当成命中放行。这里按**各自单位**再折一次才认命中。
-        _unit0 = next((u for u in _UNITS if token.endswith(u)), "")
-        _scale0 = (_scale_of_token(token) or 0.0) if _unit0 in _MONEY_UNITS else 0.0
-        if _scale0 and v in known:
-            _unit_mismatch = None
-            _same_scale_hit = False
-            for _tok, _x in pool_pairs:
-                if abs(abs(_x) - abs(v)) > abs(v) * 0.005 or _x == 0:
-                    continue
-                _s2 = _scale_of_token(_tok)
-                if _s2 is None:
-                    # 同数字但单位不是钱（`6193 手` vs 回答 `6193 万元`）：不能据此判错，跳过
-                    continue
-                if abs(scale_ratio(_scale0, _s2) - 1.0) <= _MAGNITUDE_TOL:
-                    # 存在同量纲出处 ⇒ 这就是有据，不是单位错（证据池里可能还有个同数字的其它单位）
-                    _same_scale_hit = True
-                    break
-                if _unit_mismatch is None:
-                    for _target in _MAGNITUDE_FACTORS:
-                        if abs(scale_ratio(_scale0, _s2) / _target - 1.0) <= _MAGNITUDE_TOL:
-                            _unit_mismatch = (_tok, _target)
-                            break
-            if _same_scale_hit:
-                _unit_mismatch = None
-            if _unit_mismatch:
-                magnitude.append({"claim": token, "evidence": _unit_mismatch[0],
-                                  "factor": _unit_mismatch[1]})
-                unverified.append(token)
+    answer, question = _clean(answer), _clean(question)
+    scoped = evidence_by_symbol is not None or evidence_by_tool is not None
+    if evidence_by_tool is None:
+        grouped = evidence_by_symbol if evidence_by_symbol is not None else {"": evidence}
+        evidence_by_tool = {k: [("", v)] for k, v in grouped.items()}
+    # 每个工具分开解析，避免上一份工具的日期标题或表头污染下一份结果。
+    records = [(_canonical(k), tool, _clean(v)) for k, entries in evidence_by_tool.items()
+               for tool, v in entries or [("", "")]]
+    sources = [(owner, value) for owner, _, value in records]
+    aliases = _aliases([("", answer)])
+    aliases.update(_aliases(sources))  # 原始数据中的别名优先，不能由模型改写
+    claims = _readings(answer, aliases)
+    readings: dict[str, list[_Reading]] = defaultdict(list)
+    for owner, tool, text in records:
+        for r in _readings(text, aliases, owner, tool):
+            if r.conflict and r.metric != "主力净额":
                 continue
-        if v in known or v in q_vals:
-            continue
-        if abs(v) in {abs(x) for x in known}:  # 方向符号写法差异
-            continue
-        dot = token.find(".")
-        dp = 0
-        if dot >= 0:
-            tail = re.match(r"\.(\d+)", token[dot:])
-            dp = len(tail.group(1)) if tail else 0
-        if any(_close(v, d, dp) for d in derived):
-            continue
-        # 金额 = 价差 × 股数（-3,450 元 = 0.752 × 4600）
-        if token.endswith(("元", "万元", "亿元")):
-            _hit = False
-            # 股数/手数不在 extract_claims 的硬数字口径里（纯整数无单位不抓），单独抽出来当乘数
-            _shares = [float(m.group(1)) for m in
-                       re.finditer(r"(?<![\d.])(\d{3,9})\s*(?:股|手)", evidence or "")]
-            for c in _shares + [x for x in pool if abs(x) >= 100]:
-                    _t = abs(v) / abs(c)
-                    if any(abs(round(_t, 2) - d) <= 0.011 for d in _diff_set(pool)):
-                        _hit = True
-                        break
-            if _hit:
-                continue
-        # 四舍五入/精度差异（-0.3066% 写成 0.31%）
-        if any(_close(v, x, dp) for x in known):
-            continue
-        # 带万/亿的量：允许四舍五入折算（115,000 手写成 11.5 万手不是编造），容差 1.5%
-        unit = next((u for u in _UNITS if token.endswith(u)), "")
-        scale = _SCALE.get(unit)
-        if scale and any(abs(v * scale - x) <= abs(x) * 0.015 for x in pool_all if x):
-            continue
-        # 单位量级（差 100/10000 倍）比"查不到出处"更严重：这是把万当成了百万元。
-        unit_for_mag = next((u for u in _UNITS if token.endswith(u)), "")
-        # 量级比对只认货币单位：`万手/亿手/万股`、`手`、`倍`、`%` 一律返回 None（不当 1.0/1e4 用）。
-        # 「元」也算货币（把 6193万 写成 6193元 = 差 10000 倍）。
-        scale_for_mag = (_scale_of_token(token) or 0.0) if unit_for_mag in _MONEY_UNITS else 0.0
-        if scale_for_mag:
-            hit = _magnitude_mismatch(v, scale_for_mag, pool_pairs)
-            if hit is not None:
-                evidence_token, factor = hit
-                magnitude.append({
-                    "claim": token,
-                    "evidence": evidence_token,
-                    "factor": round(abs(factor), 4),
-                })
-                unverified.append(token)
-                continue
-        unverified.append(token)
-    ratio = len(unverified) / checked if checked else 0.0
-    # 结构化明细与 unverified 同序：一条 token 一条 item，已对上的数字不在其中。
-    contexts = _claim_contexts(answer or "")
-    unverified_items = [
-        {"value": token, "kind": _kind_of(token), "context": contexts.get(token, "")}
-        for token in unverified
-    ]
+            if r.symbol != "?" and not (owner and r.symbol != owner):
+                readings[r.symbol].append(r)
+
+    subjects = {key for key, _ in sources if key} | {s for s in readings if s}
+    mentioned = {c.symbol for c in claims if c.symbol and c.symbol != "?"}
+    question_symbols = {m[1] for m in _CODE.finditer(question)}
+    question_symbols.update(aliases.get(m[0], m[0]) for m in _PLACEHOLDER.finditer(question))
+    owners = subjects | mentioned | question_symbols
+    # 单标的原文可能只写中文名，工具只有代码。无名行可按唯一工具归属，
+    # 具名行仍需明确匹配；多标的回答不得沿用该捷径。
+    explicit = any(s.isdigit() or _PLACEHOLDER.fullmatch(s) for s in mentioned)
+    unscoped = (subjects if len(subjects) == 1 and len(mentioned) <= 1 and not explicit
+                and not question_symbols else owners)
+    default = "?" if len(unscoped) > 1 else next(iter(unscoped), "")
+    # 市场工具也可能返回具名的个股行。这些行已归入自己的标的，只有未具名的市场
+    # 汇总指标可以独立核验。不能用市场输出里没有代码的价格去补多股、漏股的行情。
+    aggregate_metrics = ({r.metric for r in readings.get("", [])} & _MARKET_METRICS
+                         if scoped else set())
+    # 用户给出的成本、持仓只适用于本人输入。问题里猜测的行情不能当作本轮取数证据。
+    supplied = [r for r in _readings(question, aliases) if r.metric in {"成本", "持仓"}]
+    checks, bad, items, magnitude = [], [], [], []
+    for c in claims:
+        subject = c.symbol or ("" if c.metric in aggregate_metrics else default)
+        if subject == "?":
+            reason, basis, mag = "ambiguous_symbol", [], None
+        else:
+            options = readings.get(subject, [])
+            if not subjects and not scoped and len(owners) <= 1:
+                options = readings.get("", [])
+            reason, basis, mag = _match(c, options)
+            if reason in {"no_evidence", "metric_unverified"} and c.metric in {"成本", "持仓"}:
+                inputs = [r for r in supplied if (r.symbol or default) == subject]
+                origin, values, _ = _match(c, inputs)
+                if origin == "verified":
+                    reason, basis = "user_input", values
+
+        ok = reason in {"verified", "derived", "user_input"}
+        checks.append({
+            "line": c.line, "value": c.token, "symbol": subject if subject != "?" else "",
+            "date": c.day or (basis[0].day if basis else ""), "metric": c.metric,
+            "status": "verified" if ok else "unverified", "reason": reason,
+            "evidence": [r.token for r in basis],
+        })
+        if origins := list(dict.fromkeys(r.origin for r in basis if r.origin)):
+            checks[-1]["sources"] = [{"symbol": s, "tool": t} for s, t in origins]
+        if not ok:
+            bad.append(c.token)
+            items.append({"value": c.token, "kind": _kind_of(c.token),
+                          "context": _snippet(answer, c.start, c.end)})
+            if mag:
+                magnitude.append(mag)
+    checked = len(checks)
+    ratio = len(bad) / checked if checked else 0.0
+    severe = bool(magnitude) or len(bad) >= 3 or (checked >= 6 and ratio >= 0.34)
     return {
-        "checked": checked,
-        "unverified": unverified,
-        "unverified_items": unverified_items,
-        "magnitude": magnitude,
-        "ratio": round(ratio, 3),
-        # 小样本别急着下"未通过"结论：2 个数里错 1 个只是可疑，5 个数里错 3 个才是严重
-        # 量级错误一条就够严重 —— 它几乎不可能是"推算值"，只可能是换算/串位。
-        "severe": bool(magnitude) or len(unverified) >= 3 or (checked >= 6 and ratio >= 0.34),
+        "checked": checked, "unverified": bad, "unverified_items": items, "checks": checks,
+        "magnitude": magnitude, "ratio": round(ratio, 3),
+        "severe": severe or any(c["reason"] in {"direction_mismatch", "conflicting_direction"} for c in checks),
     }
 
 
