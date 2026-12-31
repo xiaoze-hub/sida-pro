@@ -98,7 +98,8 @@ def db(tmp_path, monkeypatch):
     # 起测断言: 库文件必须落在本用例的临时目录, 且此刻还不存在(绝不连既有库)
     assert str(tmp_path) in url and not os.path.exists(db_path)
     eng = create_engine(url, future=True)
-    assert str(eng.url).startswith("sqlite:///") and str(tmp_path) in str(eng.url)
+    # URL 的展示字符串可能编码盘符、反斜杠和中文，校验实际数据库路径。
+    assert eng.url.drivername == "sqlite" and eng.url.database == str(db_path)
 
     Base.metadata.create_all(
         eng,
@@ -661,7 +662,7 @@ def test_m247_and_m248_bodies_untouched_and_m249_adds_the_user_scope(tmp_path, m
     path = tmp_path / "mig.db"
     assert not os.path.exists(path)
     eng = create_engine(f"sqlite:///{path}", future=True)
-    assert str(tmp_path) in str(eng.url)
+    assert eng.url.drivername == "sqlite" and eng.url.database == str(path)
 
     with eng.begin() as conn:
         mig._m247_premarket_factor_evidence(conn)
@@ -681,7 +682,7 @@ def test_m247_and_m248_bodies_untouched_and_m249_adds_the_user_scope(tmp_path, m
 
     versions = [m.version for m in mig.MIGRATIONS]
     assert versions == sorted(versions) and len(versions) == len(set(versions))
-    assert versions[-1] == 281, (
+    assert versions[-1] == 282, (
         "新增列/索引必须排在新版本号上; 历史版本(246/247/248/249)号段不得跳号或复用"
     )
 

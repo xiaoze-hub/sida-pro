@@ -40,7 +40,7 @@ PAUSED = "paused"
 
 #: 终态（含历史词汇 ok/degraded/error —— 不改存量数据，两种都认）
 TERMINAL_STATES: frozenset[str] = frozenset(
-    {"ok", "degraded", "error", "succeeded", "failed", "cancelled"}
+    {"ok", "partial", "degraded", "error", "succeeded", "failed", "cancelled"}
 )
 
 #: 活跃态（需要心跳、可能被接管）
@@ -49,7 +49,7 @@ ACTIVE_STATES: frozenset[str] = frozenset({QUEUED, RUNNING, PAUSED})
 #: 合法迁移；不在表里的一律拒绝（防止 ok→running 这种把结果改回去的操作）
 TRANSITIONS: dict[str, frozenset[str]] = {
     QUEUED: frozenset({RUNNING, "failed", "cancelled"}),
-    RUNNING: frozenset({PAUSED, "ok", "degraded", "error", "succeeded", "failed", "cancelled"}),
+    RUNNING: frozenset({PAUSED, "ok", "partial", "degraded", "error", "succeeded", "failed", "cancelled"}),
     PAUSED: frozenset({RUNNING, "failed", "cancelled"}),
 }
 
@@ -91,6 +91,39 @@ def takeover_error(now: datetime | None = None) -> str:
     )
 
 
+def parallel_terminal_status(ok: int, total: int) -> str:
+    if not ok:
+        return "failed"
+    return "ok" if ok == total else "partial"
+
+
+def _reap_parallel_children(db, parent, now: datetime | None) -> list[str]:
+    """父任务已由本事务接管。保留已完成项，立即释放尚未取得首个心跳的排队项。"""
+    from src.db.models import CopilotRun
+
+    ids = (parent.parallel_state or {}).get("ids") or []
+    children = db.query(CopilotRun).filter(
+        CopilotRun.parent_run_id == parent.run_id, CopilotRun.user_id == parent.user_id,
+        CopilotRun.run_id.in_(ids),
+    )
+    pending = children.filter(CopilotRun.status.in_(tuple(ACTIVE_STATES)))
+    interrupted = [child.run_id for child in pending.with_for_update().all()]
+    if interrupted:
+        pending.update({
+            CopilotRun.status: "failed", CopilotRun.error: takeover_error(now),
+            CopilotRun.finished_at: now or db_now_naive(),
+        }, synchronize_session=False)
+    status = parallel_terminal_status(children.filter(CopilotRun.status == "ok").count(), len(ids))
+    if status != "failed":
+        db.query(CopilotRun).filter(
+            CopilotRun.run_id == parent.run_id, CopilotRun.user_id == parent.user_id,
+            CopilotRun.parallel_revision == parent.parallel_revision, CopilotRun.status == "failed",
+        ).update({
+            CopilotRun.status: status, CopilotRun.error: None if status == "ok" else takeover_error(now),
+        }, synchronize_session=False)
+    return interrupted
+
+
 def reap_stale_runs(
     db,
     *,
@@ -99,7 +132,7 @@ def reap_stale_runs(
     queued_stale_after_s: int = QUEUED_STALE_AFTER_S,
     dry_run: bool = False,
 ) -> list[str]:
-    """把心跳超时的活跃 run 标成 failed，返回被接管的 run_id 列表。
+    """接管心跳超时的活跃 run，返回接管列表。并行父任务按已完成子项结算。
 
     **为什么按心跳而不是按进程**：多 worker 部署时，"这个进程还活着"不代表
     "它负责的那个 run 还在跑"。心跳是 run 级的事实。
@@ -151,6 +184,8 @@ def reap_stale_runs(
         )
         if count:
             reaped.append(row.run_id)
+            if getattr(row, "parallel_revision", None) and row.recipe == "parallel" and row.user_id:
+                reaped.extend(_reap_parallel_children(db, row, now))
 
     if reaped and not dry_run:
         try:

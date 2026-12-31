@@ -194,9 +194,17 @@ def active_run_count(db, user_id) -> int:
     uid = str(user_id or "")
     if not uid:
         return 0
+    # 并行诊断在一个父任务内串行执行。仅同一用户、仍活跃的并行父任务已计入占用。
+    from sqlalchemy.orm import aliased
+
+    parent = aliased(CopilotRun)
+    counted_parent = db.query(parent.id).filter(
+        parent.run_id == CopilotRun.parent_run_id, parent.user_id == uid,
+        parent.recipe == "parallel", parent.status.in_(ACTIVE_RUN_STATUSES),
+    ).exists()
     return int(
         db.query(func.count(CopilotRun.id))
-        .filter(CopilotRun.user_id == uid, CopilotRun.status.in_(ACTIVE_RUN_STATUSES))
+        .filter(CopilotRun.user_id == uid, CopilotRun.status.in_(ACTIVE_RUN_STATUSES), ~counted_parent)
         .scalar()
         or 0
     )

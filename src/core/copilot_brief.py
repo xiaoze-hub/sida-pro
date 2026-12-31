@@ -691,10 +691,22 @@ def _build_narrative(chips: dict, micro: dict, res: dict) -> str:
 
 def build_copilot_brief(symbol: str, market: str = "CN", perms: list[str] | None = None, now: datetime | None = None, fact_pack: dict | None = None) -> dict:
     """并发汇聚 7 块证据并产出确定性参谋 Brief。若传入 fact_pack 且命中快照，则直接复用行情 quote。"""
-    from src.core.fact_pack import apply_fact_pack_to_quotes
+    from src.core.fact_pack import apply_fact_pack_to_quotes, current_pack
 
-    quote_res = _fetch_quote_evidence(symbol, market)
-    quote_res = apply_fact_pack_to_quotes(fact_pack, symbol, quote_res) or quote_res
+    pack = fact_pack if fact_pack is not None else current_pack()
+    if pack is None:
+        quote_res = _fetch_quote_evidence(symbol, market)
+    else:
+        # 本轮已冻结。快照缺项时不能用更晚的实时行情补空。
+        quote_res = None
+        if pack.get("market", "CN") == market and symbol not in (pack.get("missing") or []):
+            quote_res = apply_fact_pack_to_quotes(pack, symbol, None)
+        if not quote_res:
+            quote_res = {
+                "available": False, "close": None, "change_pct": None,
+                "prev_close": None, "open": None, "high": None, "low": None,
+                "source": None, "as_of": None, "degraded_reason": "共享事实包没有该标的行情",
+            }
 
     evidence_getters = {
         "chips": lambda: _fetch_chips_evidence(symbol, market),

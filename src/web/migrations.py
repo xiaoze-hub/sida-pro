@@ -8830,6 +8830,14 @@ CREATE TABLE IF NOT EXISTS national_team_holder_registry (
     )
 
 
+def _m282_parallel_state(conn: Connection) -> None:
+    """保留原任务为只读记录，只有新任务可按版本重试。"""
+    for name, kind in (("parallel_state", "JSON"), ("parallel_revision", "INTEGER")):
+        _add_column_if_missing(
+            conn, "copilot_runs", name, f"ALTER TABLE copilot_runs ADD COLUMN {name} {kind}",
+        )
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(101, "agent_config_kind_and_visibility", _m101_agent_config_kind),
     Migration(102, "backfill_agent_kind_data", _m102_backfill_agent_kind),
@@ -9127,6 +9135,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(279, "plan_catalog", _m279_plan_catalog),
     Migration(280, "intent_value_assignment", _m280_intent_value_assignment),
     Migration(281, "commercial_metrics_daily", _m281_commercial_metrics_daily),
+    Migration(282, "parallel_state", _m282_parallel_state),
 )
 
 

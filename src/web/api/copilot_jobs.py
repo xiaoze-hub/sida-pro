@@ -316,10 +316,15 @@ async def run_copilot_question(
         else:
             cid = conversation_id
 
+        delegated = fact_pack is not None
         if run_id:
             from src.web.api.copilot_message_link import bind_run_conversation
             if not bind_run_conversation(db, run_id, user.id, cid):
                 raise RuntimeError("运行记录与会话归属无法核验")
+            from src.db.models import CopilotRun
+            delegated = delegated or bool(db.query(CopilotRun.parent_run_id).filter(
+                CopilotRun.run_id == run_id, CopilotRun.user_id == user_id,
+            ).scalar())
 
         body_kwargs: dict[str, Any] = {"content": question}
         if recipe_id is not None:
@@ -334,18 +339,25 @@ async def run_copilot_question(
         token = EXTERNAL_RUN_ID.set(run_id) if run_id else None
         # 委派场景：父 run 冻结的那份快照要真的进到提示词里，否则包造出来等于没造
         # （2026-11-03 复核：delegate 里 `if "fact_pack" in sig.parameters` 曾因这里不接收而静默丢弃）
-        _pack_token = None
-        if fact_pack:
-            from src.core.fact_pack import CURRENT_PACK
+        from src.core.fact_pack import CURRENT_PACK, freeze_pack
 
-            _pack_token = CURRENT_PACK.set(fact_pack)
+        _pack_token = CURRENT_PACK.set(freeze_pack(fact_pack))
         try:
-            await chat_api.send_message(conversation_id=cid, body=body, user=user)
-        finally:
-            if _pack_token is not None:
-                from src.core.fact_pack import CURRENT_PACK
+            reply = await chat_api.send_message(conversation_id=cid, body=body, user=user)
+            if delegated:
+                from src.core.symbol_guard import zero_tool_refusal
 
-                CURRENT_PACK.reset(_pack_token)
+                content = str(reply.get("content") or "").strip() if isinstance(reply, dict) else ""
+                if not content or content == zero_tool_refusal():
+                    raise RuntimeError("本项没有取得有效证据")
+                if "evidence" in reply:
+                    statuses = {r.get("status") for r in (reply["evidence"] or []) if isinstance(r, dict)}
+                    if "ok" not in statuses:
+                        raise RuntimeError("本项没有取得有效证据")
+                    if statuses - {"ok", "skipped", "budget_exhausted"}:
+                        raise RuntimeError("本项部分证据未取得")
+        finally:
+            CURRENT_PACK.reset(_pack_token)
             if token is not None:
                 EXTERNAL_RUN_ID.reset(token)
         return cid
@@ -417,6 +429,11 @@ def _mark(run_id: str, *, status: str, error: str | None = None,
         if not changed:
             logger.info("[copilot_jobs] 状态已变化，跳过迟到更新: %s", run_id)
             return False
+        if status == "cancelled" and row.recipe == "parallel" and row.user_id:
+            db.query(CopilotRun).filter(
+                CopilotRun.user_id == row.user_id, CopilotRun.parent_run_id == run_id,
+                CopilotRun.status.in_(("queued", "running")),
+            ).update(values, synchronize_session=False)
         db.commit()
         return True
     finally:
@@ -768,7 +785,7 @@ async def cancel_run(run_id: str, user=Depends(get_current_user)):
         )
         if row is None or not run_cancel_scope_ok(row, user):
             raise HTTPException(404, "run 不存在")
-        if row.status in ("ok", "degraded", "succeeded"):
+        if row.status in ("ok", "partial", "degraded", "succeeded"):
             raise HTTPException(409, "该 run 已完成，无法取消")
         # 已经失败/已取消的 run：状态机不会再写，回包必须照实说，不能谎报取消成功。
         if row.status in ("failed", "error", "cancelled"):

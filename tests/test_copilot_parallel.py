@@ -6,8 +6,7 @@
   3. 汇总只报事实：ok/failed/pending 计数 + 缺口文案，不"替子任务重跑"；
   4. 别人的 run 一律 404（不泄露存在性）。
 
-注意：**不断言后台执行完成**（那要等真 LLM）。执行体由 `delegate_many` 注入，
-本文件只验接口契约与汇总口径。
+行情和子任务执行体使用离线替身，测试接口契约与汇总口径。
 """
 
 from __future__ import annotations
@@ -42,29 +41,13 @@ def env(monkeypatch):
     Base.metadata.create_all(eng)
     Session = sessionmaker(bind=eng, autoflush=False)
 
-    # 后台执行体整个换掉：本文件只验契约，不跑 LLM
-    def _fake_delegate_many(db, *, parent_run_id, user_id, tasks, executor=None, budget=None):
-        kids = []
-        for recipe_id, question in tasks:
-            kid_id = f"{parent_run_id[:8]}-{len(kids)}"
-            db.add(
-                CopilotRun(
-                    run_id=kid_id,
-                    parent_run_id=parent_run_id,
-                    user_id=user_id,
-                    recipe=None,
-                    question=question,
-                    status="ok",
-                    tool_calls=2,
-                    elapsed_ms=1200,
-                    created_at=datetime.utcnow(),
-                )
-            )
-            kids.append({"run_id": kid_id, "status": "ok"})
-        db.commit()
-        return {"children": kids}
-
-    monkeypatch.setattr("src.core.delegate.delegate_many", _fake_delegate_many)
+    # 保留持久化和派发逻辑，仅替换行情与子任务执行体。
+    monkeypatch.setattr(copilot_workbench, "_child_executor", lambda uid: lambda **kw: {"tool_calls": 2})
+    monkeypatch.setattr("src.harness.pipeline._names_to_codes", lambda text: [])
+    monkeypatch.setattr("src.core.fact_pack.build_copilot_brief", lambda **kw: {
+        "quote": {"available": True, "close": 18.5, "source": "offline"},
+        "as_of": "2026-11-03T14:59:55+08:00",
+    })
     # 接口内部用的是 SessionLocal(与 copilot_jobs 同款, 为后台线程开独立会话),
     # 不 patch 就会写到真实库 —— 单测必须把它指到本用例的内存库。
     monkeypatch.setattr("src.db.session.SessionLocal", Session)
@@ -129,7 +112,7 @@ def test_汇总只报事实与缺口(env):
                       question="筹码如何", status="ok", tool_calls=3, elapsed_ms=900,
                       created_at=datetime.utcnow()))
     db.add(CopilotRun(run_id="c2", parent_run_id="p1", user_id="u1", recipe="risk_judge",
-                      question="风险大吗", status="failed", error="上游超时",
+                      question="风险大吗", status="failed", error="上游超时", tool_calls=2,
                       created_at=datetime.utcnow()))
     db.commit()
     db.close()
@@ -141,7 +124,7 @@ def test_汇总只报事实与缺口(env):
     assert s["count"] == 2
     assert s["ok"] == 1
     assert s["failed"] == 1
-    assert s["tool_calls"] == 3  # 只累计成功的子 run
+    assert s["tool_calls"] == 5  # 失败的调用也产生实际消耗
     assert any("risk_judge" in g and "上游超时" in g for g in s["gaps"])
 
 

@@ -15,7 +15,7 @@ from sqlalchemy import (
     text,
     false,
 )
-from sqlalchemy.orm import relationship
+from sqlalchemy.orm import deferred, relationship
 from sqlalchemy.sql import func
 
 from src.db.session import Base
@@ -2555,6 +2555,9 @@ class CopilotRun(Base):
     dispatch_reason = Column(String(32), nullable=True)
     artifact_ref = Column(String(96), nullable=True)
     fact_pack_id = Column(String(64), nullable=True)
+    # 仅并行诊断父任务使用。普通轨迹列表不读取、序列化冻结数据。
+    parallel_state = deferred(Column(JSON, nullable=True))
+    parallel_revision = Column(Integer, nullable=True)
     created_at = Column(DateTime, nullable=False, default=db_now_naive)
     finished_at = Column(DateTime, nullable=True)
 

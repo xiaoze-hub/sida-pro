@@ -50,3 +50,29 @@ def test_apply_fact_pack_to_quotes():
     # 不在 pack 里的标的原样返回
     res2 = apply_fact_pack_to_quotes(pack, "000002", q)
     assert res2["close"] == 10.0
+
+
+def test_brief_uses_frozen_quote_exclusively(monkeypatch):
+    from src.core import copilot_brief, fact_pack
+
+    for module in ("chips", "resonance", "micro", "wyckoff", "auction", "demon", "theme", "price_dist"):
+        monkeypatch.setattr(copilot_brief, f"_fetch_{module}_evidence", lambda *a: {"available": False})
+    monkeypatch.setattr(copilot_brief, "phase_meta", lambda: {})
+    pack = {
+        "pack_id": "frozen", "market": "CN", "missing": ["600519"],
+        "symbols": {"000001": {"price": 18.88, "pct": 0.0, "as_of": "2026-12-31T10:00:00+08:00"}},
+    }
+    with patch.object(copilot_brief, "_fetch_quote_evidence", return_value={"close": 99.99}) as live:
+        quote = build_copilot_brief("000001", fact_pack=pack)["quote"]
+        assert quote["available"] and quote["close"] == 18.88 and quote["change_pct"] == 0
+        token = fact_pack.CURRENT_PACK.set(fact_pack.freeze_pack(pack))
+        try:
+            assert build_copilot_brief("000001")["quote"] == quote
+            for code, market in (("600519", "CN"), ("600111", "CN"), ("000001", "HK")):
+                missing = build_copilot_brief(code, market=market)["quote"]
+                assert not missing["available"] and missing["close"] is None
+            live.assert_not_called()
+        finally:
+            fact_pack.CURRENT_PACK.reset(token)
+        assert build_copilot_brief("000001")["quote"]["close"] == 99.99
+        live.assert_called_once_with("000001", "CN")

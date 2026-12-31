@@ -20,10 +20,9 @@ import logging
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
-from src.web.api._scope import allow_cross_user
 from src.web.api.auth import get_current_user
 from src.web.api.copilot_jobs import run_user_scope_ok
 from src.web.database import get_db
@@ -186,42 +185,92 @@ class ParallelItem(BaseModel):
 
 class ParallelBody(BaseModel):
     items: list[ParallelItem]
-    budget: int | None = None
+    budget: int | None = Field(default=None, ge=1)
+    request_id: str | None = None
 
 
-# 单次最多 4 个子任务：串行执行（delegate_many 是串行，避免上游 429），
-# 再多就是让用户干等 —— 上限卡在这里比事后解释便宜。
+class ParallelRetryBody(BaseModel):
+    revision: int
+
+
 MAX_PARALLEL_ITEMS = 4
+_PARENT_ERRORS = {
+    "partial": "部分子任务未完成",
+    "failed": "本轮诊断未能完成",
+    "cancelled": "任务已取消",
+}
 
 
 def _child_executor(user_id: str):
-    """把异步执行体包成 delegate() 要的同步 executor（在独立线程里跑）。"""
-
-    @allow_cross_user  # 后台执行体按 run_id 读轨迹, 没有请求上下文; run 归属在提交/查询时已校验
-    def _run(*, run_id: str, recipe_id: str, question: str, budget: int | None) -> dict:
+    """工作台和真实聊天入口之间的适配器，快照不得在此丢失。"""
+    def _run(*, run_id: str, recipe_id: str, question: str, budget: int | None,
+             fact_pack: dict | None = None) -> dict:
         import asyncio
         import time
 
         from src.db.models import CopilotRun
         from src.db.session import SessionLocal
         from src.web.api import copilot_jobs
+        from src.harness.context import CHILD_TOOL_LIMIT
 
-        t0 = time.time()
-        asyncio.run(
-            copilot_jobs.run_copilot_question(
-                user_id=user_id, conversation_id=None, question=question, run_id=run_id
-            )
-        )
-        elapsed = int((time.time() - t0) * 1000)
-        # tool_calls 以轨迹行里的实际计数为准（不猜）
-        db = SessionLocal()
+        started = time.monotonic()
+        token = CHILD_TOOL_LIMIT.set(budget)
         try:
-            row = db.query(CopilotRun).filter(CopilotRun.run_id == run_id).first()
-            return {"tool_calls": int(getattr(row, "tool_calls", 0) or 0), "elapsed_ms": elapsed}
+            cid = asyncio.run(asyncio.wait_for(
+                copilot_jobs.run_copilot_question(
+                    user_id=user_id, conversation_id=None, question=question, run_id=run_id,
+                    fact_pack=fact_pack,
+                ),
+                timeout=copilot_jobs.RUN_TIMEOUT_S,
+            ))
         finally:
-            db.close()
+            CHILD_TOOL_LIMIT.reset(token)
+        with SessionLocal() as db:
+            row = db.query(CopilotRun).filter(
+                CopilotRun.run_id == run_id, CopilotRun.user_id == user_id,
+            ).one_or_none()
+            if not row or not cid or row.status not in ("ok", "running", "succeeded"):
+                return {"error": "子任务未能完成"}
+            return {"tool_calls": int(row.tool_calls or 0),
+                    "elapsed_ms": int((time.monotonic() - started) * 1000)}
 
     return _run
+
+
+def _parent_query(db: Session, uid: str, run_id: str):
+    from sqlalchemy.orm import undefer
+    from src.db.models import CopilotRun
+
+    return db.query(CopilotRun).options(undefer(CopilotRun.parallel_state)).filter(
+        CopilotRun.run_id == run_id, CopilotRun.user_id == uid,
+        CopilotRun.recipe == "parallel", CopilotRun.parent_run_id.is_(None),
+    )
+
+
+def _lock_submission(db: Session, uid: str) -> None:
+    """串行化同一用户的配额检查与登记，跨 worker 不能靠内存锁。"""
+    from src.db.models import CopilotRun, User
+
+    if db.get_bind().dialect.name == "sqlite":
+        # SQLite 忽略 FOR UPDATE。用不命中任何行的写语句取得写锁。
+        db.query(CopilotRun).filter(
+            CopilotRun.user_id == uid, CopilotRun.run_id.is_(None),
+        ).update({CopilotRun.status: CopilotRun.status}, synchronize_session=False)
+    else:
+        db.query(User.id).filter(User.id == uid).with_for_update().one()
+
+
+def _receipt(row: Any, *, body: ParallelBody | None = None, items: list[str] | None = None) -> dict:
+    state = row.parallel_state or {}
+    if body and (state.get("items") != items or state.get("budget") != body.budget):
+        raise HTTPException(409, "本次提交标识已经用于其他问题")
+    return {"run_id": row.run_id, "status": row.status, "count": len(state.get("items", []))}
+
+
+def _register(db: Session, uid: str, parent_id: str, question: str) -> str:
+    from src.core.delegate import queue_child
+
+    return queue_child(db, parent_run_id=parent_id, user_id=uid, recipe_id=None, question=question)
 
 
 @router.post("/parallel")
@@ -229,135 +278,235 @@ async def submit_parallel(
     body: ParallelBody,
     user: Any = Depends(get_current_user),
 ) -> dict:
-    """提交并行诊断：立即返回 parent run_id，子 run 在后台串行执行。"""
-    import asyncio
+    """同一用户、同一提交标识只创建一次父任务和子任务，独立提交用新标识。"""
     import uuid
 
+    from sqlalchemy.exc import IntegrityError
     from src.core import copilot_quota as quota
-    from src.core.delegate import delegate_many
     from src.db.models import CopilotRun
     from src.db.session import SessionLocal
 
-    items = [i.question.strip() for i in (body.items or []) if i.question and i.question.strip()]
+    items = [i.question.strip() for i in body.items if i.question.strip()]
     if not items:
-        raise HTTPException(status_code=400, detail="至少要一个子问题")
+        raise HTTPException(400, "至少要一个子问题")
     if len(items) > MAX_PARALLEL_ITEMS:
-        raise HTTPException(
-            status_code=400,
-            detail=f"最多 {MAX_PARALLEL_ITEMS} 个子问题（当前 {len(items)} 个）",
-        )
-
-    uid = getattr(user, "id", None)
-    if uid is None:
-        raise HTTPException(status_code=401, detail="未登录")
-
-    parent_id = str(uuid.uuid4())
-    db = SessionLocal()
-    try:
-        quota.enforce_run_concurrency(db, user)  # 复用既有并发上限，超限 429
-        db.add(
-            CopilotRun(
-                run_id=parent_id,
-                conversation_id=None,
-                user_id=str(uid),
-                recipe="parallel",
-                question=f"并行诊断 · {len(items)} 个子任务",
-                status="queued",
-                tool_calls=0,
-            )
-        )
-        db.commit()
-    except HTTPException:
-        from src.core.db_safe import safe_rollback
-
-        safe_rollback(db)
-        raise
-    except Exception as exc:  # noqa: BLE001
-        from src.core.db_safe import safe_rollback
-
-        safe_rollback(db)
-        logger.warning("创建并行诊断父 run 失败: %s", exc)
-        raise HTTPException(status_code=500, detail="创建任务失败") from exc
-    finally:
-        db.close()
-
-    def _work() -> None:
-        """后台线程：建 N 个子 run → 串行执行 → 汇总。"""
-        from src.db.session import SessionLocal as SL
-        from src.core.fact_pack import build_pack
-        from src.harness.pipeline import symbols_of
-
-        wdb = SL()
+        raise HTTPException(400, f"最多 {MAX_PARALLEL_ITEMS} 个子问题（当前 {len(items)} 个）")
+    uid = str(getattr(user, "id", "") or "")
+    if not uid:
+        raise HTTPException(401, "未登录")
+    key = (body.request_id or "").strip()
+    if body.request_id is not None and not (1 <= len(key) <= 128):
+        raise HTTPException(400, "提交标识无效")
+    parent_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"sida/parallel/{uid}/{key}") if key else uuid.uuid4())
+    with SessionLocal() as db:
+        _lock_submission(db, uid)
+        query = _parent_query(db, uid, parent_id)
+        if key and (prior := query.first()):
+            return _receipt(prior, body=body, items=items)
         try:
-            _mark_parent(parent_id, status="running")
-            
-            # 把 items 里的标的解析出来（复用 src/harness/pipeline.py::symbols_of），建一个 pack 传给所有子任务
-            all_symbols = []
-            for q in items:
-                syms = symbols_of(q, allow_names=True)
-                if syms:
-                    all_symbols.extend(syms)
-            
-            fact_pack = None
-            if all_symbols:
-                try:
-                    fact_pack = build_pack(all_symbols, market="CN")
-                except Exception as e:
-                    logger.warning("并行诊断构建事实包异常: %s", e)
-            
-            # 若生成了 fact_pack，把 pack_id 记到父 run 上
-            if fact_pack and fact_pack.get("pack_id"):
-                try:
-                    p_row = wdb.query(CopilotRun).filter(CopilotRun.run_id == parent_id).first()
-                    if p_row:
-                        p_row.fact_pack_id = fact_pack["pack_id"]
-                        wdb.commit()
-                except Exception:
-                    pass
-
-            delegate_many(
-                wdb,
-                parent_run_id=parent_id,
-                user_id=str(uid),
-                tasks=[("", q) for q in items],  # 配方留空 = 由路由决定（不假装能指定）
-                executor=_child_executor(str(uid)),
-                budget=body.budget,
-                fact_pack=fact_pack,
-            )
-            _mark_parent(parent_id, status="ok")
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("并行诊断执行失败 parent=%s: %s", parent_id, exc)
-            _mark_parent(parent_id, status="failed", error=f"{type(exc).__name__}: {exc}"[:400])
-        finally:
-            wdb.close()
-
-    asyncio.get_running_loop().run_in_executor(None, _work)
+            quota.enforce_run_concurrency(db, user)
+            ids = [_register(db, uid, parent_id, q) for q in items]
+            db.add(CopilotRun(
+                run_id=parent_id, user_id=uid, recipe="parallel", status="queued",
+                question=f"并行诊断 · {len(items)} 个子任务", tool_calls=0,
+                parallel_revision=1, parallel_state={"items": items, "ids": ids, "budget": body.budget},
+            ))
+            db.commit()
+        except (IntegrityError, HTTPException) as exc:
+            db.rollback()
+            # 唯一键是最终仲裁；并发重放可能先遇到并发配额。
+            if key and (prior := query.first()):
+                return _receipt(prior, body=body, items=items)
+            if isinstance(exc, HTTPException):
+                raise
+            raise HTTPException(409, "任务创建冲突，请重新提交") from exc
+    _dispatch(uid, parent_id, 1)
     return {"run_id": parent_id, "status": "queued", "count": len(items)}
 
 
-@allow_cross_user  # 后台线程按 run_id 写父 run 状态, 无请求上下文; 归属在提交端校验
-def _mark_parent(run_id: str, *, status: str, error: str | None = None) -> None:
-    from datetime import datetime
+def _dispatch(uid: str, parent_id: str, revision: int) -> None:
+    import asyncio
 
+    asyncio.get_running_loop().run_in_executor(None, _run_parallel, uid, parent_id, revision)
+
+
+def _heartbeat(stop: Any, uid: str, parent_id: str, revision: int, ids: list[str]) -> None:
+    from src.core.copilot_runtime import HEARTBEAT_INTERVAL_S
     from src.db.models import CopilotRun
     from src.db.session import SessionLocal
 
-    db = SessionLocal()
-    try:
-        row = db.query(CopilotRun).filter(CopilotRun.run_id == run_id).first()
-        if row is None:
-            return
-        row.status = status
-        row.error = error
-        if status in ("ok", "failed"):
-            row.finished_at = db_now_naive()
-        db.commit()
-    except Exception:  # noqa: BLE001
-        from src.core.db_safe import safe_rollback
+    while not stop.wait(HEARTBEAT_INTERVAL_S):
+        try:
+            with SessionLocal() as db:
+                now = db_now_naive()
+                active = _parent_query(db, uid, parent_id).filter(
+                    CopilotRun.parallel_revision == revision, CopilotRun.status == "running",
+                ).update({CopilotRun.heartbeat_at: now}, synchronize_session=False)
+                if not active:
+                    return
+                db.query(CopilotRun).filter(
+                    CopilotRun.user_id == uid, CopilotRun.parent_run_id == parent_id,
+                    CopilotRun.run_id.in_(ids), CopilotRun.status.in_(("queued", "running")),
+                ).update({CopilotRun.heartbeat_at: now}, synchronize_session=False)
+                db.commit()
+        except Exception:
+            logger.warning("更新并行诊断心跳失败", exc_info=True)
 
-        safe_rollback(db)
-    finally:
-        db.close()
+
+def _run_parallel(uid: str, parent_id: str, revision: int) -> None:
+    import threading
+
+    from src.core.copilot_runtime import parallel_terminal_status
+    from src.core.delegate import delegate_many
+    from src.core.fact_pack import build_pack
+    from src.db.models import CopilotRun
+    from src.db.session import SessionLocal
+    from src.harness.pipeline import symbols_of
+
+    with SessionLocal() as db:
+        parent = _parent_query(db, uid, parent_id).filter(CopilotRun.parallel_revision == revision)
+        claimed = parent.filter(CopilotRun.status == "queued").update(
+            {CopilotRun.status: "running", CopilotRun.heartbeat_at: db_now_naive()}, synchronize_session=False,
+        )
+        db.commit()
+        if not claimed:
+            return
+        running = parent.filter(CopilotRun.status == "running")
+        row = running.first()
+        if not row:
+            return
+        state = row.parallel_state
+        ids = state["ids"]
+        children = db.query(CopilotRun).filter(
+            CopilotRun.user_id == uid, CopilotRun.parent_run_id == parent_id, CopilotRun.run_id.in_(ids),
+        )
+        pending = {r.run_id for r in children.filter(CopilotRun.status == "queued").all()}
+        db.commit()
+        stop = threading.Event()
+        heartbeat = threading.Thread(target=_heartbeat, args=(stop, uid, parent_id, revision, ids), daemon=True)
+        heartbeat.start()
+        try:
+            # 仅首次构造并持久化。恢复和重试均从父行读取，不再查行情、不再解析标的名称。
+            if revision == 1:
+                targets = [symbols_of(q, allow_names=True) for q in state["items"]]
+                symbols = sorted({s for group in targets for s in group})
+                pack = build_pack(symbols, market="CN") if symbols else None
+                if symbols and not (pack or {}).get("pack_id"):
+                    raise RuntimeError("无法构建共享事实包")
+                state = dict(state, pack=pack, symbols=symbols, targets=targets)
+                saved = running.update({
+                    CopilotRun.parallel_state: state, CopilotRun.fact_pack_id: (pack or {}).get("pack_id"),
+                }, synchronize_session=False)
+                db.commit()
+                if not saved:
+                    return
+
+            pack = state["pack"]
+            execute = _child_executor(uid)
+            targets = dict(zip(ids, state["targets"]))
+
+            def checked_executor(**kwargs: Any) -> dict:
+                # 用户取消、进程接管或新版本启动后，旧执行体不得再消费额度。
+                if not running.count():
+                    raise RuntimeError("任务已结束")
+                db.commit()
+                result = execute(**kwargs)
+                if any(s not in (pack or {}).get("symbols", {}) for s in targets[kwargs["run_id"]]):
+                    return {"error": "本项缺少行情，请新建诊断刷新快照"}
+                return result
+
+            delegate_many(
+                db, parent_run_id=parent_id, user_id=uid,
+                tasks=[("", q) for i, q in zip(ids, state["items"]) if i in pending],
+                child_ids=[i for i in ids if i in pending],
+                executor=checked_executor, budget=state["budget"], fact_pack=pack,
+            )
+        except Exception as exc:
+            db.rollback()
+            logger.warning("并行诊断执行失败 %s (%s)", parent_id, type(exc).__name__)
+        finally:
+            stop.set()
+            heartbeat.join()
+            # 先在同一事务内锁定仍有效的父版本，接管/取消后不改动任何子任务。
+            if not running.update({CopilotRun.heartbeat_at: db_now_naive()}, synchronize_session=False):
+                db.rollback()
+                return
+            children.filter(CopilotRun.status.in_(("queued", "running"))).update({
+                CopilotRun.status: "failed", CopilotRun.error: "子任务未完成",
+                CopilotRun.finished_at: db_now_naive(),
+            }, synchronize_session=False)
+            ok = children.filter(CopilotRun.status == "ok").count()
+            status = parallel_terminal_status(ok, len(ids))
+            running.update({
+                CopilotRun.status: status, CopilotRun.error: _PARENT_ERRORS.get(status),
+                CopilotRun.finished_at: db_now_naive(),
+            }, synchronize_session=False)
+            db.commit()
+
+
+def _parallel_summary(db: Session, row: Any) -> tuple[dict, bool]:
+    from src.core.delegate import aggregate
+    from src.core.fact_pack import valid_snapshot
+
+    summary = aggregate(db, row.run_id, parent=row)
+    state = row.parallel_state or {}
+    ids = state.get("ids") or []
+    pack = state.get("pack")
+    retryable = bool(
+        row.parallel_revision and row.recipe == "parallel" and row.user_id
+        and row.status in ("failed", "partial") and summary["failed"]
+        and len(ids) == len(set(ids)) == len(state.get("items", [])) == len(state.get("targets", []))
+        and ids == [c["run_id"] for c in summary["children"]]
+        and (not state.get("symbols") or (valid_snapshot(pack) and pack["pack_id"] == row.fact_pack_id))
+    )
+    for i, child in enumerate(summary["children"]):
+        child["retryable"] = bool(
+            retryable and child["status"] != "ok"
+            and not set(state["targets"][i]).intersection(summary["missing"])
+        )
+    return summary, any(c["retryable"] for c in summary["children"])
+
+
+@router.post("/parallel/{run_id}/retry")
+async def retry_parallel(run_id: str, body: ParallelRetryBody, user: Any = Depends(get_current_user)) -> dict:
+    """原父任务按版本原子领取重试。成功项保留会话及原轨迹，失败项新建轨迹。"""
+    from src.core import copilot_quota as quota
+    from src.db.models import CopilotRun
+    from src.db.session import SessionLocal
+
+    uid = str(getattr(user, "id", "") or "")
+    with SessionLocal() as db:
+        _lock_submission(db, uid)
+        query = _parent_query(db, uid, run_id)
+        row = query.first()
+        if not uid or not row:
+            raise HTTPException(404, "任务不存在")
+        if row.parallel_revision and 0 < body.revision < row.parallel_revision:
+            return _receipt(row)
+        summary, retryable = _parallel_summary(db, row)
+        if not retryable or row.parallel_revision != body.revision:
+            raise HTTPException(409, "本轮暂不可重试")
+        quota.enforce_run_concurrency(db, user)
+        state = row.parallel_state
+        revision = row.parallel_revision + 1
+        changed = query.filter(
+            CopilotRun.parallel_revision == body.revision, CopilotRun.status.in_(("failed", "partial")),
+        ).update({
+            CopilotRun.parallel_revision: revision, CopilotRun.status: "queued",
+            CopilotRun.error: None, CopilotRun.finished_at: None, CopilotRun.heartbeat_at: db_now_naive(),
+        }, synchronize_session=False)
+        if not changed:
+            db.rollback()
+            return _receipt(query.one())
+        # 只替换本次可恢复的未完成项。
+        ids = list(state["ids"])
+        for i, child in enumerate(summary["children"]):
+            if child["retryable"]:
+                ids[i] = _register(db, uid, run_id, state["items"][i])
+        row.parallel_state = dict(state, ids=ids)
+        db.commit()
+    _dispatch(uid, run_id, revision)
+    return {"run_id": run_id, "status": "queued", "count": len(ids)}
 
 
 @router.get("/parallel/{run_id}")
@@ -366,21 +515,18 @@ def get_parallel(
     db: Session = Depends(get_db),
     user: Any = Depends(get_current_user),
 ) -> dict:
-    """并行诊断进度：父状态 + 每个子 run 的事实 + 缺口汇总。"""
-    from src.core.delegate import aggregate
+    """按用户权限恢复最新进度。只返回快照标识和缺口，原始内容留在服务端。"""
     from src.db.models import CopilotRun
 
     row = db.query(CopilotRun).filter(CopilotRun.run_id == run_id).first()
     if row is None or not run_user_scope_ok(row, user):
-        raise HTTPException(status_code=404, detail="任务不存在")
-
-    agg = aggregate(db, run_id)
+        raise HTTPException(404, "任务不存在")
+    summary, retryable = _parallel_summary(db, row)
     return {
-        "run_id": run_id,
-        "status": row.status,
-        "error": row.error,
-        "created_at": str(row.created_at or ""),
-        "summary": agg,
+        "run_id": run_id, "status": row.status,
+        "error": _PARENT_ERRORS.get(row.status) or ("任务未完成" if row.error else None),
+        "created_at": str(row.created_at or ""), "summary": summary,
+        "retryable": retryable, "revision": row.parallel_revision or 0,
     }
 
 

@@ -2,37 +2,103 @@
 
 from __future__ import annotations
 
-import os
-import pytest
 from datetime import datetime
-from src.core.fact_pack import build_pack, to_prompt_block
+
+import pytest
+
+from src.core.fact_pack import build_pack, freeze_pack, to_prompt_block, valid_snapshot
 from src.harness.skills import verify_lock
-from src.harness.recipes import load_recipes
 
 
-def test_fact_pack_id_stability():
-    """测试同一 now 两次 build_pack → pack_id 相同；缺失标的进 missing 且无伪造数字。"""
-    now = datetime(2026, 11, 3, 15, 0, 0)
-    symbols = ["600519", "000001", "NONEXISTENT999"]
-    
-    pack1 = build_pack(symbols, market="CN", now=now)
-    pack2 = build_pack(symbols, market="CN", now=now)
-    
-    assert pack1["pack_id"] == pack2["pack_id"], "同一 now 两次构建的 pack_id 必须相同"
-    assert "NONEXISTENT999" in pack1["missing"], "取数失败标的必须进 missing"
-    
-    # 验证不编造数字 / 不补 0
-    non_existent_data = pack1["symbols"].get("NONEXISTENT999")
-    if non_existent_data:
-        assert non_existent_data.get("price") is None, "取数失败不许伪造价格"
+@pytest.fixture()
+def quotes(monkeypatch):
+    data = {
+        "600519": {"available": True, "close": 123.45, "change_pct": 0, "source": "offline"},
+        "000001": {"available": True, "close": 12.34, "change_pct": -1.5, "source": "offline"},
+    }
+
+    def brief(*, symbol, **kwargs):
+        if symbol == "999999":
+            raise RuntimeError("offline")
+        return {
+            "quote": data.get(symbol, {}), "as_of": "2026-11-03T14:59:55+08:00",
+            "evidence": {"chips": {"available": True}},
+        }
+
+    monkeypatch.setattr("src.core.fact_pack.build_copilot_brief", brief)
+    return data
 
 
-def test_fact_pack_prompt_block():
-    """测试 to_prompt_block 生成规范文本。"""
-    pack = build_pack(["600519"], market="CN")
+def test_fact_pack_id_stability(quotes):
+    now = datetime(2026, 11, 3, 15)
+    symbols = ["600519", "000001", "999999", "000003"]
+    pack = build_pack(symbols, now=now)
+    assert pack == build_pack(symbols[::-1] + symbols, now=now)
+    assert valid_snapshot(pack)
+    assert pack["missing"] == ["000003", "999999"]
+    assert set(pack["symbols"]) == {"600519", "000001"}
+    assert pack["symbols"]["600519"]["pct"] == 0
+    assert not pack["coverage_ok"]
+    assert pack["pack_id"] != build_pack(symbols, now=now.replace(minute=1))["pack_id"]
+    assert pack["pack_id"] != build_pack(symbols, now=now, market="HK")["pack_id"]
+    for key, value in (("source", "changed"), ("amount", 10000), ("volume", 3), ("stale", True)):
+        quotes["000001"][key] = value
+        assert pack["pack_id"] != build_pack(symbols, now=now)["pack_id"]
+        quotes["000001"].pop(key)
+
+
+@pytest.mark.parametrize("price", [None, 0, -1, float("nan"), float("inf"), "invalid"])
+def test_missing_price_is_not_covered_even_if_other_evidence_available(quotes, price):
+    quotes["600519"]["close"] = price
+    pack = build_pack("600519")
+    assert not pack["coverage_ok"]
+    assert not pack["symbols"]
+    assert pack["missing"] == ["600519"]
+
+
+@pytest.mark.parametrize("invalid", [
+    {"stale": True},
+    {"as_of": "2026-11-03T07:00:00.000001+00:00"},
+    {"as_of": "broken"},
+])
+def test_invalid_quote_is_absent_from_prompt_and_snapshot(quotes, invalid):
+    from src.core.fact_pack import apply_fact_pack_to_quotes
+
+    quotes["600519"].update(invalid)
+    quotes["000001"]["as_of"] = "2026-11-03T07:00:00+00:00"  # 等于冻结时点，可用
+    pack = build_pack(["600519", "000001"], now=datetime(2026, 11, 3, 15))
+    assert valid_snapshot(pack) and not pack["coverage_ok"]
+    assert pack["missing"] == ["600519"] and set(pack["symbols"]) == {"000001"}
+    assert "123.45" not in pack["text"] and "12.34" in pack["text"]
+    assert apply_fact_pack_to_quotes(pack, "600519", {"close": 999}) is None
+
+
+def test_valid_snapshot_rejects_malformed_data(quotes):
+    pack = build_pack("600519", now=datetime(2026, 11, 3, 15))
+    for value in (None, "bad", 42, [], ["bad"], {}, {"as_of": []}):
+        assert valid_snapshot(value) is False
+    for field, bad in (("as_of", "bad"), ("as_of", "2026-11-03"), ("symbols", ["600519"]),
+                       ("symbols", {"600519": []}), ("missing", 123), ("source", object()),
+                       ("missing", [{"name": "stock"}]), ("market", float("nan"))):
+        assert valid_snapshot({**pack, field: bad}) is False
+    for change in ({"stale": True}, {"as_of": "bad"}, {"as_of": 123}, {"price": float("inf")}):
+        entry = {**pack["symbols"]["600519"], **change}
+        assert valid_snapshot({**pack, "symbols": {"600519": entry}}) is False
+
+
+def test_fact_pack_prompt_block(quotes):
+    pack = build_pack(["600519"], market="CN", now=datetime(2026, 11, 3, 15))
     block = to_prompt_block(pack)
-    assert "【共享事实包】" in block
-    assert "600519" in block
+    assert pack["coverage_ok"] and block == pack["text"]
+    assert "【共享事实包】" in block and "600519" in block and "+0.00%" in block
+    frozen = freeze_pack(pack)
+    with pytest.raises(TypeError):
+        frozen["symbols"]["600519"]["price"] = 1
+    with pytest.raises(TypeError):
+        frozen.update({"text": ""})
+    assert valid_snapshot(frozen)
+    pack["text"] = ""
+    assert not valid_snapshot(pack)
 
 
 def test_skills_lock_verification():
@@ -41,37 +107,22 @@ def test_skills_lock_verification():
     assert issues == [], f"初始状态下锁校验应该全过，发现异常: {issues}"
 
 
-def test_recipe_missing_skill_raises():
-    """测试配方引用不存在的技能时加载报错。"""
-    from src.harness.recipes import Recipe
-    import src.harness.recipes as recipes_mod
-    
-    # 临时往 recipes.load_recipes 注入或模拟一个非法引用
-    # 由于 load_recipes 有 lru_cache，我们测试 verify_lock 或直接测 recipes 检查逻辑
-    # 我们也可以手动调用一次 load_recipes 的核心检查或检查 skills.lock.json 缺失校验
-    
-    # 我们在代码中已经写了: if lock_data and sk not in lock_data: raise ValueError(...)
-    # 验证当 lock 中删掉某个技能时，load_recipes 会抛出异常
-    from src.harness.skills import _LOCK_PATH
-    lock_path = _LOCK_PATH
-    if lock_path.exists():
-        original_content = lock_path.read_text(encoding="utf-8")
-        try:
-            # 清空或移除 auction
-            import json
-            data = json.loads(original_content)
-            if "auction" in data:
-                del data["auction"]
-                lock_path.write_text(json.dumps(data), encoding="utf-8")
-                
-            # 清除 load_recipes 缓存
-            recipes_mod.load_recipes.cache_clear()
-            
-            with pytest.raises(ValueError, match="引用了不存在或未锁定的技能"):
-                recipes_mod.load_recipes()
-        finally:
-            lock_path.write_text(original_content, encoding="utf-8")
-            recipes_mod.load_recipes.cache_clear()
+def test_recipe_missing_skill_raises(tmp_path, monkeypatch):
+    import json
+
+    from src.harness import recipes, skills
+
+    data = json.loads(skills._LOCK_PATH.read_text(encoding="utf-8"))
+    del data["auction"]
+    path = tmp_path / "skills.lock.json"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    monkeypatch.setattr(skills, "_LOCK_PATH", path)
+    recipes.load_recipes.cache_clear()
+    try:
+        with pytest.raises(ValueError, match="引用了不存在或未锁定的技能"):
+            recipes.load_recipes()
+    finally:
+        recipes.load_recipes.cache_clear()
 
 
 def test_run_copilot_question_accepts_fact_pack():
