@@ -27,7 +27,7 @@ from src.harness.pipeline_market import (
     compose_market_prompt,
     run_market_pipeline,
 )
-from src.core.evidence_pack import CURRENT_SINK
+from src.core.evidence_pack import CURRENT_AUDIT, CURRENT_SINK
 from src.harness.recipes import Recipe, _parse, list_recipes, load_recipes, match_recipe
 
 
@@ -99,6 +99,18 @@ async def test_market_tools_run_with_empty_args():
     assert [s["ok"] for s in trace.steps] == [True, True, True]
 
 
+async def test_market_budget_blocks_excess_before_dispatch():
+    from dataclasses import replace
+
+    recipe = replace(_recipe(["get_stock_quote", "get_hot_stocks", "get_market_news"]), max_tool_calls=1)
+    ex, trace = _Exec(), _Trace()
+    run = await run_market_pipeline(recipe, ex, trace=trace)
+    assert ex.names() == ["get_hot_stocks"]
+    assert run.outcomes["get_stock_quote"].status == "skipped"
+    assert run.outcomes["get_market_news"].status == "budget_exhausted"
+    assert not any(step["tool"] == "get_market_news" for step in trace.steps)
+
+
 async def test_handled_tools_keep_recipe_order():
     """证据块顺序 == 配方顺序（审计要能一眼对上第 N 个工具 → 第 N 段）。"""
     recipe = _recipe(["get_sentiment_cycle", "get_hot_stocks", "get_market_news"])
@@ -127,13 +139,15 @@ async def test_symbol_tool_skipped_without_watchlist_but_traced():
     assert "未跑 1" in user_block
 
 
-async def test_symbol_tools_expanded_and_caps_respected():
+@pytest.mark.parametrize("budget", [10, 3 * MAX_WATCHLIST_SYMBOLS])
+async def test_symbol_tools_expanded_and_caps_respected(budget):
+    from dataclasses import replace
     # 4 个标的级工具 + 10 个自选：每只最多 3 个工具、最多 8 只
     tools = ["get_stock_quote", "get_main_intent", "get_decision_pioneer",
              "get_technical_analysis"]
     watchlist = [f"60000{i}" for i in range(10)]
     watchlist[3] = ""      # 空串必须被过滤，不许变成一次 symbol="" 的调用
-    recipe = _recipe(tools)
+    recipe = replace(_recipe(tools), max_tool_calls=budget)
     ex = _Exec()
     trace = _Trace()
     run = await run_market_pipeline(recipe, ex, market="CN", trace=trace,
@@ -147,7 +161,8 @@ async def test_symbol_tools_expanded_and_caps_respected():
     # 第 4 个标的级工具超出"每只最多 3 个"上限 → 不跑、留轨迹
     assert "get_technical_analysis" not in ex.names()
     assert trace.errors_of("get_technical_analysis") == ["symbol_tool_cap"]
-    assert run.ok == 3 * MAX_WATCHLIST_SYMBOLS
+    assert run.ok == len(ex.calls) == budget
+    assert sum(v.status == "budget_exhausted" for v in run.outcomes.values()) == 3 * MAX_WATCHLIST_SYMBOLS - budget
     assert MAX_SYMBOL_TOOLS == 3
 
 
@@ -294,6 +309,72 @@ class _SyncAI(_StreamAI):
         assert tools == [], "全市场管线结论轮不给工具"
         self.calls.append(list(msgs))
         return SimpleNamespace(content=self.text)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(("claim", "unverified"), [
+    ("600000 筹码峰 18.76元", ["18.76元"]),
+    ("600000 筹码峰 12.34元，000001 筹码峰 18.76元", []),
+])
+async def test_market_audit_binds_symbol_from_tool_label_and_accounts_for_prefix(
+    stream: bool, claim: str, unverified: list[str],
+) -> None:
+    # 主力意图工具返回的摘要里没有股票代码，代码在工具标签上。
+    async def execute(name: str, args: dict) -> str:
+        if name == "get_sentiment_cycle":
+            return "全市场成交额 1.23万亿元"
+        value = {"600000": "12.34", "000001": "18.76"}[args["symbol"]]
+        return f"[数据源: 腾讯逐笔·主力意图口径]\n主力净流入+1234万 | 筹码峰{value} 获利74%"
+
+    recipe = _recipe(["get_sentiment_cycle", "get_main_intent"])
+    ai = _SyncAI("【依据】\n两市成交额 1.23万亿元\n" + claim)
+    args = (ai, recipe, execute, "盘中盯盘")
+    watchlist = ["600000", "000001"]
+    token = CURRENT_AUDIT.set(None)
+    try:
+        if stream:
+            events = [event async for event in answer_market_stream(*args, watchlist=watchlist)]
+            assert events[-1][0] == "done"
+            text = events[-1][1]
+            assert text == "".join(v for k, v in events if k == "delta")
+        else:
+            text = await answer_market(*args, watchlist=watchlist)
+        saved, audit = CURRENT_AUDIT.get()
+    finally:
+        CURRENT_AUDIT.reset(token)
+
+    assert saved == text and text.startswith("> 数据口径")
+    assert audit["unverified"] == unverified
+    assert ("数字对账" in text) == bool(unverified)
+    first, *stocks = audit["checks"]
+    assert first["symbol"] == "" and first["status"] == "verified"
+    assert text.splitlines()[first["line"]] == "两市成交额 1.23万亿元"
+    assert all(text.splitlines()[entry["line"]] == claim for entry in stocks)
+    assert stocks[0]["symbol"] == "600000" and stocks[0]["evidence"] == ["12.34"]
+
+
+@pytest.mark.parametrize(("partial", "suffix"), [
+    ("现价 12.34", "5元"), ("成交额 1.23万", "亿元"), ("成交量 115万", "手"),
+])
+async def test_market_prompt_and_checks_discard_cut_numbers(monkeypatch, partial: str, suffix: str) -> None:
+    monkeypatch.setattr("src.harness.pipeline_market.PER_TOOL_CHARS", len(partial))
+    ai = _SyncAI("600000 " + partial)
+    ex = _Exec(out={"get_stock_quote": partial + suffix})
+    result = await answer_market(ai, _recipe(["get_stock_quote"]), ex, "盯盘", watchlist=["600000"])
+    prompt = ai.calls[0][-1]["content"]
+    assert partial not in prompt and "后略" in prompt
+    assert result and "数字对账" in result
+
+
+async def test_market_audit_does_not_verify_evidence_omitted_by_total_budget(monkeypatch) -> None:
+    monkeypatch.setattr("src.harness.pipeline_market.TOTAL_EVIDENCE_CHARS", len("全市场成交额 1.23万亿元"))
+    ai = _SyncAI("全市场成交额 1.23万亿元\n600000 现价 18.76元")
+    ex = _Exec(out={"get_sentiment_cycle": "全市场成交额 1.23万亿元", "get_stock_quote": "现价 18.76元"})
+    recipe = _recipe(["get_sentiment_cycle", "get_stock_quote"])
+    result = await answer_market(ai, recipe, ex, "盘中盯盘", watchlist=["600000"])
+    prompt = ai.calls[0][-1]["content"]
+    assert "18.76元" not in prompt and "证据总量已达上限" in prompt
+    assert result and "1 个数字（18.76元）" in result
 
 
 async def test_answer_market_non_stream_and_fallback():

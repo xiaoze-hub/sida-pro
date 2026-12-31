@@ -13,10 +13,12 @@ P0 刻意保守: 默认白名单为空(不限制), 预算 40 次(远高于现网
 
 from __future__ import annotations
 
+import asyncio
 import time
 from dataclasses import dataclass, field
 
 from src.harness.trace import CopilotTrace
+from src.core.tool_outcome import classify, tool_text
 
 DEFAULT_MAX_TOOL_CALLS = 40
 
@@ -64,11 +66,20 @@ class AgentRuntime:
         self.calls += 1
         started = time.perf_counter()
         error: str | None = None
+        result = None
         try:
             result = await executor(tool, args, **kwargs)
+            outcome = classify(tool_text(result))
+            if outcome.status != "ok":
+                error = outcome.status
+                if error == "failed":
+                    return "取数失败，请勿使用本项推断结论。"
             return result
+        except asyncio.CancelledError:
+            error = "cancelled"
+            raise
         except Exception as exc:  # noqa: BLE001 - 见 docstring
-            error = f"{type(exc).__name__}: {exc}"
+            error = type(exc).__name__
             raise
         finally:
             if self.trace is not None:
@@ -77,7 +88,7 @@ class AgentRuntime:
                     args,
                     ok=error is None,
                     error=error,
-                    result=locals().get("result"),
+                    result=result if error is None else None,
                     elapsed_ms=int((time.perf_counter() - started) * 1000),
                 )
 

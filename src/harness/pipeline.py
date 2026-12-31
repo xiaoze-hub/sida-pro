@@ -17,7 +17,7 @@ left_diagnosis 12 个工具，单工具 1~2.5s，一轮 15~30s，占 41s p50 的
    （历史事故：连打 30 次 `TdxW.exe` 消失）。轻量读 RPC 不必串行 —— `tdx-gateway` 自身有并发闸门=1
    + single-flight + 缓存，实测并发 6 个 `pricevol` 合计 0.02s 全 ok、6 个 `relation` 0.21s 全 ok。
 
-失败语义：所有工具都失败 → 返回 ok=0，调用方回落到原来的多轮 tool loop（不至于因为管线挂了就没答案）。
+失败语义：无有效数据时明确报告缺口，不允许用拒绝回执生成结论。
 """
 from __future__ import annotations
 
@@ -27,7 +27,12 @@ import logging
 import os
 import re
 import time as _time
+from collections.abc import Iterator
 from dataclasses import dataclass, field
+
+from src.core.evidence_pack import CURRENT_REFUSAL
+from src.core.tool_outcome import GAP_LABELS, ToolOutcome, classify, tool_text
+from src.harness.answer_checks import audit_answer, comparison_gap, gap_note
 
 logger = logging.getLogger(__name__)
 
@@ -263,6 +268,7 @@ class PipelineRun:
     ok: int = 0
     failed: int = 0
     skipped: list[str] = field(default_factory=list)
+    outcomes: dict[str, ToolOutcome] = field(default_factory=dict)
 
     @property
     def usable(self) -> bool:
@@ -330,13 +336,43 @@ async def _call_tool(tool: str, sym: str, executor, market: str) -> tuple[bool, 
         return False, None, "timeout", _ms(t0)
     except Exception as exc:  # noqa: BLE001 - 单个工具炸了不该毁整条管线
         return False, None, type(exc).__name__, _ms(t0)
-    text = str(out or "").strip()
+    text = tool_text(out)
     if not text:
         return False, None, "empty", _ms(t0)
+    result = classify(text)
+    if result.status != "ok":
+        return False, result.as_of, result.status, _ms(t0)
     return True, text, None, _ms(t0)
 
 
-async def _run_symbol(recipe, sym: str, executor, market: str, trace=None, on_start=None, on_finish=None):
+def _plan(recipe, count: int) -> tuple[list[str], list[str]]:
+    """在发请求前分配等量额度。余数不足一轮时留空，不因提问顺序偏向第一只。"""
+    tools = _split_pipeline_tools(recipe.tools)[0]
+    if count > 1:
+        core = [name for name in getattr(recipe, "comparison_core", ()) if name in tools]
+        tools = list(dict.fromkeys([*core, *tools]))
+    budget = max(0, int(getattr(recipe, "max_tool_calls", len(tools) * count)))
+    limit = budget // max(count, 1)
+    return tools[:limit], tools[limit:]
+
+
+def _schedule(recipe, runs: list[PipelineRun], plan: tuple[list[str], list[str]]) -> Iterator[
+    tuple[PipelineRun, tuple[list[str], list[str]]]
+]:
+    """按阶段覆盖所有标的的核心维度，再补充其他信息。一次只执行一只股票。"""
+    selected, skipped = plan
+    core = set(getattr(recipe, "comparison_core", ()) or ())
+    split = sum(tool in core for tool in selected)
+    if len(runs) > 1 and 0 < split < len(selected):
+        for run in runs:
+            yield run, (selected[:split], [])
+        selected = selected[split:]
+    for run in runs:
+        yield run, (selected, skipped)
+
+
+async def _run_symbol(recipe, sym: str, executor, market: str, trace=None, on_start=None, on_finish=None,
+                      *, plan=None, run: PipelineRun | None = None) -> tuple[PipelineRun, list[str]]:
     """单个标的：内部有界并发取数，返回 (PipelineRun, errors)。
 
     - 普通工具占 `PIPELINE_CONCURRENCY` 个信号量槽；
@@ -346,7 +382,7 @@ async def _run_symbol(recipe, sym: str, executor, market: str, trace=None, on_st
       用 `{"symbol": sym}` 调必然失败，还会在轨迹里留一条假的工具调用；
     - `extra` 给同族工具补充入参（如事实源工具要的 `days`），取数工具默认只要 symbol/market。
     """
-    tools = _split_pipeline_tools(recipe.tools)[0]
+    tools, skipped = plan if plan is not None else _plan(recipe, 1)
     slots: list[tuple[bool, str | None, str | None, int] | None] = [None] * len(tools)
     sem = asyncio.Semaphore(_concurrency())
     tq_lock = asyncio.Lock()
@@ -381,20 +417,26 @@ async def _run_symbol(recipe, sym: str, executor, market: str, trace=None, on_st
     # return_exceptions=True：一个任务炸了不影响 gather 里的其它任务
     await asyncio.gather(*(_one(i, t) for i, t in enumerate(tools)), return_exceptions=True)
 
-    pr = PipelineRun(symbol=sym)
+    pr = run if run is not None else PipelineRun(symbol=sym)
     errors: list[str] = []
     # 统一在这里按配方顺序结算 + 记轨迹：账目（ok/failed/errors/trace）与串行版逐项一致
     for idx, tool in enumerate(tools):
         ok, text, err, ms = slots[idx] or (False, None, "unknown", 0)
         if ok and text is not None:
+            pr.outcomes[tool] = classify(text)
             pr.outputs.append((tool, text))
             pr.ok += 1
             _record(trace, tool, sym, ok=True, ms=ms, result=text)
             continue
         pr.failed += 1
+        status = "no_data" if err == "empty" else err if err in GAP_LABELS else "failed"
+        pr.outcomes[tool] = ToolOutcome(status, text or "")
         if err != "empty":  # 空文本照串行版：算失败但不进 errors 明细
             errors.append(f"{tool}:{err}")
         _record(trace, tool, sym, ok=False, error=err, ms=ms)
+    pr.skipped.extend(skipped)
+    for tool in skipped:
+        pr.outcomes[tool] = ToolOutcome("budget_exhausted")
     return pr, errors
 
 
@@ -409,13 +451,13 @@ async def run(recipe, symbols: list[str], executor, db=None, user=None,
     """
     from src.harness.bar_cache import begin_bar_scope, end_bar_scope
 
-    results: list[PipelineRun] = []
+    results = [PipelineRun(symbol=sym) for sym in symbols]
     errors: list[str] = []
     token = begin_bar_scope()
     try:
-        for sym in symbols:
-            pr, errs = await _run_symbol(recipe, sym, executor, market, trace=trace)
-            results.append(pr)
+        plan = _plan(recipe, len(symbols))
+        for pr, batch in _schedule(recipe, results, plan):
+            _, errs = await _run_symbol(recipe, pr.symbol, executor, market, trace=trace, plan=batch, run=pr)
             errors.extend(errs)
     finally:
         end_bar_scope(token)
@@ -437,15 +479,16 @@ async def run_stream(recipe, symbols: list[str], executor, market: str = "CN",
 
     token = begin_bar_scope()
     try:
-        results: list[PipelineRun] = []
+        results = [PipelineRun(symbol=sym) for sym in symbols]
         errors: list[str] = []
-        total = len(symbols) * len(_split_pipeline_tools(recipe.tools)[0])
+        plan = _plan(recipe, len(symbols))
+        total = len(symbols) * len(plan[0])
         done = 0
-        for sym in symbols:
+        for pr, batch in _schedule(recipe, results, plan):
             q: asyncio.Queue = asyncio.Queue()
             task = asyncio.create_task(
                 _run_symbol(
-                    recipe, sym, executor, market, trace=trace,
+                    recipe, pr.symbol, executor, market, trace=trace, plan=batch, run=pr,
                     on_start=lambda tool: q.put_nowait(("start", tool)),
                     # 多标的同工具可能仍在执行，不能以单次返回代表整个维度完成。
                     on_finish=(lambda tool: q.put_nowait(("returned", tool)))
@@ -480,12 +523,40 @@ async def run_stream(recipe, symbols: list[str], executor, market: str = "CN",
             if task.cancelled():
                 # 生成器被调用方提前关闭 → 这一轮取数作废, 不再结算。
                 return
-            pr, errs = task.result()
-            results.append(pr)
+            _, errs = task.result()
             errors.extend(errs)
         yield "runs", (results, errors)
     finally:
         end_bar_scope(token)
+
+
+def _clip_evidence(text: str, limit: int) -> str:
+    body = text[:limit]
+    if len(text) > limit:
+        # 不保留半截小数、千分位或复合量词，避免把 12.345 裁成 12.34、万亿裁成万。
+        if re.match(r"\d|[.,]\d|[ \t]*[万亿手股元倍%％个百分点]", text[limit:]):
+            body = re.sub(r"[+\-＋－−\d.,]+[ \t]*(?:万亿?|亿|个(?:百(?:分)?)?)?$", "", body)
+        body += "\n…（后略）"
+    return body
+
+
+def _visible(runs: list[PipelineRun]) -> dict[str, list[tuple[str, str]]]:
+    """按标的均分字符预算。短输出节余优先让给同一标的较长证据。"""
+    result = {}
+    for run in runs:
+        left = TOTAL_EVIDENCE_CHARS // max(1, len(runs))
+        visible = []
+        for idx, (tool, text) in enumerate(run.outputs):
+            limit = min(PER_TOOL_CHARS, left // (len(run.outputs) - idx))
+            body = _clip_evidence(text, limit)
+            left -= min(len(text), limit)
+            visible.append((tool, body))
+        result[run.symbol] = visible
+    return result
+
+
+def _check(text: str, question: str, runs: list[PipelineRun], pack: dict | None) -> str:
+    return audit_answer(text, question, _visible(runs), pack=pack, prefix=gap_note(runs))
 
 
 def compose_prompt(recipe, runs: list[PipelineRun], question: str,
@@ -530,15 +601,15 @@ def compose_prompt(recipe, runs: list[PipelineRun], question: str,
     if context:
         system += "\n\n--- 会话上下文（用户本人 / 当前页面 / 持仓与偏好）---\n" + context
     blocks = [f"【用户问题】{question}"]
-    used = 0
+    visible = _visible(runs)
+    if len(runs) > 1:
+        system += "\n按标的代码分别作答，每条数字写明对应代码。只比较双方都已取得的同口径维度，缺一侧则禁止排名。"
     for pr in runs:
         blocks.append(f"\n===== 标的 {pr.symbol}（成功 {pr.ok} / 失败 {pr.failed}）=====")
-        for tool, text in pr.outputs:
-            body = text if len(text) <= PER_TOOL_CHARS else text[:PER_TOOL_CHARS] + "\n…（后略）"
-            if used + len(body) > TOTAL_EVIDENCE_CHARS:
-                blocks.append(f"\n--- {tool} ---\n（证据总量已达上限，此处省略；该维度在结论里写「暂无」）")
-                continue
-            used += len(body)
+        for tool, outcome in pr.outcomes.items():
+            if outcome.status != "ok":
+                blocks.append(f"{tool} 未取到（{GAP_LABELS[outcome.status]}），不得用于结论。")
+        for tool, body in visible[pr.symbol]:
             blocks.append(f"\n--- {tool} ---\n{body}")
         if not pr.outputs:
             blocks.append("（该标的全部工具取数失败：请在结论里明确写「数据未取到」，不要推断）")
@@ -579,9 +650,10 @@ async def answer(ai_client, recipe, question: str, bound: str | None, executor,
         logger.info("管线跳过：问题里没有可解析的标的（%s）", (question or "")[:30])
         return None
     runs, errors = await run(recipe, syms, executor, market=market, trace=trace)
-    if not any(r.usable for r in runs):
-        logger.warning("管线全部失败，回落 tool loop：%s", errors[:3])
-        return None
+    if reason := comparison_gap(recipe, runs, fact_pack):
+        CURRENT_REFUSAL.set(True)
+        _emit_evidence(runs, trace, fact_pack, evidence_sink)
+        return gap_note(runs) + reason
     post_tools = _split_pipeline_tools(recipe.tools)[1]
     post_schemas = _post_schemas(post_tools)
     system, user_block = compose_prompt(
@@ -610,14 +682,7 @@ async def answer(ai_client, recipe, question: str, bound: str | None, executor,
     text = (text or "").strip()
     if not text:
         return None
-    # 数字对账：管线模式下证据是确定的，对账最有意义（模型只该抄，不该算）
-    try:
-        from src.core.number_audit import annotate as _ann, audit as _audit
-
-        evidence = "\n".join(t for r in runs for _, t in r.outputs) + "\n" + system
-        text = _ann(text, _audit(text, evidence, question))
-    except Exception:  # noqa: BLE001
-        pass
+    text = _check(text, question, runs, fact_pack)
     propose_levels(recipe, runs, db, user, market, trace, view_state)  # G4: 关键位 → 待确认标注
     _emit_evidence(runs, trace, fact_pack, evidence_sink)
     return text
@@ -642,8 +707,12 @@ async def answer_stream(ai_client, recipe, question: str, bound: str | None, exe
             yield "stage", payload
         else:
             runs, errors = payload
-    if not any(r.usable for r in runs):
-        logger.warning("管线全部失败，回落 tool loop：%s", errors[:3])
+    if reason := comparison_gap(recipe, runs, fact_pack):
+        CURRENT_REFUSAL.set(True)
+        _emit_evidence(runs, trace, fact_pack, evidence_sink)
+        notice = gap_note(runs) + reason
+        yield "delta", notice
+        yield "done", notice
         return
     post_tools = _split_pipeline_tools(recipe.tools)[1]
     post_schemas = _post_schemas(post_tools)
@@ -653,6 +722,9 @@ async def answer_stream(ai_client, recipe, question: str, bound: str | None, exe
     )
     msgs = [{"role": "system", "content": system}, {"role": "user", "content": user_block}]
     acc: list[str] = []
+    prefix = gap_note(runs)
+    if prefix:
+        yield "delta", prefix
     final = None
     try:
         async for kind, payload in ai_client.chat_with_tools_stream(
@@ -663,8 +735,10 @@ async def answer_stream(ai_client, recipe, question: str, bound: str | None, exe
                 yield "delta", payload
             else:
                 final = payload
-    except Exception as exc:  # noqa: BLE001 - 流断了就用已收到的部分
+    except Exception as exc:  # noqa: BLE001 - 断流草稿不能充当终稿
         logger.warning("管线流式写结论中断：%s", type(exc).__name__)
+        yield "interrupted", "".join(acc)
+        return
     # 记录类工具在结论轮被调用 → 现在执行（只写库，不影响已下发正文）
     if post_tools and final is not None:
         try:
@@ -685,19 +759,15 @@ async def answer_stream(ai_client, recipe, question: str, bound: str | None, exe
                     final = payload
         except Exception as exc:  # noqa: BLE001
             logger.warning("管线补写结论中断：%s", type(exc).__name__)
+            yield "interrupted", "".join(acc)
+            return
         text = "".join(acc).strip() or (getattr(final, "content", "") or "").strip()
     if not text:
+        yield "interrupted", ""
         return
-    try:
-        from src.core.number_audit import annotate as _ann, audit as _audit
-
-        evidence = "\n".join(t for r in runs for _, t in r.outputs) + "\n" + system
-        audited = _ann(text, _audit(text, evidence, question))
-        if len(audited) > len(text):  # 对账附言作为增量补发，不重复正文
-            yield "delta", audited[len(text):]
-            text = audited
-    except Exception:  # noqa: BLE001
-        pass
+    audited = _check(text, question, runs, fact_pack)
+    if len(audited) > len(prefix + text):
+        yield "delta", audited[len(prefix + text):]
     propose_levels(recipe, runs, db, user, market, trace, view_state)  # G4: 关键位 → 待确认标注
     _emit_evidence(runs, trace, fact_pack, evidence_sink)
-    yield "done", text
+    yield "done", audited

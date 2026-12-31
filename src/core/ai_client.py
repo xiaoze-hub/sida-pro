@@ -575,12 +575,14 @@ class AIClient:
         content_parts: list[str] = []
         tool_calls: dict[int, dict] = {}
         usage = None
+        finish_reason = None
         try:
             async for chunk in stream:
                 if getattr(chunk, "usage", None):
                     usage = chunk.usage
                 if not chunk.choices:
                     continue
+                finish_reason = getattr(chunk.choices[0], "finish_reason", None) or finish_reason
                 delta = chunk.choices[0].delta
                 if getattr(delta, "content", None):
                     content_parts.append(delta.content)
@@ -602,6 +604,9 @@ class AIClient:
             if usage:
                 self._log_usage(None, self.model, usage, int(_latency_ms))
 
+        if finish_reason not in ("stop", "tool_calls", "function_call"):
+            # 连接提前 EOF、长度截断和内容过滤都可能已有半截正文或不完整的函数参数。
+            raise RuntimeError("stream_interrupted")
         if tool_calls:
             # 复用 chat_with_tools 返回的 message 结构(简化: 用 SimpleNamespace 兼容下游)
             from types import SimpleNamespace

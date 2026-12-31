@@ -12,9 +12,12 @@ import logging
 import re
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
+
+if TYPE_CHECKING:
+    from src.harness.recipes import Recipe
 
 logger = logging.getLogger(__name__)
 
@@ -26,6 +29,8 @@ REQ_TEXT: ContextVar[str] = ContextVar("chat_req_text", default="")
 REQ_TOOLS: ContextVar[frozenset[str] | None] = ContextVar("chat_req_tools", default=None)
 # 本轮工具预算 {"max": int, "used": int}
 REQ_BUDGET: ContextVar[dict | None] = ContextVar("chat_req_budget", default=None)
+# 委派的上限独立于父轮，自动路由与显式配方都只能收紧它。
+CHILD_TOOL_LIMIT: ContextVar[int | None] = ContextVar("copilot_child_tool_limit", default=None)
 # 本轮智能体展示名（写进拒绝文案，让用户知道是谁在限制）
 REQ_RECIPE_LABEL: ContextVar[str] = ContextVar("chat_req_recipe", default="")
 # 本轮页面视图状态（`/copilot/context` 上报的那份；2026-10-28 P2 类型链）。
@@ -601,6 +606,14 @@ def is_diagnosis_intent(text: str) -> bool:
     """是否属于"要我给判断"的问题（决定要不要按标的画像锁配方）。"""
     t = text or ""
     return any(w in t for w in _DIAGNOSIS_WORDS)
+
+
+def limit_recipe(recipe: Recipe | None) -> Recipe | None:
+    """配方实例会被多请求共享，只有子任务需要单独的预算副本。"""
+    limit = CHILD_TOOL_LIMIT.get()
+    if recipe is not None and limit is not None and limit < recipe.max_tool_calls:
+        return replace(recipe, max_tool_calls=limit)
+    return recipe
 
 
 def route_with_persona(db, text: str, bound: str | None, stock_q: bool,
@@ -1226,6 +1239,8 @@ def enter_request_ctx(db, conv, body, messages: list[dict],
                       chart_snapshot: TurnChartSnapshot | None = None):
     """装配本轮上下文，返回需要回滚的 token 列表。"""
     recipe, note = apply_mentions(db, conv, body)
+    recipe = limit_recipe(recipe)
+    limit = recipe.max_tool_calls if recipe else CHILD_TOOL_LIMIT.get()
     inject_recipe(messages, recipe, note)
     # 盘前策略官配方(2026-10-23 B 支线): 注入该用户最新盘前底稿;
     # 历史记录会被显式标注「非今日」, 绝不许把昨日底稿冒充今日。
@@ -1265,7 +1280,7 @@ def enter_request_ctx(db, conv, body, messages: list[dict],
             if isinstance(chart_snapshot, TurnChartSnapshot) else None)),
         (REQ_TEXT, REQ_TEXT.set(getattr(body, "content", "") or "")),
         (REQ_TOOLS, REQ_TOOLS.set(frozenset(recipe.tools) if recipe and recipe.tools else None)),
-        (REQ_BUDGET, REQ_BUDGET.set({"max": recipe.max_tool_calls, "used": 0} if recipe else None)),
+        (REQ_BUDGET, REQ_BUDGET.set({"max": limit, "used": 0} if limit is not None else None)),
         (REQ_RECIPE_LABEL, REQ_RECIPE_LABEL.set(recipe.label if recipe else "")),
         (REQ_CHAN_SNAPSHOT, REQ_CHAN_SNAPSHOT.set(_snap_ref)),
     ]

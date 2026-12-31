@@ -334,10 +334,20 @@ async def build_stock_full_dossier(
 
 def format_stock_dossier_text(dossier: dict[str, Any]) -> str:
     """将全景档案转换为清晰、无歧义的 AI 分析线束上下文。"""
+    from src.core.tool_outcome import classify
+
+    dossier = dict(dossier)
+    fields = ("quote", "technical", "kline_patterns", "main_intent", "chips", "decision_pioneer")
+    lists = ("broker_reports", "announcements", "positive_news", "negative_news")
+    for key in fields:
+        value = dossier.get(key)
+        if not isinstance(value, str) or classify(value).status != "ok":
+            dossier[key] = None
+    available = any(dossier.get(key) for key in fields + lists)
     sym = dossier.get("symbol", "")
     lines = [
         f"=================== 【SIDA-Pro 标的客观全景档案 · {sym}】 ===================",
-        "⚠️ 本档案已由系统 Harness 统一并行采集完毕，含盘面/形态/逐笔主力/底仓筹码/决策色带/机构研报/公告/利好面 共 9 维证据。",
+        "以下仅列出本轮可用的材料，未取得的条目不能作为证据。",
         "⚠️ 公告与消息均为原文标题摘录，未改写；缺失一律标注「暂无数据」，不得推测补全。",
         "",
         "【第一维：实时行情与盘口态势】",
@@ -406,4 +416,6 @@ def format_stock_dossier_text(dossier: dict[str, Any]) -> str:
         lines.append("- 近 7 日暂无规则筛出的利空条目")
     lines.append("==========================================================================")
 
+    if not available:
+        lines.insert(0, "暂无数据：该标的档案未取得有效证据。")
     return "\n".join(lines)

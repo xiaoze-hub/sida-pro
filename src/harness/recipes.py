@@ -57,6 +57,8 @@ class Recipe:
     # 而不是靠"工具名像不像扫描"去猜 —— intraday_watcher/auction_hunter 同样 scope=market，
     # 但它们能吃自选/持仓的代码，不许被这条规则换走。
     scan_only: bool = False
+    # 多标的先分配同一组核心工具，按剩余预算补充其他工具。
+    comparison_core: tuple[str, ...] = ()
 
     def public(self) -> dict:
         """给前端 /api/copilot/agents 的元信息（不含提示词正文，避免泄露与大包体）。"""
@@ -113,6 +115,7 @@ def _parse(path: Path) -> Recipe:
         covers_domains=tuple(str(x) for x in (raw.get("covers_domains") or ())),
         rescues_pipelines=tuple(str(x) for x in (raw.get("rescues_pipelines") or ())),
         scan_only=bool(raw.get("scan_only") or False),
+        comparison_core=tuple(str(x) for x in (raw.get("comparison_core") or ())),
     )
 
 

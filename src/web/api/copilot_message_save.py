@@ -17,6 +17,7 @@ import logging
 from contextvars import ContextVar
 
 from src.core.evidence_row_audit import evidence_section, rows_from_audit
+from src.core.evidence_pack import CURRENT_AUDIT, CURRENT_SINK
 from src.web.api.copilot_message_link import verified_current_run_id
 
 logger = logging.getLogger(__name__)
@@ -61,7 +62,7 @@ def _stage(text: str, audit_result: dict) -> None:
             "basis": "number_containment",
             "rows": rows,
             "unverified": unverified,
-            "checked": len({c for r in rows for c in r["claims"]}),
+            "checked": sum(len(r["claims"]) for r in rows),
             "unverified_total": sum(len(r["unverified"]) for r in rows),
             "truncated": truncated,
             "source_sha256": _fingerprint(text),
@@ -129,14 +130,50 @@ def load(raw: str | None) -> dict | None:
 
 def to_payload(msg) -> dict:
     """助手消息的对外形状（历史接口与两个 done 事件共用，加字段只改这里）。"""
-    return {
+    audit = load(msg.evidence_audit) or {}
+    refs = audit.pop("evidence", None)
+    return attach_evidence({
         "id": msg.id,
         "role": msg.role,
         "content": msg.content,
         "created_at": str(msg.created_at or ""),
         "run_id": msg.run_id,
-        "evidence_audit": load(msg.evidence_audit),
-    }
+        "evidence_audit": audit or None,
+    }, refs if isinstance(refs, list) else None)
+
+
+def _link_claims(refs: list[dict], checks: list[dict]) -> None:
+    """只展示直接匹配的读数。派生值、错配候选和输入值不作为工具已返回的数字。"""
+    index = {(r.get("symbol", ""), r["tool"]): r for r in refs if r.get("status") == "ok"}
+    for check in checks:
+        if check.get("reason") != "verified":
+            continue
+        for source in check.get("sources", ()):
+            ref = index.get((source["symbol"], source["tool"]))
+            if ref is None:
+                continue
+            label = " ".join(filter(None, [
+                check["symbol"] if not source["symbol"] else "", check["date"], check["metric"], check["value"],
+            ]))
+            matches = ref.setdefault("matched_claims", [])
+            if label not in matches and len(matches) < 8:
+                matches.append(label)
+
+
+def _turn_result(content: str) -> str | None:
+    """复用会话已有的校验 JSON，历史查看不会重新取价或丢失当时的缺口。"""
+    pending = CURRENT_AUDIT.get()
+    CURRENT_AUDIT.set(None)
+    if pending and pending[0] == content:
+        _stage(content, pending[1])
+    audit = load(take(content)) or {}
+    refs = CURRENT_SINK.get()
+    CURRENT_SINK.set(None)
+    if refs and (pending is None or pending[0] == content):
+        if pending:
+            _link_claims(refs, pending[1].get("checks", []))
+        audit["evidence"] = refs
+    return json.dumps(audit, ensure_ascii=False) if audit else None
 
 
 def save_assistant_message(db, conversation_id: int, user, content: str):
@@ -148,7 +185,7 @@ def save_assistant_message(db, conversation_id: int, user, content: str):
         role="assistant",
         content=content,
         run_id=verified_current_run_id(db, user, conversation_id),
-        evidence_audit=take(content),
+        evidence_audit=_turn_result(content),
     )
     db.add(msg)
     return msg

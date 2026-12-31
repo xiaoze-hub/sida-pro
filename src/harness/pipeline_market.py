@@ -50,18 +50,22 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import os
-import re
 import time as _time
-from dataclasses import dataclass, field
+from collections.abc import Iterator
+from dataclasses import dataclass, field, replace
 from datetime import date as _date
 
+from src.core.tool_outcome import (
+    GAP_LABELS, ToolOutcome, _declaration, _json_payload, _DECL_DAY_RE, _DECL_STALE_RE, _DECL_UNKNOWN_MARKERS,
+    classify, tool_text,
+)
 from src.harness.pipeline import (
     PER_TOOL_CHARS,
     PER_TOOL_TIMEOUT,
     TOTAL_EVIDENCE_CHARS,
+    _clip_evidence,
     _concurrency,
     _emit_evidence,
     _is_heavy_tool,
@@ -89,135 +93,10 @@ SKIP_UNKNOWN = "unknown_tool"
 SKIP_HANDLER_ONLY = "no_schema"
 SKIP_SYMBOL_CAP = "symbol_tool_cap"
 
-# 工具"回了字"不等于"给到了证据"（2026-11-10 复审 P0）。
-# 但**判据只能是声明，不能是正文里出现过什么字**：上一版用子串匹配（`未开通`/`无数据`
-# 出现在前 300 字就算拒权/空库）会把 `「融资融券未开通的标的不计入」` 这种口径说明
-# 当拒权，静默删掉一条可用证据 —— 比假证据更坏。
-#
-# 现在只认两种**声明**，都有稳定契约：
-#   a. 执行层/我方 renderer 的**首行**固定文案（拒权/失败/无数据/数据日）；
-#   b. 工具返回的 JSON 对象里的显式字段（`available` / `data_date_status` / `symbols`）。
-# 认不出的就是"未知"：未知绝不冒充今日，也绝不改写成"没有"。
-#
-# 首行的**域名标签**是渲染约定，不是正文（2026-11-10 复审第 2 轮 P0）：
-#   生产真实拒权行是 `[市场扫描榜] 无权限：该榜为 Pro 专属功能…`，
-#   复盘失败行是 `[盘后复盘] 读取异常：KeyError…`。
-# 旧实现只比对整行首字符前缀，于是这些**真实声明一条都没被识别**，
-# 全被记成「已获可用证据」写进结论。标签由我方 renderer 自己写在首行，
-# 所以「标签 + 声明词」同样是稳定契约 —— 认它，不等于扫正文。
-_LABEL_RE = re.compile(r"^(?:\[[^\]\n]{1,40}\]|【[^】\n]{1,40}】)\s*")
-
-DENIED_PREFIXES = (
-    "无权限", "需要登录", "权限不足", "未授权", "该工具需要已登录的用户身份",
-)
-#: 显式声明「这次没取到」（不是拒权，也不是"没有数据"）
-FAILED_PREFIXES = (
-    "工具执行出错", "取数失败", "读取异常", "未知工具", "本轮不使用工具",
-    "请提供股票代码",
-)
-#: 显式声明「本条没有数据」——**只在带标签的首行**认（`[市场扫描榜] 暂无三榜快照…`、
-#: `[盘后复盘] 无数据。`）。无标签的同名词太容易是正文（"暂无涨停"），见下方正则。
-NO_DATA_PREFIXES = ("暂无", "无数据", "未取到")
-#: 首行是复合文案的失败声明（如 registry 的预算拒绝，前缀是本轮配方名）
-_FAILED_PATTERNS = (
-    re.compile(r"^.+?的工具预算（\d+\s*次）已用尽"),
-    # 执行层的白名单拒绝：`{配方名} 本轮不使用工具 \`x\`…`
-    re.compile(r"^.{0,30}? 本轮不使用工具 "),
-    # 各 handler 自己的失败开场（`同花顺热榜查询失败: …` / `…拉取出错: …`）。
-    # 只认**首行**且必须带冒号：正文里出现"失败"二字是行情描述，不是这条证据的状态。
-    re.compile(r"^.{0,24}?(?:失败|出错|报错)[:：（]"),
-)
-#: 无标签首行里的「没有数据」自述（工具自己写的开场，不是数据里的字）
-_NO_DATA_PATTERNS = (
-    # `同花顺热榜暂无数据(可能非交易时段…)` / `东财异动池暂无数据(…)`
-    re.compile(r"^[^。\n]{0,24}?暂无数据"),
-    # `通达信客户端(TQ)当前取不到该数据(...)`
-    re.compile(r"^[^。\n]{0,16}?取不到该数据"),
-)
-
-#: 数据日的**声明行**。只有工具自己说"数据日是 X"才算数：
-#: 正文里最晚的日期、页脚日期、未来事项日期都不是数据日（2026-11-10 复审阻断）。
-_DECL_DAY = r"(\d{4}-\d{2}-\d{2})"
-_DECL_STALE_RE = re.compile(r"^快照已过期[:：]\s*数据日\s*" + _DECL_DAY)
-_DECL_DAY_RE = re.compile(r"^数据日\s*" + _DECL_DAY)
-_DECL_UNKNOWN_MARKERS = (
-    "数据日期未核实", "数据日期未知", "基准日未知", "时效不可判断",
-)
-#: 首行可能带的装饰字符（⚠️ 等）
-_HEAD_NOISE = " \t\u26a0\ufe0f\u3000"
-
-
-def _first_line(text: str) -> str:
-    """正数第一行（去掉装饰字符）—— 声明只可能出现在这里。"""
-    for line in str(text or "").splitlines():
-        body = line.strip()
-        if body:
-            return body.lstrip(_HEAD_NOISE)
-    return ""
-
-
-def _declaration(text: str) -> tuple[str, str]:
-    """首行 → (域名标签, 标签后的正文)。无标签时标签为空串。
-
-    标签是 renderer 自己写在首行的域名（`[市场扫描榜] `、`【盘后复盘证据】 `），
-    声明词跟在它后面。只剥**一个**前缀标签，不做任何其它清洗。
-    """
-    head = _first_line(text)
-    match = _LABEL_RE.match(head)
-    if not match:
-        return "", head
-    return match.group(0).strip(), head[match.end():].strip()
-
-
-def _json_payload(text: str) -> dict | None:
-    """工具返回的 JSON 对象；不是对象就返回 None（不做任何修补/猜测）。"""
-    body = str(text or "").strip()
-    if not body or body[0] not in "{[":
-        return None
-    try:
-        payload = json.loads(body)
-    except Exception:  # noqa: BLE001 - 非 JSON 是常态（多数工具回人话）
-        return None
-    return payload if isinstance(payload, dict) else None
-
-
 def tool_status(text: str) -> str:
-    """把工具返回分成 ok / denied / unavailable（只读**声明**，不扫正文）。
-
-    - `denied`：首行就是我们/执行层的拒权文案（"无权限…"、"需要登录…"），
-      允许带域名标签（`[市场扫描榜] 无权限：…`）；
-    - `unavailable`：首行是取数失败/工具缺失/预算用尽/显式"无数据"，
-      或 JSON 显式 `available=False`。
-    正文里出现同样的词**不算** —— 那是口径说明，不是这条证据的状态。
-    """
-    payload = _json_payload(text)
-    if payload is not None:
-        if payload.get("denied") is True:
-            return "denied"
-        if payload.get("available") is False or payload.get("ok") is False:
-            return "unavailable"
-    label, body = _declaration(text)
-    # 固定首行来自对应真实 handler；不扫描正文中的普通叙述。
-    if (body.startswith(("暂无实时资讯数据", "暂无策略信号（未找到", "取不到数据：", "取不到数据:"))
-            or body.startswith(("情绪周期: 涨停池数据获取失败", "情绪周期：涨停池数据获取失败"))):
-        return "unavailable"
-    if label:
-        # 标签行的声明词位置是稳定的：标签 → 声明词 → 解释。
-        if body.startswith(DENIED_PREFIXES):
-            return "denied"
-        if body.startswith(FAILED_PREFIXES) or body.startswith(NO_DATA_PREFIXES):
-            return "unavailable"
-        if any(p.match(body) for p in _FAILED_PATTERNS):
-            return "unavailable"
-        return "ok"
-    head = body
-    if head.startswith(DENIED_PREFIXES):
-        return "denied"
-    if head.startswith(FAILED_PREFIXES) or any(p.match(head) for p in _FAILED_PATTERNS):
-        return "unavailable"
-    if any(p.match(head) for p in _NO_DATA_PATTERNS):
-        return "unavailable"
-    return "ok"
+    """保留市场管线原三态接口，执行账本另存具体缺口。"""
+    status = classify(text).status
+    return status if status in ("ok", "denied") else "unavailable"
 
 
 def _cn_today() -> _date:
@@ -323,6 +202,7 @@ class MarketRun:
     # 标签 → 工具声明的数据日（ISO）。没有声明的一律进 `undated`（时效未知）。
     dates: dict[str, str] = field(default_factory=dict)
     undated: list[str] = field(default_factory=list)
+    outcomes: dict[str, ToolOutcome] = field(default_factory=dict)
 
     @property
     def usable(self) -> bool:
@@ -562,6 +442,15 @@ def build_steps(recipe, watchlist=None, market: str = "CN") -> list[_Step]:
                                    args=_symbol_args(tool, sym, market)))
         else:
             steps.append(_Step(tool=tool, skip=reason))
+    # 预算按实际发起的请求计算。无法满足的入参不占用额度，也不为超额项发请求。
+    remaining = int(getattr(recipe, "max_tool_calls", len(steps)))
+    for idx, step in enumerate(steps):
+        if step.skip:
+            continue
+        if remaining <= 0:
+            steps[idx] = replace(step, skip="budget_exhausted")
+        else:
+            remaining -= 1
     return steps
 
 
@@ -579,15 +468,15 @@ async def _call(tool: str, args: dict, executor, *,
         return False, None, "timeout", _ms(t0)
     except Exception as exc:  # noqa: BLE001 - 单个工具炸了不该毁整条管线
         return False, None, type(exc).__name__, _ms(t0)
-    text = str(out or "").strip()
+    text = tool_text(out)
     if not text:
         # 回了个空串：这是"没内容"，不是"没有数据"（口径不同，轨迹里分开记）。
         return False, None, "empty", _ms(t0)
     # 有响应 ≠ 有证据：拒权/取不到按失败记 —— 但只认**声明**（首行前缀/JSON 字段），
     # 不认正文里出现过什么字（2026-11-10 复审阻断）。
-    status = tool_status(text)
-    if status != "ok":
-        return False, None, status, _ms(t0)
+    outcome = classify(text)
+    if outcome.status != "ok":
+        return False, outcome.as_of, outcome.status, _ms(t0)
     return True, text, None, _ms(t0)
 
 
@@ -644,6 +533,11 @@ async def _exec_steps(steps: list[_Step], executor, market: str, trace=None,
     # 统一按步骤顺序结算 + 记轨迹：账目与执行先后无关，便于回归比对
     for idx, step in enumerate(steps):
         if step.skip:
+            if step.skip == "budget_exhausted":
+                run.outcomes[step.label] = ToolOutcome(step.skip)
+                run.skipped.append(step.label)
+                continue
+            run.outcomes[step.label] = ToolOutcome("skipped")
             run.skipped.append(step.label)
             run.errors.append(f"{step.label}:{step.skip}")
             _record(trace, step.tool, step.symbol, ok=False, error=step.skip, ms=0,
@@ -655,12 +549,14 @@ async def _exec_steps(steps: list[_Step], executor, market: str, trace=None,
             # 不是正文里最晚的日期。声明为更早日期 → 只能算"非今日"，不进今日证据。
             state, day = declared_data_day(text)
             if state == "not_today" and day:
+                run.outcomes[step.label] = ToolOutcome("stale", day)
                 run.stale.append((step.label, day))
                 run.failed += 1
                 run.errors.append(f"{step.label}:stale_data:{day}")
                 _record(trace, step.tool, step.symbol, ok=False,
                         error=f"stale_data:{day}", ms=ms, args=step.args)
                 continue
+            run.outcomes[step.label] = classify(text)
             run.outputs.append((step.label, text))
             run.ok += 1
             if day:
@@ -671,9 +567,16 @@ async def _exec_steps(steps: list[_Step], executor, market: str, trace=None,
             _record(trace, step.tool, step.symbol, ok=True, ms=ms, result=text, args=step.args)
             continue
         run.failed += 1
+        status = "no_data" if err == "empty" else err if err in GAP_LABELS else "failed"
+        run.outcomes[step.label] = ToolOutcome(status, text or "")
+        if status == "stale" and text:
+            run.stale.append((step.label, text))
+            run.errors.append(f"{step.label}:stale_data:{text}")
+            _record(trace, step.tool, step.symbol, ok=False, error="stale", ms=ms, args=step.args)
+            continue
         if err == "denied":
             run.denied.append(step.label)
-        elif err in ("unavailable", "empty"):
+        elif err in ("unavailable", "empty", "no_data", "failed"):
             run.unavailable.append(step.label)
         if err != "unavailable":
             run.errors.append(f"{step.label}:{err}")
@@ -751,6 +654,18 @@ def _fact_pack_header(fact_pack: dict | None) -> str:
         f"来源 {fact_pack.get('source', '')}）---\n"
         f"{fact_pack.get('text', '')}\n任何结论不得引用晚于该时点的数据；缺项写「暂无」\n\n"
     )
+
+
+def _visible_outputs(run: MarketRun) -> Iterator[tuple[str, str | None]]:
+    """提示词与审核共用同一份裁剪规则。None 表示整项被总预算省略。"""
+    remaining = TOTAL_EVIDENCE_CHARS
+    for label, text in run.outputs:
+        body = _clip_evidence(text, PER_TOOL_CHARS)
+        if len(body) > remaining:
+            yield label, None
+        else:
+            remaining -= len(body)
+            yield label, body
 
 
 def compose_market_prompt(recipe, run: MarketRun, question: str,
@@ -838,13 +753,10 @@ def compose_market_prompt(recipe, run: MarketRun, question: str,
     if run.stale:
         blocks.append("（非今日数据，不许当今日："
                       + ", ".join(f"{label}@{day}" for label, day in run.stale) + "）")
-    used = 0
-    for label, text in run.outputs:
-        body = text if len(text) <= PER_TOOL_CHARS else text[:PER_TOOL_CHARS] + "\n…（后略）"
-        if used + len(body) > TOTAL_EVIDENCE_CHARS:
+    for label, body in _visible_outputs(run):
+        if body is None:
             blocks.append(f"\n--- {label} ---\n（证据总量已达上限，此处省略；该维度在结论里写「暂无」）")
             continue
-        used += len(body)
         blocks.append(f"\n--- {label} ---\n{body}")
     if not run.outputs:
         blocks.append("（全部工具取数失败：请在结论里明确写「数据未取到」，不要推断）")
@@ -859,15 +771,17 @@ def _missing_prefix(run: MarketRun) -> str:
     return f"> 数据口径：{note}\n\n"
 
 
-def _audit(text: str, run: MarketRun, system: str, question: str) -> str:
-    """数字对账：证据是确定的，对账最有意义（模型只该抄，不该算）。失败就原样返回。"""
-    try:
-        from src.core.number_audit import annotate as _ann, audit as _aud
+def _audit(text: str, run: MarketRun, question: str) -> str:
+    from src.harness.answer_checks import audit_answer
 
-        evidence = "\n".join(t for _, t in run.outputs) + "\n" + system
-        return _ann(text, _aud(text, evidence, question))
-    except Exception:  # noqa: BLE001 - 对账是增强, 不许因此把回答搞挂
-        return text
+    # get_main_intent 等工具的正文没有代码，保留取数时的 @标的。市场级结果单独归组。
+    grouped: dict[str, list[tuple[str, str]]] = {}
+    for label, body in _visible_outputs(run):
+        symbol = label.partition("@")[2]
+        parts = grouped.setdefault(symbol, [])
+        if body is not None:
+            parts.append((label, body))
+    return audit_answer(text, question, grouped, prefix=_missing_prefix(run))
 
 
 # ---------------------------------------------------------------- 作答
@@ -899,7 +813,7 @@ async def answer_market(ai_client, recipe, executor, question: str, *, market: s
         return None
     if not text:
         return None
-    audited = _missing_prefix(run) + _audit(text, run, system, question)
+    audited = _audit(text, run, question)
     # 上面两条 `return None`（取数全失败 / 写结论失败）都在这之前，回落路径不留证据。
     _emit_evidence([run], trace, fact_pack, evidence_sink)
     return audited
@@ -932,7 +846,7 @@ async def answer_market_stream(ai_client, recipe, executor, question: str, *, ma
         yield "delta", prefix
     system, user_block = compose_market_prompt(recipe, run, question, context, fact_pack)
     msgs = [{"role": "system", "content": system}, {"role": "user", "content": user_block}]
-    acc: list[str] = [prefix] if prefix else []
+    acc: list[str] = []
     final = None
     try:
         async for kind, payload in ai_client.chat_with_tools_stream(msgs, tools=[], temperature=0.2):
@@ -941,14 +855,16 @@ async def answer_market_stream(ai_client, recipe, executor, question: str, *, ma
                 yield "delta", payload
             else:
                 final = payload
-    except Exception as exc:  # noqa: BLE001 - 流断了就用已收到的部分
+    except Exception as exc:  # noqa: BLE001
         logger.warning("全市场管线流式写结论中断：%s", type(exc).__name__)
+        yield "interrupted", "".join(acc)
+        return
     text = "".join(acc).strip() or (getattr(final, "content", "") or "").strip()
     if not text:
+        yield "interrupted", ""
         return
-    audited = _audit(text, run, system, question)
-    if len(audited) > len(text):    # 对账附言作为增量补发，不重复正文
-        yield "delta", audited[len(text):]
-        text = audited
+    audited = _audit(text, run, question)
+    if len(audited) > len(prefix + text):
+        yield "delta", audited[len(prefix + text):]
     _emit_evidence([run], trace, fact_pack, evidence_sink)
-    yield "done", text
+    yield "done", audited

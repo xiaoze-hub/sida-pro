@@ -212,6 +212,12 @@ async def _tool_get_stock_quote(db: Session, args: dict, user: User | None = Non
 
     symbol = args.get("symbol", "")
     market = args.get("market", "CN")
+    from src.core.fact_pack import current_pack
+    from src.harness.answer_checks import snapshot_quote
+
+    pack = current_pack()
+    if pack is not None:
+        return snapshot_quote(pack, symbol, market)
     if market == "CN":
         row = _db_quote_snapshot(db, symbol)
         age = _quote_age_sec(row) if row else None

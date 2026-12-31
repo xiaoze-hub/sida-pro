@@ -10,6 +10,8 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any
 
+from src.core.tool_outcome import classify
+
 
 @dataclass(frozen=True)
 class EvidenceRef:
@@ -21,53 +23,28 @@ class EvidenceRef:
     status: str
     digest: str
     run_id: str
+    symbol: str = ""
 
 
 def build_refs(runs: list[Any], run_id: str, *, as_of: str | None = None) -> list[EvidenceRef]:
-    """从管线运行结果列表构建结构化证据对象列表。
-
-    规则：
-    - evidence_id = f"{run_id}:{seq}"，seq 从 1 开始按工具调用顺序递增。
-    - 成功且文本非空 → status="ok"。
-    - 失败或无文本 → status="missing"。
-    - digest 取文本前 200 字（超出则截断，换行规范化或直接保留切片）。
-    - 尚未传入逐项来源和口径时均标为 unknown，不从工具名推断。
-    - as_of 仅能由调用方传入经核实的该证据时点；空值表示未确认。
-    """
+    """成功引用只来自可用正文。单独保留失败及未调度项，不保存上游报错。"""
     refs: list[EvidenceRef] = []
-    seq = 0
-    resolved_as_of = as_of or ""
-
-    for r in runs:
-        # r 可以是 PipelineRun 实例或类似结构
-        outputs = getattr(r, "outputs", [])
-        # 如果还有 failed / skipped，也可以视情况生成 missing，
-        # 但管线主要记录在 outputs 里（(tool, text)）。失败的工具可能没有 output。
-        # 这里我们按 outputs 的顺序生成 ok 项；如果 outputs 为空但 failed > 0，或者有 failed 标记，
-        # 也可以为失败的工具补一条 missing。不过根据现有 PipelineRun，outputs 记录成功的，
-        # 我们也可以检查是否有其他地方记录失败。为了健壮，先处理 outputs。
-        for tool, text in outputs:
-            seq += 1
-            eid = f"{run_id}:{seq}"
-            cleaned_text = str(text or "")
-            status = "ok" if cleaned_text.strip() else "missing"
-            digest = cleaned_text[:200] if len(cleaned_text) <= 200 else cleaned_text[:200] + "…"
-            refs.append(
-                EvidenceRef(
-                    evidence_id=eid,
-                    tool=str(tool),
-                    source="unknown",
-                    as_of=resolved_as_of,
-                    caliber="unknown",
-                    status=status,
-                    digest=digest,
-                    run_id=str(run_id),
-                )
-            )
-
-        # 如果 pr 有 failed 或者 outputs 为空但有记录，也可以处理。
-        # 遵循已有 PipelineRun 语义：pr.outputs 是 (tool, text) 列表。
-
+    for run in runs:
+        outputs = dict(run.outputs)
+        outcomes = getattr(run, "outcomes", {})
+        for tool in dict.fromkeys([*outcomes, *outputs]):
+            text = str(outputs.get(tool) or "").strip()
+            result = outcomes.get(tool) or classify(text)
+            status = result.status
+            if not text and (status == "ok" or tool not in outcomes):
+                status = "missing"
+            symbol = getattr(run, "symbol", "") or str(tool).partition("@")[2]
+            digest = (text[:200] + ("…" if len(text) > 200 else "")) if status == "ok" else ""
+            refs.append(EvidenceRef(
+                evidence_id=f"{run_id}:{len(refs) + 1}", tool=str(tool), symbol=symbol,
+                source=result.source, as_of=result.as_of or as_of or "", caliber=result.caliber,
+                status=status, digest=digest, run_id=str(run_id),
+            ))
     return refs
 
 
@@ -77,6 +54,7 @@ def to_payload(refs: list[EvidenceRef]) -> list[dict[str, Any]]:
         {
             "evidence_id": ref.evidence_id,
             "tool": ref.tool,
+            "symbol": ref.symbol,
             "source": ref.source,
             "as_of": ref.as_of,
             "caliber": ref.caliber,
@@ -94,6 +72,9 @@ def to_payload(refs: list[EvidenceRef]) -> list[dict[str, Any]]:
 # 测试会红），而证据要从 pipeline 传回端点，中间那几层对本参数毫无语义。
 # 同 `harness/trace.py::EXTERNAL_RUN_ID` 的既有做法。
 CURRENT_SINK: ContextVar[list | None] = ContextVar("copilot_evidence_sink", default=None)
+# 只在正文与最终落库文本完全一致时消费，不把断流前的审计结果挂给下次回答。
+CURRENT_AUDIT: ContextVar[tuple[str, dict] | None] = ContextVar("copilot_pipeline_audit", default=None)
+CURRENT_REFUSAL: ContextVar[bool] = ContextVar("copilot_evidence_refusal", default=False)
 
 
 def emit(runs: list[Any], run_id: str, *, as_of: str | None = None) -> None:

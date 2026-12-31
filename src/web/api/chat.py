@@ -21,18 +21,17 @@ from src.agents.chat.registry import CHAT_TOOL_REGISTRY, chat_tool_schemas, char
 from src.harness.runtime import AgentRuntime, budget_exhausted_hint, summarize_on_budget
 from src.core.symbol_guard import correction_note, is_stock_question, zero_tool_refusal
 from src.core import gap_collector
-from src.core.number_audit import annotate as _audit_annotate, audit as _audit_numbers
+from src.harness.answer_checks import audit_messages
 from src.core.answer_fallbacks import empty_final_notice
 from src.web.api.copilot_message_save import (
-    record_with_audit as _row_audit_record, save_assistant_message as _save_assistant,
+    save_assistant_message as _save_assistant,
     to_payload as _msg_payload,
-    attach_evidence as _attach_evidence,
 )
 from src.core.copilot_memory import memory_block
 from src.core.portfolio_scope import paper_position_user_scope_clause, user_scope_positions
 from src.harness.viewstate import append_view_state_block
 from src.harness.trace import bind_llm_context, finish_copilot_run, start_copilot_run
-from src.core.evidence_pack import CURRENT_SINK as _EV_SINK
+from src.core.evidence_pack import CURRENT_AUDIT, CURRENT_REFUSAL, CURRENT_SINK as _EV_SINK
 from src.core.fact_pack import current_pack as _current_pack
 from src.core.llm_context import bind_chat, bind_task
 from src.config import Settings
@@ -738,6 +737,7 @@ from src.harness.context import (  # noqa: E402
     REQ_TEXT as _REQ_TEXT,
     REQ_TOOLS as _REQ_TOOLS,
     route_with_persona as _route_with_persona,
+    limit_recipe as _limit_recipe,
     bind_recipe_trace as _bind_recipe_trace,
     current_bound_symbol as _current_bound_symbol,
     enter_request_ctx as _enter_request_ctx,
@@ -800,7 +800,7 @@ async def _execute_tool(
         return await tool.handler(db, args or {}, user)
     except Exception as e:
         logger.error(f"工具执行失败 {name}: {e}")
-        return f"工具执行出错: {e}"
+        return "工具执行出错，请稍后重试。"
 
 
 def _summarize_old_messages(msgs: list) -> str:
@@ -1085,7 +1085,7 @@ async def _build_ai_messages(
         context_parts.append(portfolio_ctx)
 
     # 绑定股票的实时数据
-    if conv.stock_symbol and conv.stock_market:
+    if _current_pack() is None and conv.stock_symbol and conv.stock_market:
         realtime = await _fetch_realtime_context(conv.stock_symbol, conv.stock_market)
         if realtime:
             context_parts.append(realtime)
@@ -1151,8 +1151,9 @@ async def _run_tool_loop_inner(
     _stock_q = is_stock_question(_utext)  # 问具体标的时才缓冲首轮(防幻觉)，闲聊照常流式
 
     from src.harness.direct_answer import answer as _direct
-    if _qa := await _direct(db, _utext, _REQ_BOUND.get(), user, runtime, stock_question=_stock_q,
-                            allow_specialized=_REQ_TOOLS.get() is None and _current_pack() is None):
+    _fpack = _current_pack()
+    if _fpack is None and (_qa := await _direct(db, _utext, _REQ_BOUND.get(), user, runtime, stock_question=_stock_q,
+                                               allow_specialized=_REQ_TOOLS.get() is None)):
         yield ("delta" if stream else "text"), _qa
         if stream:
             yield ("done", _qa)
@@ -1161,6 +1162,7 @@ async def _run_tool_loop_inner(
     _route, _ptxt = _route_with_persona(db, _utext, _REQ_BOUND.get(), _stock_q, CHAT_TOOLS, _REQ_TOOLS.get())
     if _ptxt: messages_for_ai.insert(0, {"role": "system", "content": _ptxt})
     if _route.recipe is not None:
+        _route.recipe = _limit_recipe(_route.recipe)
         _bind_recipe_trace(runtime, _route.recipe)   # 轨迹回写配方 id（治理页看命中率）
         _REQ_TOOLS.set(frozenset(_route.recipe.tools))
         _REQ_RECIPE_LABEL.set(_route.recipe.label)
@@ -1176,14 +1178,13 @@ async def _run_tool_loop_inner(
 
         _trace = runtime.trace if runtime else None
         _pctx = _pipeline_ctx(messages_for_ai, SYSTEM_PROMPT)  # 记忆/持仓/画像/视图，管线不许丢
-        _fpack = _current_pack()   # 委派场景下父 run 冻结的共享事实包；普通对话 None
         if stream:
             _hit = False
             async for _k, _v in _pipeline_answer_stream(
                 ai_client, _route.recipe, _utext, _REQ_BOUND.get(), _px, trace=_trace, context=_pctx, db=db, user=user, view_state=_REQ_VIEW.get(),
                 fact_pack=_fpack,
             ):
-                _hit = _hit or _k in ("delta", "done")
+                _hit = _hit or _k in ("delta", "done", "interrupted")
                 yield _k, _v
             if _hit:
                 return
@@ -1195,6 +1196,9 @@ async def _run_tool_loop_inner(
             if _ptxt:
                 yield "text", _ptxt
                 return
+    if _fpack is not None:
+        from src.harness.pipeline_market import _fact_pack_header
+        messages_for_ai.insert(0, {"role": "system", "content": _fact_pack_header(_fpack)})
     _note = correction_note(_utext)
     if _note:
         messages_for_ai.insert(0, {"role": "system", "content": _note})
@@ -1223,7 +1227,8 @@ async def _run_tool_loop_inner(
                 # 0.3: 服务降级≠工具不支持, 不许走 chat_multi 兜底重试放大
                 raise
             except Exception as exc:
-                if acc or category(exc) not in ("unsupported", "unknown") or getattr(ai_client, "is_go", False) is True:
+                if (acc or str(exc) == "stream_interrupted" or category(exc) not in ("unsupported", "unknown")
+                        or getattr(ai_client, "is_go", False) is True):
                     raise
                 logger.info("流式 tool use 不可用，使用普通对话" if stream else "Tool use 不可用，使用普通对话")
                 ai_response = await ai_client.chat_multi(messages_for_ai, temperature=0.5)
@@ -1244,14 +1249,7 @@ async def _run_tool_loop_inner(
                 no_calls = not response_msg.tool_calls
             if no_calls:
                 text = "".join(acc) if stream else (response_msg.content or "")
-                # 数字对账: 回答里的硬数字逐个回查工具原文(查不到就标出来, 不改正文)
-                # 证据池 = 工具返回 + 注入的 system 上下文（上下文里的数也是出处，
-                # 否则「持仓成本 36.522」会被误判成编造 —— 2026-10-22 实测）
-                _ev = "\n".join(str(m.get("content") or "") for m in messages_for_ai
-                                 if m.get("role") in ("tool", "system"))
-                if text and _ev:
-                    _au = _audit_numbers(text, _ev, _utext)
-                    text = _row_audit_record(_audit_annotate(text, _au), _au)
+                text = audit_messages(text, messages_for_ai, _utext, _REQ_BOUND.get(), _fpack, SYSTEM_PROMPT)
                 if _round == 0 and _stock_q:
                     # 2026-10-21 幻觉事故：问两只票却零工具作答、还编出别的股票 → 一律不给结论
                     logger.warning("零工具作答已拦截(问的是具体标的): %s", _utext[:40])
@@ -1297,14 +1295,14 @@ async def _run_tool_loop_inner(
         else:
             # 轮次用尽(2026-10-21): 先用已取到的证据补一次无工具总结, 实在没有才给建议文案
             _sum = await summarize_on_budget(ai_client, messages_for_ai)
-            _ev = "\n".join(str(m.get("content") or "") for m in messages_for_ai
-                             if m.get("role") in ("tool", "system"))
-            if _sum and _ev:
-                _au = _audit_numbers(_sum, _ev, _utext)
-                _sum = _row_audit_record(_audit_annotate(_sum, _au), _au)
+            if _sum:
+                _sum = audit_messages(_sum, messages_for_ai, _utext, _REQ_BOUND.get(), _fpack, SYSTEM_PROMPT)
             yield ("done" if stream else "text"), (_sum or budget_exhausted_hint())
     except Exception as e:
         logger.error("AI 对话失败: %s", category(e))
+        if stream and (acc or str(e) == "stream_interrupted"):
+            yield "interrupted", "".join(acc)
+            return
         yield "degraded", category(e)
         yield ("done" if stream else "text"), "抱歉，" + provider_message(e)
 
@@ -1329,6 +1327,8 @@ async def _run_tool_loop(
 
     bind_conversation(ai_client, getattr(user, "id", None), conversation_id)
     runtime = AgentRuntime(trace=trace)
+    CURRENT_AUDIT.set(None)
+    CURRENT_REFUSAL.set(False)
     _EV_SINK.set([])   # 证据旁路落点（管线出结论时填；同 context 由端点读回）
     status, error = "ok", None
     answer = ""
@@ -1342,11 +1342,21 @@ async def _run_tool_loop(
                 continue
             if kind in ("text", "done"):
                 answer += str(payload or "")
+            if kind == "interrupted":
+                status, error = "error", "stream_interrupted"
             yield kind, payload
+    except (asyncio.CancelledError, GeneratorExit):
+        status, error = "error", "stream_cancelled"
+        raise
     except Exception as exc:  # noqa: BLE001 - 记录后原样抛出, 不改既有降级语义
         status, error = "error", category(exc)
         raise
     finally:
+        refs = _EV_SINK.get()
+        if status == "ok" and refs and not any(r.get("status") == "ok" for r in refs):
+            status, error = "error", "no_evidence"
+        if status == "ok" and CURRENT_REFUSAL.get():
+            status, error = "degraded", "insufficient_evidence"
         finish_copilot_run(trace, status=status, error=error)
         # 归因是请求级 contextvar：同一进程内连续请求/后台任务必须显式清掉，
         # 否则上一轮的 task/reason 会带进下一轮（分片顺序一变就红）。
@@ -2139,7 +2149,7 @@ async def send_message(
         db.commit()
         db.refresh(assistant_msg)
 
-        return _attach_evidence(_msg_payload(assistant_msg), _EV_SINK.get())
+        return _msg_payload(assistant_msg)
     finally:
         db.close()
 
@@ -2236,7 +2246,7 @@ async def send_message_stream(
 
             # 多轮 tool use + 真流式(2026-08-23 U1): 边流式出字边执行工具
             # W3.3: 客户端断开即中止工具循环(停止 LLM 计费); 流被取消时清理上游
-            ai_response = ""
+            ai_response, interrupted = "", False
             _toks = _enter_request_ctx(db, conv, body, messages_for_ai, chart_snapshot=_turn_snap)
             bind_chat(user_id=getattr(user, 'id', None))
             try:
@@ -2246,12 +2256,14 @@ async def send_message_stream(
                 ):
                     if await request.is_disconnected():
                         logger.info("客户端断开, 中止 LLM 工具循环(停止计费)")
-                        break
+                        return
                     if kind == "stage":
                         yield _sse_event("stage", {"message": payload})
                     elif kind == "delta":
                         yield _sse_event("delta", {"content": payload})
-                    else:
+                    elif kind == "interrupted":
+                        interrupted = True
+                    elif kind == "done":
                         ai_response = payload
             except asyncio.CancelledError:
                 logger.info("流被取消, 清理上游 LLM 调用")
@@ -2259,7 +2271,9 @@ async def send_message_stream(
             finally:
                 _exit_request_ctx(_toks)
 
-            # 保存 AI 回复(全文落库, 与 send_message 一致)
+            if interrupted or not ai_response:
+                yield _sse_event("error", {"code": "stream_interrupted", "message": "回答生成中断，已收到的内容仅供参考，请重试。"})
+                return
             assistant_msg = _save_assistant(db, conversation_id, user, ai_response)
 
             # 更新对话时间
@@ -2267,7 +2281,7 @@ async def send_message_stream(
             db.commit()
             db.refresh(assistant_msg)
 
-            yield _sse_event("done", _attach_evidence(_msg_payload(assistant_msg), _EV_SINK.get()))
+            yield _sse_event("done", _msg_payload(assistant_msg))
         except Exception as e:
             logger.error(f"流式对话失败: {e}")
             try:

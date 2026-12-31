@@ -767,12 +767,14 @@ def test_disconnect_resets_turn_snapshot(client, accounts, feed, holder, ctx_spy
         conv = db.query(ChatConversation).filter(ChatConversation.id == conv_id).first()
         body = chat_api.SendMessageBody(**{"content": QUESTION,
                                            "chart_snapshot": _snap(digest)})
-        # 开流前就"断开"：走 is_disconnected 分支提前 break，finally 仍要 reset
+        # 断开后不得把空白回复当作成品，同时必须 reset。
         chunks = asyncio.run(_drive(conv_id, body, user, _FakeRequest(disconnect_after=0)))
+        from src.web.models import ChatMessage
+        assert not db.query(ChatMessage).filter_by(conversation_id=conv_id, role="assistant").count()
     finally:
         db.close()
 
-    assert any("event: done" in c for c in chunks), chunks
+    assert not any("event: done" in c for c in chunks), chunks
     assert REQ_CHAN_SNAPSHOT.get() is None
     assert ctx_spy and ctx_spy[0][0] == "before" and ctx_spy[-1] == ("after", None)
     assert ctx_spy[0][1] and ctx_spy[0][1]["symbol"] == "600000", ctx_spy[0]
@@ -852,11 +854,13 @@ def test_suite_uses_isolated_scratch_sqlite(accounts):
     session = SessionLocal()
     try:
         dialect = session.get_bind().dialect.name
-        url = str(session.get_bind().url)
+        db_file = session.get_bind().url.database
     finally:
         session.close()
     assert dialect == "sqlite", f"测试库必须是隔离 SQLite, 实际: {dialect}"
-    db_path = Path(url.split("sqlite:///", 1)[-1]).resolve()
+    # URL 的字符串形式会转义 Windows 盘符与非 ASCII 用户名，直接核对驱动所用的路径。
+    db_path = Path(db_file).resolve()
+    assert db_path.name == "sida_test.db"
     assert any(p.name.startswith("sida_test_data_") for p in db_path.parents), db_path
     repo_data = (Path(__file__).resolve().parent.parent / "data").resolve()
     assert repo_data not in db_path.parents

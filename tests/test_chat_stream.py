@@ -197,6 +197,55 @@ def test_same_question_twice_has_distinct_persisted_run_ids(client):
     assert [m['run_id'] for m in messages if m['role'] == 'assistant'] == run_ids
 
 
+def test_pipeline_interruption_returns_safe_error_without_assistant_message(client, monkeypatch):
+    class Interrupted:
+        async def chat_with_tools_stream(self, *args, **kwargs):
+            yield "delta", "未完成的分析"
+            raise TimeoutError("request_id=PRIVATE upstream failure")
+
+    monkeypatch.setattr(chat_api, "_get_ai_client", lambda *a, **kw: Interrupted())
+    token = _login(client)
+    cid = _create_conversation(client, token)
+    headers = {"Authorization": f"Bearer {token}"}
+    with client.stream("POST", f"/api/chat/conversations/{cid}/messages/stream",
+                       headers=headers, json={"content": "流式测试 全景诊断 600111 和 002050"}) as response:
+        events = _parse_sse_events(list(response.iter_lines()))
+    assert events[-1][0] == "error" and events[-1][1]["code"] == "stream_interrupted"
+    assert "未完成的分析" in str(events) and "PRIVATE" not in str(events)
+    assert not any(kind == "done" for kind, _ in events)
+    history = client.get(f"/api/chat/conversations/{cid}", headers=headers).json()["data"]["messages"]
+    assert [m["role"] for m in history] == ["user"]
+
+
+def test_pipeline_history_has_same_evidence_and_numeric_warnings(client, monkeypatch):
+    class Analyst:
+        async def chat_with_tools_stream(self, *args, **kwargs):
+            yield "delta", "600111 收盘 18.76 元\n002050 收盘 18.76 元"
+
+    async def execute(db, name, args, user=None):
+        return "收盘 12.34 元" if args["symbol"] == "600111" else "收盘 18.76 元"
+
+    monkeypatch.setattr(chat_api, "_execute_tool", execute)
+    monkeypatch.setattr(chat_api, "_get_ai_client", lambda *a, **kw: Analyst())
+    token = _login(client)
+    cid = _create_conversation(client, token)
+    headers = {"Authorization": f"Bearer {token}"}
+    with client.stream("POST", f"/api/chat/conversations/{cid}/messages/stream",
+                       headers=headers, json={"content": "流式测试 全景诊断 600111 和 002050"}) as response:
+        events = _parse_sse_events(list(response.iter_lines()))
+    kind, reply = events[-1]
+    assert kind == "done" and "数字对账" in reply["content"]
+    assert reply["evidence_audit"]["unverified"]
+    assert {r["symbol"] for r in reply["evidence"]} == {"600111", "002050"}
+    assert sum(r["status"] == "ok" for r in reply["evidence"]) == 14
+    matches = [r for r in reply["evidence"] if r.get("matched_claims")]
+    assert len(matches) == 1 and matches[0]["symbol"] == "002050"
+    assert "18.76元" in matches[0]["matched_claims"][0]
+    history = client.get(f"/api/chat/conversations/{cid}", headers=headers).json()["data"]["messages"]
+    for key in ("evidence", "evidence_audit", "content"):
+        assert history[-1][key] == reply[key]
+
+
 def test_stream_events_arrive_incrementally(client):
     """SSE 事件逐条到达: stage(工具提示) → delta(打字机) → done(落库)。"""
     token = _login(client)
