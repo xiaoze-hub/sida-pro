@@ -16,7 +16,7 @@ import json
 import time
 import logging
 import threading
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "forecast_lib"))
 
@@ -27,8 +27,9 @@ from fastapi.responses import Response
 # 并发控制(2026-08-10 多用户): 2核跑2个推理, 超出排队
 _predict_semaphore = threading.BoundedSemaphore(2)
 _backtest_semaphore = threading.BoundedSemaphore(1)  # 回测更重, 单并发
-# 预测结果缓存: {symbol:days:target_date -> result}, TTL 30 分钟
-_predict_cache: dict[str, dict] = {}
+# 预测窗口随上海日期变化。缓存仅在本日且未满 30 分钟时可复用。
+_predict_cache: dict[str, tuple[str, float, dict]] = {}
+_predict_cache_lock = threading.Lock()
 _PREDICT_CACHE_TTL = 1800.0
 
 # 模块导入
@@ -121,6 +122,10 @@ def health():
     return body
 
 
+def _today_cn() -> str:
+    return datetime.now(timezone(timedelta(hours=8))).date().isoformat()
+
+
 def _predict_with_guard(symbol: str, days: int, task_id: str, target_date: str, force: bool):
     """缓存/节流/限流守卫 + 预测主体(GET 与 POST /predict 共用)。"""
     if not symbol.isdigit() or len(symbol) != 6:
@@ -128,9 +133,15 @@ def _predict_with_guard(symbol: str, days: int, task_id: str, target_date: str, 
 
     # 结果缓存: 相同 symbol+days 近期结果直接返回(团队 4-5 人看同一批票)
     cache_key = f"{symbol}:{days}:{target_date}"
-    cached = _predict_cache.get(cache_key)
-    if cached is not None:
-        return cached
+    with _predict_cache_lock:
+        now = time.monotonic()
+        today = _today_cn()
+        expired = [key for key, (day, deadline, _) in _predict_cache.items()
+                   if day != today or deadline <= now]
+        for key in expired:
+            del _predict_cache[key]
+        if not force and cache_key in _predict_cache:
+            return _predict_cache[cache_key][2]
 
     # 预测节流(2026-08-13): 同 symbol 且 target_date 未过期(>=今天)不重复预测
     if not force:
@@ -146,9 +157,11 @@ def _predict_with_guard(symbol: str, days: int, task_id: str, target_date: str, 
 
     # 信号量限流: 最多 2 个并发推理(2核 CPU), 超出排队等待
     with _predict_semaphore:
+        started_on = _today_cn()
         result = _do_predict(symbol, days, task_id, target_date)
-        # 写缓存(TTL 30 分钟)
-        _predict_cache[cache_key] = result
+        with _predict_cache_lock:
+            if started_on == _today_cn():
+                _predict_cache[cache_key] = (started_on, time.monotonic() + _PREDICT_CACHE_TTL, result)
         return result
 
 
@@ -197,7 +210,7 @@ def _find_active_prediction(symbol: str) -> dict | None:
     target_date 为空的未完成 run 不算有效预测, 不参与节流。
     """
     import sqlite3 as _sq
-    today = datetime.now().strftime("%Y-%m-%d")
+    today = _today_cn()
     try:
         _c = _sq.connect(FORECAST_DB_PATH, timeout=5)
         _c.row_factory = _sq.Row

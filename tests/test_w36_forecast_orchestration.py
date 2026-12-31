@@ -55,6 +55,54 @@ def engine_client(monkeypatch):
     return TestClient(forecast_server.app), captured
 
 
+def test_prediction_cache_obeys_expiry_force_and_shanghai_date(monkeypatch):
+    import forecast_server as server
+
+    now = 600.0
+    today = "2027-02-04"
+    calls = []
+    monkeypatch.setattr(server, "_predict_cache", {})
+    monkeypatch.setattr(server, "_today_cn", lambda: today)
+    monkeypatch.setattr(server, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(server, "_find_active_prediction", lambda symbol: None)
+
+    def predict(*args):
+        calls.append(args)
+        return {"seq": len(calls)}
+
+    monkeypatch.setattr(server, "_do_predict", predict)
+
+    def get(force=False):
+        return server._predict_with_guard("600111", 5, "test", "", force)["seq"]
+
+    assert get() == 1
+    now += 1799
+    assert get() == 1
+    now += 1
+    assert get() == 2
+    assert get(force=True) == 3
+    assert get() == 3
+    today = "2027-02-05"
+    assert get() == 4
+
+
+def test_cross_midnight_prediction_is_not_reused(monkeypatch):
+    import forecast_server as server
+
+    today = "2027-02-04"
+    monkeypatch.setattr(server, "_predict_cache", {})
+    monkeypatch.setattr(server, "_today_cn", lambda: today)
+
+    def finish_next_day(*args):
+        nonlocal today
+        today = "2027-02-05"
+        return {"ok": True}
+
+    monkeypatch.setattr(server, "_do_predict", finish_next_day)
+    assert server._predict_with_guard("600111", 5, "test", "", True) == {"ok": True}
+    assert not server._predict_cache
+
+
 # ---------- 8010: POST /predict 编排入口 ----------
 
 def test_post_predict_pushes_llm_config(engine_client):
